@@ -115,23 +115,50 @@ README 语言约定：
 
 - 所有项目平铺在仓库根目录（`Banned.Mpv.Core` / `Banned.Mpv.Vulkan` / `Banned.Mpv.Avalonia` / `Banned.Mpv.Sandbox` / `Banned.Mpv.Tests`），不设 `src/` 或 `tests/` 中间层。
 - 测试框架统一使用 **NUnit**，不得引入 xUnit / MSTest 作为替代或补充。
-- C# 风格遵循 `Directory.Build.props` 与 `.editorconfig`；文件内保持 `file-scoped namespace`、`sealed` 优先、`readonly struct` 优先。
 - 所有 `unsafe` 代码集中在 `Banned.Mpv.Vulkan` 的互操作与上传层，业务逻辑层不出现指针。
 - 公开 API 必须带中英双语 XML 文档注释（规则见下）；`Core` 的公开 API 视为对外契约，改动需同步 `PLAN.md` 的"核心契约"章节。
-- **注释规范（强制）**：
-  - 类型、函数（含方法、构造函数）与属性/枚举成员的 XML 文档注释统一使用**中英双语，中文在上、英文在下**；两者表达同一份精炼契约，不各自扩写，也不在同一行混排。
-  - XML 文档注释使用独立的 `<para>` 分隔中英文段落，保证源码与 IDE 提示均清晰换段：
-    ```csharp
-    /// <summary>
-    ///     <para>附着原生呈现表面并按指定物理像素尺寸建立 Swapchain。</para>
-    ///     <para>Attaches a native presentation surface and creates a swapchain at the specified physical pixel size.</para>
-    /// </summary>
-    ```
-  - `<summary>` 简述职责与关键边界；必要的调用前提、失败行为与资源所有权放入 `<remarks>`、`<param>`、`<returns>` 或 `<exception>`，同样按中英双语 `<para>` 分段。
-  - 函数内部的 `//` 或块注释使用精简中文（标识符与必要术语保留英文），只解释原因、约束或非显然决策，不逐行翻译代码。
-  - 代码注释只描述当前有效的职责与契约，不堆积里程碑编号（如 M1/M6）、实施经过或未来阶段计划。
+
+### 4.1 格式化与代码排版标准
+
+格式化与代码风格的仓库级来源（按优先级）：
+
+1. `Directory.Build.props` 与 `.editorconfig`；
+2. `Banned.Mpv.sln.DotSettings` 中的 JetBrains solution team-shared 设置；
+3. 现有邻近代码风格（保持 `file-scoped namespace`、`sealed` 优先、`readonly struct` 优先）。
+
+- `.editorconfig` 与 JetBrains 设置冲突时，以 `.editorconfig` 为准。
+- ReSharper/Rider 用户使用 solution team-shared layer，不把个人设置保存进共享层；**严禁提交 `*.DotSettings.user` 或机器级 `GlobalSettingsStorage.DotSettings`**。
+- 不手工改写生成的 DotSettings 来猜测 JetBrains key；需要调整时通过 ReSharper/Rider 的 team-shared 设置保存。
+- 只格式化本轮修改的文件或代码范围，不批量重排无关代码；没有 JetBrains formatter 时，不声称已经完全复现 ReSharper Code Cleanup。
+- Agent 编写或整理 C# 时，**须先完整读取并遵循 [.NET / C# 代码排版约定](Docs/code-style.md)**：结合整个函数判断换行，优先保留表达式整体性；长条件按条件拆行、连接符放行尾，链式调用避免无意义拆分和阶梯式缩进。该文档补充人工判断，不替代上述工具设置，也不扩大本轮格式化范围。
+
+### 4.2 注释规范（强制）
+
+- 类型、函数（含方法、构造函数）与属性/枚举成员的 XML 文档注释统一使用**中英双语，中文在上、英文在下**；两者表达同一份精炼契约，不各自扩写，也不在同一行混排。
+- XML 文档注释使用独立的 `<para>` 分隔中英文段落，保证源码与 IDE 提示均清晰换段：
+  ```csharp
+  /// <summary>
+  ///     <para>附着原生呈现表面并按指定物理像素尺寸建立 Swapchain。</para>
+  ///     <para>Attaches a native presentation surface and creates a swapchain at the specified physical pixel size.</para>
+  /// </summary>
+  ```
+- `<summary>` 简述职责与关键边界；必要的调用前提、失败行为与资源所有权放入 `<remarks>`、`<param>`、`<returns>` 或 `<exception>`，同样按中英双语 `<para>` 分段。
+- 函数内部的 `//` 或块注释使用精简中文（标识符与必要术语保留英文），只解释原因、约束或非显然决策，不逐行翻译代码。
+- 代码注释只描述当前有效的职责与契约，不堆积里程碑编号（如 M1/M6）、实施经过或未来阶段计划。
+
+### 4.3 构建验证与 Git 安全 / 提交规范
+
 - 每个可编译增量提交前运行 `dotnet build`；`Core` 相关逻辑变更同时运行 `dotnet test`。构建必须零 Error、零 Warning。
-- 提交信息使用 `<scope>: <imperative summary>` 格式，例如 `vulkan: add render pass cache`。
+- **Git 安全**：
+  - 未经用户明确要求，不执行 `git add`、`git commit`、`git push`、tag、PR 或 Release 操作。
+  - 提交前检查 `git status` 和 diff，只纳入本轮任务相关文件。
+  - 暂存时使用明确路径；禁止 `git add .` 和 `git add -A`。
+  - 禁止 `git reset --hard`、`git checkout .`、`git clean -fd`、未经授权的 `git stash` 和 `git commit --no-verify`。
+  - 不强制推送；rebase/merge 冲突只处理本轮确实修改的文件，其他文件发生冲突时停止并询问。
+- **用户明确要求提交时**：
+  - commit 必须原子化，同一功能的代码、重构和测试保持在同一个逻辑提交中。
+  - 格式为 `type: <准确描述>`（常用类型：`feat` / `fix` / `refactor` / `style` / `docs` / `test` / `chore`），例如 `chore: 升级版本需求`、`feat: 实现 RenderPass 缓存`。
+  - 默认使用简体中文；禁止 `update`、`fixed` 等模糊描述。
 
 ---
 

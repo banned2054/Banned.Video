@@ -53,7 +53,7 @@ TestResults/
 
 # zcode / AI 工具本地状态
 .zcode/
-.zcode*/
+.zcode*
 CLAUDE.local.md
 *.local.md
 
