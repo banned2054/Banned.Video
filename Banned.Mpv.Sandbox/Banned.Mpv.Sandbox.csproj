@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+    Banned.Mpv.Sandbox — Avalonia NativeControlHost 画质验收沙盒。
+    所有里程碑均通过 SyntheticTestBench 合成测试帧在此独立验收（见 AGENTS.md §3.6）。
+  -->
+	<PropertyGroup>
+		<OutputType>WinExe</OutputType>
+		<RootNamespace>Banned.Mpv.Sandbox</RootNamespace>
+		<AssemblyName>Banned.Mpv.Sandbox</AssemblyName>
+		<AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+		<BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+		<ApplicationManifest>app.manifest</ApplicationManifest>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Avalonia" Version="12.2.1" />
+		<PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+		<PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\Banned.Mpv.Avalonia\Banned.Mpv.Avalonia.csproj" />
+		<ProjectReference Include="..\Banned.Mpv.Core\Banned.Mpv.Core.csproj" />
+		<ProjectReference Include="..\Banned.Mpv.Vulkan\Banned.Mpv.Vulkan.csproj" />
+	</ItemGroup>
+
+</Project>

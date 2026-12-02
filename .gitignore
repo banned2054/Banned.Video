@@ -1,0 +1,98 @@
+## .NET / Visual Studio / Rider / zcode
+
+# 构建产物
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Ww][Ii][Nn]32/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+artifacts/
+publish/
+*.pdb
+*.cache
+
+# .NET 解决方案/项目缓存
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.rsuser
+_ReSharper*/
+*.[Rr]e[Ss]harper
+*.DotSettings.user
+*.sln.ide/
+*.VC.db
+*.VC.opendb
+
+# NuGet
+*.nupkg
+*.snupkg
+.nuget/
+packages/
+project.lock.json
+packages.lock.json.bak
+
+# 测试与覆盖率
+[Tt]est[Rr]esult*/
+[Bb]uild[Ll]og.*
+*.trx
+coverage*.json
+coverage*.xml
+coverage*.info
+coverage*.cobertura.xml
+TestResults/
+
+# zcode / AI 工具本地状态
+.zcode/
+.zcode*/
+CLAUDE.local.md
+*.local.md
+
+# 编译生成的 SPIR-V 产物（由构建期 glslc 生成，不纳入版本控制）
+**/Gen/*.spv
+**/Generated/*.spv
+**/Shaders/**/*.spv
+!**/Shaders/**/*.glsl
+
+# shaderc / 原生库本地副本（由开发者自行放置）
+**/runtimes/**/native/shaderc*.dll
+**/runtimes/**/native/libshaderc*.so
+**/runtimes/**/native/libshaderc*.dylib
+
+# 外部用户着色器（严禁打包进仓库）
+**/UserShaders/
+**/*.hook
+
+# 操作系统
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# 崩溃与临时文件
+*.tmp
+*.tmp.*
+*.bak
+*.swp
+*~
+*.pidb
+*.booproj
+*.svd
+*.pdb.meta
+*.mdb
+*.opendb
+*.opensdf
+*.sdf
+*.cachefile
+*.VC.db
+*.VC.VC.opendb

@@ -1,0 +1,192 @@
+# PLAN.md — 全局架构与里程碑总表
+
+> 本文件只记录 **顶层目标、模块边界、核心契约与各 Milestone 状态**。
+> 具体阶段的设计、接口草案与验收步骤请写入 `Docs/`；完成后的阶段文档归档到 `Docs/Archive/`。
+> 行为规范见 `AGENTS.md`，冲突时以 `AGENTS.md` 为准。
+
+---
+
+## 1. 项目愿景与定位
+
+**`Banned.Mpv`**（Apache-2.0 协议）——基于 **.NET 10 NativeAOT** 与 **Vulkan 1.1 核心集** 的原生高画质视频渲染引擎，兼容 mpv `.hook` 着色器、现代 HDR/去色带管线，并支持在 UI 上方无遮挡叠加界面。
+
+核心定位：
+
+- **原生**：不托管在浏览器、不引入 WebGPU，直接对接 Vulkan 1.1 与各平台原生窗口/合成系统。
+- **高画质**：以 mpv/libplacebo 级别为目标，提供 YUV 矩阵转换、HDR 色调映射、去色带、Bicubic 缩放、蓝噪声抖动。
+- **可扩展**：mpv `.hook` 生态着色器（Anime4K、FSRCNNX、NNEDI3 等）可直接加载，用户运行时自行提供本地文件。
+- **UI 友好与解耦**：核心引擎零 UI 依赖；首版以 Avalonia 12+ 为主宿主，并规划直出 Swapchain 与无 Airspace 共享显存合成双呈现路径，支持在视频上叠加半透明控制栏、OSD 与弹幕，同时可轻松扩展 WPF / WinForms / Uno 适配包。
+- **五平台覆盖**：
+  - Windows / Linux：原生 Vulkan 1.1，启动时动态探测纹理格式、用法与 Swapchain 能力。
+  - Android：图形门槛参考 API 29+（Vulkan 1.1）；首版发布运行时可选 Mono AOT，同时保持共享库 100% NativeAOT & Trimming 兼容。
+  - macOS / iOS：过渡期共用 MoltenVK（经 `CAMetalLayer` 呈现），在 M1 阶段即验证 iOS 合成帧上屏与打包链路，再决定原生 `Banned.Mpv.Metal` 后端优先级。
+- **洁净室**：所有算法依据公开标准独立实现，不翻译 LGPL 源码。
+
+---
+
+## 2. 多项目架构与职责边界
+
+```
+Banned.Mpv.slnx
+├── Banned.Mpv.Core        # 零图形 API 与零 UI 依赖的核心层
+├── Banned.Mpv.Vulkan      # Vulkan 1.1 渲染后端（严禁引用 UI 框架）
+├── Banned.Mpv.Avalonia    # Avalonia 12+ 薄 UI 适配层
+├── Banned.Mpv.Sandbox     # Avalonia 画质验收沙盒
+└── Banned.Mpv.Tests       # NUnit 单元测试
+```
+
+所有项目平铺在仓库根目录，不设 `src/` 与 `tests/` 中间层。
+
+### 2.1 `Banned.Mpv.Core`（零图形 API / 零 UI 依赖）
+
+| 组件 | 职责 |
+| --- | --- |
+| `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放。Core 中唯一定义的 GPU 抽象。 |
+| `NativeSurfaceHandle` | 纯值类型跨平台原生表面句柄（Win32 `HWND`/`HINSTANCE`、Xlib `Display`/`Window`、Wayland `Display`/`Surface`、Android `ANativeWindow`、Apple `CAMetalLayer`），用于解耦 UI 框架与渲染后端。 |
+| `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、PQ/HLG EOTF、BT.2390 滚降、OETF 预计算（SIMD 友好）。 |
+| `MpvHookParser` | mpv `.hook` 文件解析（`//!DESC`、`//!HOOK`、`//!BIND`、`//!SAVE`、`//!WIDTH`、`//!WHEN` 等指令）。`[GeneratedRegex]` + `ReadOnlySpan<char>`。 |
+| `RpnEvaluator` | `.hook` 指令参数与 `//!WHEN` 条件的逆波兰表达式求值器。 |
+| `SyntheticTestBench` | 合成测试帧生成（SMPTE 彩条、PQ 阶梯、暗场渐变、细线文字、斜线网格）。 |
+| 帧与色彩元数据模型 | `VideoFrameDescriptor`、`PixelFormat`（YUV420P/NV12/YUV420P10LE/P010）、`ColorPrimaries`、`TransferFunction`、`ColorRange`、`HdrMetadata`。 |
+
+**约束**：不得引用 `Vortice.Vulkan`、Avalonia 或任何图形/UI API 程序集；必须可在纯控制台与单元测试环境中运行。
+
+### 2.2 `Banned.Mpv.Vulkan`（Vulkan 1.1 渲染后端）
+
+| 组件 | 职责 |
+| --- | --- |
+| `VulkanContext` | Instance / Device / Queue / 1.1 能力探测 / Validation Layer 启停。 |
+| `VulkanSwapchainHost` | 基于 `NativeSurfaceHandle` 的平台表面创建、Swapchain 重建、2 Frames in Flight、呈现同步（直出模式）。 |
+| `VulkanSharedTextureTarget` | 外部可导出共享纹理呈现目标（Win32 DXGI / Linux DMA-BUF / Apple IOSurface / Android AHardwareBuffer），供 UI 合成器零拷贝叠加渲染（合成模式，M6）。 |
+| `VulkanTexturePool` | 中间纹理与 Staging Buffer 生命周期、格式协商、按尺寸复用。 |
+| `RenderPassCache` | `VkRenderPass` + `VkFramebuffer` 缓存与失效策略。 |
+| `StagingFrameUploader` | YUV/P010 平面上传、Stride 对齐、10-bit 双格式回退路径。 |
+| `VulkanGlsl450Rewriter` | 外部 `.hook` GLSL 改写：补全 `layout(set=0, binding=N)`、UBO/PushConstant、版本与扩展声明。 |
+| `ShadercCompiler` | `[LibraryImport]` 调用 `shaderc`，SPIR-V 哈希缓存与持久化。 |
+| 内置 GLSL 450 着色器 | `Shaders/` 下的矩阵、Deband、HDR、缩放、抖动着色器源码与 MSBuild `glslc` 编译管线。 |
+
+**约束**：只通过 `IVideoRenderEngine` 对外暴露；严禁引用任何 UI 框架包；不向 Core 泄漏任何 Vulkan 类型。
+
+### 2.3 `Banned.Mpv.Avalonia`（Avalonia 12+ 薄 UI 适配层）
+
+- 包版本策略：锁定 Avalonia 12 大版本区间（`[12.0.0, 13.0.0)`），不兼容 Avalonia 11。
+- 负责向操作系统/Avalonia 申请原生渲染宿主或合成视觉层，并将逻辑 `Bounds` 乘以 `RenderScaling` 转换为物理像素转发给渲染引擎（含最小化 0×0 保护）。
+- 提供两种承载模式：
+  - **直出宿主（M1 起步）**：基于 `NativeControlHost` 获取原生句柄并封装为 `NativeSurfaceHandle`，零拷贝直连 Swapchain，用于核心画质验证与全屏低延迟播放。
+  - **合成宿主（M6 落地）**：基于 Avalonia 12 `CompositionCustomVisualHandler` + `ICompositionImportedGpuImage` 导入外部共享显存纹理，使视频成为 Avalonia 视觉树中的普通一层，彻底消除 Airspace 遮挡，支持在视频上直接叠加半透明控制栏、OSD、圆角裁剪与弹幕。
+
+### 2.4 `Banned.Mpv.Sandbox`（Avalonia 验收沙盒）
+
+- 引用 `Core` + `Vulkan` + `Avalonia`（锁定具体 Avalonia 12.x 版本，确保构建可重复）。
+- 提供实时开关与参数调优面板：管线各阶段开关、`PeakNits` / `TargetNits`、Deband 强度、缩放滤镜、测试图切换；M6 起增加视频上方半透明 UI / OSD / 弹幕叠加验收场景。
+- 所有里程碑的验收入口：不依赖 FFmpeg，只用 `SyntheticTestBench` 合成帧。
+
+### 2.5 `Banned.Mpv.Tests`（NUnit）
+
+覆盖色彩数学、10-bit 归一化与回退决策、RPN 求值器、`.hook` 解析器、GLSL 450 改写器、`NativeSurfaceHandle` 契约校验。核心算法必须有数值断言（容差明确），不得只测"不抛异常"。
+
+---
+
+## 3. 固定渲染管线数据流
+
+```
+[Stage 0]   YUV/P010 Staging Upload    CPU -> staging buffer -> R8/R16 平面纹理
+    |
+[Stage 0.5] mpv .hook (LUMA)           用户外部亮度着色器，作用于原始亮度平面（YUV -> RGB 之前）
+    |                                   -> R16F（或原精度亮度纹理）
+[Stage 1]   YUV-to-RGB Matrix          BT.601/709/2020 + Limited/Full Range
+    |                                   -> RGBA16F
+[Stage 2]   Deband                     随机对称 4 点采样，缩放与 MAIN hook 之前
+    |                                   -> RGBA16F
+[Stage 3]   mpv .hook (MAIN)           用户外部 RGB 着色器，多 Pass 动态图
+    |                                   -> RGBA16F
+[Stage 4]   HDR EOTF + BT.2390 + Gamut + OETF
+    |   ST.2084 PQ / HLG EOTF -> BT.2390 PQ 域 Hermite 滚降
+    |   -> BT.2020 -> BT.709 色域映射 -> BT.1886 / sRGB OETF
+    |                                   -> RGBA16F
+[Stage 5]   Bicubic Scaling            Catmull-Rom 核
+    |                                   -> RGBA16F
+[Stage 6]   Blue-Noise Dithering       64x64 蓝噪声有序抖动，写入最终呈现目标前的最后一步
+    |                                   -> Swapchain 或 外部共享呈现纹理 (B8G8R8A8_UNORM / R8G8B8A8_UNORM)
+```
+
+**精度契约**：
+
+- 所有中间 Pass 默认 `VK_FORMAT_R16G16B16A16_SFLOAT`；单通道用 `R16_SFLOAT`，双通道用 `R16G16_SFLOAT`。
+- 10-bit 上传前探测 `VK_FORMAT_R16_UNORM`；缺失时回退 `R8G8_UNORM` 打包采样。
+- 只有 Stage 6 输出到最终 8-bit 呈现目标（Swapchain 或共享纹理）时才发生最终量化。
+
+---
+
+## 4. 6 个大里程碑
+
+### Milestone 1：Vulkan 1.1 底座、RenderPass 池与 Avalonia 直出宿主 `[ ]`
+
+- [ ] `VulkanContext`：Instance / Device / Queue 创建，Vulkan 1.1 能力探测，Debug 下 Validation Layer。
+- [ ] `VulkanSwapchainHost`：基于 `NativeSurfaceHandle` 创建平台表面、Swapchain 创建/重建、2 Frames in Flight。
+- [ ] `Banned.Mpv.Avalonia`：基于 `NativeControlHost` 的 `MpvVideoView` 直出宿主、DPI 物理像素换算与 0×0 最小化保护。
+- [ ] `VulkanTexturePool`：`RGBA16F` 中间纹理池化与复用。
+- [ ] `RenderPassCache`：`VkRenderPass` + `VkFramebuffer` 缓存。
+- [ ] 全屏三角形 Pass 与构建期 `glslc` 编译管线（`.spv` 嵌入程序集）。
+- [ ] 沙盒窗口显示 3 个 `RGBA16F` 中间 Pass 串联后的测试图案（可选同步验证 iOS MoltenVK 上屏与打包）。
+
+**验收标准**：3 个 `RGBA16F` 中间 Pass 串联输出测试图案；Validation Layer 零 Error / 零 Warning；窗口反复缩放与 DPI 切换无显存泄漏。
+
+### Milestone 2：Staging 帧上传、色彩矩阵与 Bicubic 缩放 `[ ]`
+
+- [ ] YUV420P / NV12 / YUV420P10LE / P010 上传与 Stride 对齐。
+- [ ] `R16_UNORM` 缺失时自动回退 `R8G8_UNORM` 打包采样。
+- [ ] BT.601 / BT.709 / BT.2020 矩阵 + Limited/Full Range 展宽。
+- [ ] Catmull-Rom Bicubic 缩放。
+- [ ] `SyntheticTestBench` 合成 SMPTE 彩条与斜线网格帧。
+
+**验收标准**：8-bit / 10-bit 合成 SMPTE 彩条色彩准确（数值容差内）；斜线缩放边缘清晰无明显锯齿或振铃。
+
+### Milestone 3：HDR 转 SDR 核心管线（PQ/HLG + BT.2390）`[ ]`
+
+- [ ] ST.2084 PQ EOTF / OETF 与 HLG EOTF。
+- [ ] BT.2020 → BT.709 色域映射。
+- [ ] BT.2390 PQ 域 Hermite 样条高光滚降（真实 EETF 实现）。
+- [ ] BT.1886 / sRGB OETF。
+- [ ] 沙盒实时调节 `PeakNits` / `TargetNits`。
+
+**验收标准**：0–10000 nits PQ 阶梯图高光保留层次不过曝；暗部不发灰、无硬切。
+
+### Milestone 4：动漫画质核心（Deband + 蓝噪声 Dithering）`[ ]`
+
+- [ ] 随机对称 4 点采样 Deband，置于缩放与 `MAIN` `.hook` 之前。
+- [ ] 内嵌 64×64 蓝噪声有序抖动，置于写入呈现目标前最后一步。
+- [ ] 沙盒实时开关与强度调节。
+
+**验收标准**：10-bit 暗场渐变图色带消除；细线文字不糊、无蠕变噪点。
+
+### Milestone 5：mpv `.hook` 编译器与动态多 Pass 渲染图 `[ ]`
+
+- [ ] `MpvHookParser`：完整支持 `//!DESC` / `//!HOOK` / `//!BIND` / `//!SAVE` / `//!WIDTH` / `//!HEIGHT` / `//!WHEN` 等指令。
+- [ ] `RpnEvaluator`：完整逆波兰表达式求值器。
+- [ ] `VulkanGlsl450Rewriter`：改写为显式 `layout(set=0, binding=N)` + UBO/PushConstant。
+- [ ] `ShadercCompiler`：`[LibraryImport]` P/Invoke 与 SPIR-V 哈希缓存。
+- [ ] 动态 `VulkanRenderGraph`：正确区分 `LUMA`（YUV→RGB 前）与 `MAIN`（YUV→RGB 后）挂接点，构建多 Pass 执行序列。
+
+**验收标准**：RPN / Parser 单测全绿；直接加载未修改的真实外部 Anime4K（`MAIN`）与 FSRCNNX（`LUMA`）`.glsl` 零报错跑通。
+
+### Milestone 6：无 Airspace UI 叠加合成呈现（Shared Texture Composition）`[ ]`
+
+- [ ] `Banned.Mpv.Vulkan`：支持外部可导出共享纹理呈现目标与跨 API 同步原语（Windows 首版落地 `VK_KHR_external_memory_win32` + `VK_KHR_external_semaphore_win32` / DXGI 共享句柄；预留 Linux DMA-BUF、Apple IOSurface、Android AHardwareBuffer 路径）。
+- [ ] `Banned.Mpv.Avalonia`：新增基于 Avalonia 12 `CompositionCustomVisualHandler` + `ICompositionImportedGpuImage` 的合成呈现宿主，与直出模式共享同一套高层控件 API。
+- [ ] `Banned.Mpv.Sandbox`：在实时渲染的合成视频上方直接叠加半透明控制栏、进度条、圆角裁剪与动态 OSD/弹幕。
+
+**验收标准**：视频上方半透明 Avalonia 控件、动画与弹幕正常混合无 Airspace 遮挡；全程零 CPU 纹理回读；Validation Layer 零 Error / 零 Warning。
+
+---
+
+## 5. 延后项清单（Explicitly Deferred）
+
+以下内容**明确不做**在当前 6 个里程碑内，不得以"顺手实现"的方式塞进现有阶段：
+
+- ICC 3D LUT 屏幕校色。
+- Lanczos / EWA 核采样。
+- 原生 `Banned.Mpv.Metal` 后端（macOS/iOS 过渡期仅 MoltenVK）。
+- 其他 UI 框架适配包（`Banned.Mpv.Wpf` / `Banned.Mpv.WinForms` / `Banned.Mpv.Uno`）。
+- 硬件解码器零拷贝互操作（D3D11VA / VAAPI / MediaCodec）。
+- 完整播放器上层编排：FFmpeg 解复用/解码集成、音频输出与音画同步（当前阶段引擎只接收已解码帧）。

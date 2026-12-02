@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+    Banned.Mpv.Core — 零图形 API 依赖核心层。
+    约束：不得引用 Vortice.Vulkan、Avalonia 或任何图形 API 程序集（见 AGENTS.md §3.3）。
+  -->
+	<PropertyGroup>
+		<RootNamespace>Banned.Mpv.Core</RootNamespace>
+		<AssemblyName>Banned.Mpv.Core</AssemblyName>
+	</PropertyGroup>
+
+</Project>

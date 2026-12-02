@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+    Banned.Mpv.Vulkan — Vulkan 1.1 核心集渲染后端。
+    约束：只通过 IVideoRenderEngine 对外暴露，不向 Core 泄漏 Vulkan 类型（见 AGENTS.md §3.2/3.3）。
+  -->
+	<PropertyGroup>
+		<RootNamespace>Banned.Mpv.Vulkan</RootNamespace>
+		<AssemblyName>Banned.Mpv.Vulkan</AssemblyName>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Vortice.Vulkan" Version="3.4.0" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\Banned.Mpv.Core\Banned.Mpv.Core.csproj" />
+	</ItemGroup>
+
+</Project>
