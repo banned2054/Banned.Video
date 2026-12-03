@@ -7,23 +7,123 @@
         Height="720"
         Background="#101418">
     <Grid RowDefinitions="Auto,*"
-          Margin="12">
+          Margin="10">
         <Border Grid.Row="0"
                 BorderBrush="#2A3138"
                 BorderThickness="1"
                 CornerRadius="4"
                 Background="#161B20"
                 Padding="10,8">
-            <StackPanel Orientation="Horizontal"
-                        Spacing="12">
-                <Button x:Name="SurfaceToggleButton"
-                        VerticalAlignment="Top"
-                        Content="分离表面 / Detach Surface"
-                        Click="OnToggleSurfaceClick" />
+            <StackPanel Spacing="8">
+                <WrapPanel Orientation="Horizontal"
+                           ItemSpacing="10"
+                           LineSpacing="6">
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Pattern" />
+                        <ComboBox x:Name="PatternComboBox"
+                                  MinWidth="160"
+                                  FontSize="12"
+                                  SelectedIndex="0"
+                                  SelectionChanged="OnFrameOptionChanged">
+                            <ComboBoxItem Content="SMPTE 彩条 (1280×720)" />
+                            <ComboBoxItem Content="斜线网格 (320×180)" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Format" />
+                        <ComboBox x:Name="FormatComboBox"
+                                  MinWidth="120"
+                                  FontSize="12"
+                                  SelectedIndex="0"
+                                  SelectionChanged="OnFrameOptionChanged">
+                            <ComboBoxItem Content="Yuv420P" />
+                            <ComboBoxItem Content="Nv12" />
+                            <ComboBoxItem Content="Yuv420P10Le" />
+                            <ComboBoxItem Content="P010" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Matrix" />
+                        <ComboBox x:Name="MatrixComboBox"
+                                  MinWidth="92"
+                                  FontSize="12"
+                                  SelectedIndex="1"
+                                  SelectionChanged="OnFrameOptionChanged">
+                            <ComboBoxItem Content="Bt601" />
+                            <ComboBoxItem Content="Bt709" />
+                            <ComboBoxItem Content="Bt2020" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Range" />
+                        <ComboBox x:Name="RangeComboBox"
+                                  MinWidth="92"
+                                  FontSize="12"
+                                  SelectedIndex="0"
+                                  SelectionChanged="OnFrameOptionChanged">
+                            <ComboBoxItem Content="Limited" />
+                            <ComboBoxItem Content="Full" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Filter" />
+                        <ComboBox x:Name="FilterComboBox"
+                                  MinWidth="112"
+                                  FontSize="12"
+                                  SelectedIndex="0"
+                                  SelectionChanged="OnFilterOptionChanged">
+                            <ComboBoxItem Content="CatmullRom" />
+                            <ComboBoxItem Content="Bilinear" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <CheckBox x:Name="ForceFallbackCheckBox"
+                              VerticalAlignment="Center"
+                              Foreground="#D0D8E0"
+                              FontSize="12"
+                              Content="Force R8G8 Fallback"
+                              IsCheckedChanged="OnForceFallbackChanged" />
+
+                    <Button x:Name="SurfaceToggleButton"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            Content="分离表面 / Detach Surface"
+                            Click="OnToggleSurfaceClick" />
+                </WrapPanel>
+
                 <TextBlock x:Name="DiagnosticsText"
                            VerticalAlignment="Center"
                            Foreground="#B8C2CC"
-                           FontSize="12"
+                           FontSize="11.5"
                            FontFamily="Cascadia Mono,Consolas"
                            TextWrapping="Wrap"
                            Text="正在初始化 Vulkan 后端… / Initializing Vulkan backend…" />
@@ -32,7 +132,7 @@
 
         <video:VideoView x:Name="VideoView"
                          Grid.Row="1"
-                         Margin="0,12,0,0"
+                         Margin="0,10,0,0"
                          HorizontalAlignment="Stretch"
                          VerticalAlignment="Stretch" />
     </Grid>
