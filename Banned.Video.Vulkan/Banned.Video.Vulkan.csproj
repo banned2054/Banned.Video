@@ -1,0 +1,153 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+    Banned.Video.Vulkan — Vulkan 1.1 核心集渲染后端。
+    约束：只通过 IVideoRenderEngine 对外暴露，不向 Core 泄漏 Vulkan 类型（见 AGENTS.md §3.2/3.3）。
+  -->
+	<PropertyGroup>
+		<RootNamespace>Banned.Video.Vulkan</RootNamespace>
+		<AssemblyName>Banned.Video.Vulkan</AssemblyName>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Vortice.Vulkan" Version="3.4.0" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
+	</ItemGroup>
+
+	<!--
+    内置 GLSL 450 着色器清单。源文件只跟踪 .vert/.frag；.spv 生成到 $(IntermediateOutputPath)shaders/，
+    由 .gitignore 的 **/Shaders/**/*.spv 与 [Oo]bj/ 规则排除，不进入仓库。
+  -->
+	<ItemGroup>
+		<_VulkanShaderSource Include="$(MSBuildProjectDirectory)\Shaders\*.vert;$(MSBuildProjectDirectory)\Shaders\*.frag" />
+	</ItemGroup>
+
+	<!--
+    构建设置：定位 glslc 可执行文件。
+    查找顺序：
+      1. MSBuild 属性 VULKAN_SDK / VK_SDK_PATH（可由 -p: 覆盖），随后是同名环境变量，二者都检查 Bin/、bin/、根目录；
+      2. PATH 中的每个目录；
+      3. 常见安装根目录 C:\VulkanSDK 与 %ProgramFiles%\VulkanSDK 下版本号最高的子目录。
+    使用 RoslynCodeTaskFactory 内联任务，避免依赖 PATH 上的外部脚本或额外包。
+  -->
+	<UsingTask TaskName="FindGlslcExecutable" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+		<ParameterGroup>
+			<VulkanSdk ParameterType="System.String" Required="false" />
+			<VkSdkPath ParameterType="System.String" Required="false" />
+			<GlslcPath ParameterType="System.String" Output="true" />
+			<Searched ParameterType="System.String" Output="true" />
+		</ParameterGroup>
+		<Task>
+			<Code Type="Fragment" Language="cs"><![CDATA[
+				var searched = new System.Collections.Generic.List<string>();
+				string found = null;
+				System.Action<string> consider = delegate(string candidate) {
+					if (string.IsNullOrEmpty(candidate)) return;
+					if (searched.Contains(candidate)) return;
+					searched.Add(candidate);
+					if (found == null && System.IO.File.Exists(candidate)) found = candidate;
+				};
+				var names = new[] { "glslc.exe", "glslc" };
+				// 优先使用 MSBuild 属性（可由 -p:VULKAN_SDK=... 覆盖），属性为空时回退到进程环境变量。
+				var roots = new[] {
+					VulkanSdk,
+					VkSdkPath,
+					System.Environment.GetEnvironmentVariable("VULKAN_SDK"),
+					System.Environment.GetEnvironmentVariable("VK_SDK_PATH")
+				};
+				foreach (var root in roots) {
+					if (string.IsNullOrEmpty(root)) continue;
+					var trimmed = root.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+					foreach (var name in names) {
+						consider(System.IO.Path.Combine(trimmed, "Bin", name));
+						consider(System.IO.Path.Combine(trimmed, "bin", name));
+						consider(System.IO.Path.Combine(trimmed, name));
+					}
+				}
+				var path = System.Environment.GetEnvironmentVariable("PATH") ?? "";
+				foreach (var dir in path.Split(new[] { System.IO.Path.PathSeparator }, System.StringSplitOptions.RemoveEmptyEntries)) {
+					var trimmedDir = dir.Trim().Trim('"');
+					if (trimmedDir.Length == 0) continue;
+					foreach (var name in names) consider(System.IO.Path.Combine(trimmedDir, name));
+				}
+				var sdkRoots = new[] {
+					"C:" + System.IO.Path.DirectorySeparatorChar + "VulkanSDK",
+					System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.ProgramFiles), "VulkanSDK")
+				};
+				foreach (var sdkRoot in sdkRoots) {
+					if (!System.IO.Directory.Exists(sdkRoot)) continue;
+					string best = null;
+					System.Version bestVersion = null;
+					foreach (var dir in System.IO.Directory.GetDirectories(sdkRoot)) {
+						System.Version parsed;
+						if (!System.Version.TryParse(System.IO.Path.GetFileName(dir), out parsed)) continue;
+						foreach (var name in names) {
+							var exe = System.IO.Path.Combine(dir, "Bin", name);
+							if (!System.IO.File.Exists(exe)) continue;
+							if (best == null || parsed > bestVersion) {
+								best = exe;
+								bestVersion = parsed;
+							}
+						}
+					}
+					if (best != null) {
+						searched.Add("highest-version:" + best);
+						if (found == null) found = best;
+					}
+				}
+				GlslcPath = found == null ? "" : found;
+				Searched = string.Join(" | ", searched);
+			]]></Code>
+		</Task>
+	</UsingTask>
+
+	<!--
+    构建期编译着色器：每个 .vert/.frag 生成 obj/<Configuration>/<TargetFramework>/shaders/<name>.<ext>.spv。
+    Inputs/Outputs 让 MSBuild 依据源文件与产物的时间戳跳过未变化项；FindGlslcExecutable 与 Error
+    仍会在目标执行时运行，保证工具缺失不会静默跳过。单个文件编译失败会使构建失败。
+  -->
+	<Target Name="CompileVulkanShaders"
+	        BeforeTargets="PrepareForBuild"
+	        Inputs="@(_VulkanShaderSource)"
+	        Outputs="@(_VulkanShaderSource->'$(IntermediateOutputPath)shaders\%(Filename)%(Extension).spv')">
+		<PropertyGroup>
+			<_VulkanShaderOutDir>$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'shaders'))</_VulkanShaderOutDir>
+		</PropertyGroup>
+		<MakeDir Directories="$(_VulkanShaderOutDir)" />
+		<FindGlslcExecutable VulkanSdk="$(VULKAN_SDK)" VkSdkPath="$(VK_SDK_PATH)">
+			<Output TaskParameter="GlslcPath" PropertyName="_GlslcPath" />
+			<Output TaskParameter="Searched" PropertyName="_GlslcSearched" />
+		</FindGlslcExecutable>
+		<Error Condition="'$(_GlslcPath)' == ''"
+		       Text="glslc was not found; built-in Vulkan shaders cannot be compiled. Install the Vulkan SDK (which provides Bin/glslc) or set the VULKAN_SDK environment variable to the SDK root. Searched: $(_GlslcSearched)" />
+		<Exec Command="&quot;$(_GlslcPath)&quot; --target-env=vulkan1.1 -O -o &quot;$(_VulkanShaderOutDir)\%(_VulkanShaderSource.Filename)%(_VulkanShaderSource.Extension).spv&quot; &quot;%(_VulkanShaderSource.FullPath)&quot;" />
+	</Target>
+
+	<!--
+    把生成的 .spv 作为 EmbeddedResource 声明，逻辑名固定为 Banned.Video.Vulkan.Shaders.<文件名>.spv（例如
+    Banned.Video.Vulkan.Shaders.fullscreen.vert.spv），运行时按此名称读取。
+    显式设置 LogicalName 与 ManifestResourceName，绕过默认按项目路径推导名称的规则。
+    该目标在 PrepareForBuild 之前完成声明，保证后续 AssignTargetPaths、SplitResourcesByCulture、
+    CreateManifestResourceNames 与 Csc 都能看到这些条目。
+  -->
+	<Target Name="DeclareVulkanShaderResources"
+	        BeforeTargets="PrepareForBuild"
+	        DependsOnTargets="CompileVulkanShaders">
+		<PropertyGroup>
+			<_VulkanShaderOutDir>$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'shaders'))</_VulkanShaderOutDir>
+		</PropertyGroup>
+		<ItemGroup>
+			<EmbeddedResource Include="@(_VulkanShaderSource->'$(_VulkanShaderOutDir)\%(Filename)%(Extension).spv')">
+				<LogicalName>Banned.Video.Vulkan.Shaders.%(Filename)%(Extension).spv</LogicalName>
+				<ManifestResourceName>Banned.Video.Vulkan.Shaders.%(Filename)%(Extension).spv</ManifestResourceName>
+				<Type>Non-Resx</Type>
+				<WithCulture>false</WithCulture>
+			</EmbeddedResource>
+		</ItemGroup>
+	</Target>
+
+</Project>
