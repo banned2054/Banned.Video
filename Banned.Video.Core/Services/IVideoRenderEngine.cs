@@ -1,4 +1,6 @@
-namespace Banned.Video.Core;
+using Banned.Video.Core.Models;
+
+namespace Banned.Video.Core.Services;
 
 /// <summary>
 ///     <para>粗粒度视频渲染后端契约，由 <c>Banned.Video.Vulkan</c> 或其他原生图形后端实现。</para>

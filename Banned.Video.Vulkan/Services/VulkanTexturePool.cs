@@ -1,7 +1,7 @@
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
-namespace Banned.Video.Vulkan;
+namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
 ///     <para>按尺寸与帧槽复用三个 Pass 的 <c>RGBA16F</c> 中间渲染目标，并为每个目标维护图像视图、采样器与描述符集。</para>

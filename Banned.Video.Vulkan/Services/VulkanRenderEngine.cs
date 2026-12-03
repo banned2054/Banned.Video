@@ -1,9 +1,11 @@
-using Banned.Video.Core;
+using Banned.Video.Core.Models;
+using Banned.Video.Core.Services;
+using Banned.Video.Vulkan.Models;
 using System.Runtime.InteropServices;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
-namespace Banned.Video.Vulkan;
+namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
 ///     <para>基于 Vulkan 1.1 的 <see cref="IVideoRenderEngine" /> 实现：管理 Instance、逻辑设备、Win32 呈现表面、Swapchain、帧同步与呈现回收。</para>

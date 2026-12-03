@@ -1,4 +1,4 @@
-namespace Banned.Video.Core;
+namespace Banned.Video.Core.Models;
 
 /// <summary>
 ///     <para>合成测试图案中的象限标识，按屏幕坐标划分。</para>

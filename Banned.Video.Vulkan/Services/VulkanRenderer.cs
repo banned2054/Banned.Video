@@ -1,7 +1,8 @@
+using Banned.Video.Vulkan.Utils;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
-namespace Banned.Video.Vulkan;
+namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
 ///     <para>录制合成图案的四个渲染 Pass：图案、水平翻转、线性亮度缩放与 sRGB 呈现，并管理管线、描述符与帧缓冲。</para>

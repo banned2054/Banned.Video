@@ -2,14 +2,15 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Platform;
 using Avalonia.Threading;
-using Banned.Video.Core;
+using Banned.Video.Core.Models;
+using Banned.Video.Core.Services;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 [assembly: InternalsVisibleTo("Banned.Video.Sandbox")]
 
-namespace Banned.Video.Avalonia;
+namespace Banned.Video.Avalonia.Presentation.Controls;
 
 /// <summary>
 ///     <para>基于 <see cref="NativeControlHost" /> 的 Avalonia 视频渲染宿主控件：把原生子窗口句柄、物理像素尺寸与 DPI 变化桥接到渲染引擎，并以固定节拍驱动整帧渲染。</para>

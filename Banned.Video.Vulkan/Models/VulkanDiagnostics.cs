@@ -1,4 +1,4 @@
-namespace Banned.Video.Vulkan;
+namespace Banned.Video.Vulkan.Models;
 
 /// <summary>
 ///     <para>Vulkan 后端运行状态快照，供宿主诊断面板展示，不包含任何可变的原生句柄。</para>

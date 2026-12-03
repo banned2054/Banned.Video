@@ -114,6 +114,13 @@ README 语言约定：
 ## 4. 编码与提交规范
 
 - 所有项目平铺在仓库根目录（`Banned.Video.Core` / `Banned.Video.Vulkan` / `Banned.Video.Avalonia` / `Banned.Video.Sandbox` / `Banned.Video.Tests`），不设 `src/` 或 `tests/` 中间层。
+- **项目内部目录规范**（在每个 `.csproj` 所在目录下按职责划分，命名空间与目录结构保持一致）：
+  - `Models/`：存储的数据结构（`enum`、`struct`、`record struct`、帧/色彩元数据、诊断快照等）。
+  - `Services/`：需要实例化、持有持久化状态的服务与管理类（含服务契约接口，如 `IVideoRenderEngine`、`VulkanContext`、`VulkanRenderer`、`StagingFrameUploader` 等）。
+  - `Utils/`：`static` 无状态工具类（如 `SyntheticTestBench`、`ColorPipelineMath`、`BuiltInShaders` 等）。
+  - `ViewModels/`：使用 MVVM 时存放 ViewModel。
+  - `Presentation/`：GUI 项目（`Banned.Video.Avalonia`、`Banned.Video.Sandbox`）的界面层目录，下分 `Presentation/Controls/`（自定义控件）、`Presentation/Views/`（窗口与视图）、`Presentation/Styles/`（样式与主题）；应用启动入口（`App.axaml(.cs)`、`Program.cs`、`app.manifest`）保留在应用项目根目录。
+  - 非 C# 资源目录（如 `Banned.Video.Vulkan/Shaders/`）保留在所属项目根下。
 - 测试框架统一使用 **NUnit**，不得引入 xUnit / MSTest 作为替代或补充。
 - 所有 `unsafe` 代码集中在 `Banned.Video.Vulkan` 的互操作与上传层，业务逻辑层不出现指针。
 - 公开 API 必须带中英双语 XML 文档注释（规则见下）；`Core` 的公开 API 视为对外契约，改动需同步 `PLAN.md` 的"核心契约"章节。

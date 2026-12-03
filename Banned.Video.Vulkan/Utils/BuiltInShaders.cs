@@ -1,6 +1,6 @@
 using System.Reflection;
 
-namespace Banned.Video.Vulkan;
+namespace Banned.Video.Vulkan.Utils;
 
 /// <summary>
 ///     <para>从程序集嵌入资源读取构建期编译的内置 GLSL 450 SPIR-V 字节码，并在类型初始化时缓存。</para>

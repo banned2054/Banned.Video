@@ -1,12 +1,13 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
-using Banned.Video.Vulkan;
+using Banned.Video.Vulkan.Models;
+using Banned.Video.Vulkan.Services;
 using System;
 using System.Diagnostics;
 using System.Text;
 
-namespace Banned.Video.Sandbox;
+namespace Banned.Video.Sandbox.Presentation.Views;
 
 /// <summary>
 ///     <para>沙盒主窗口：组装 Vulkan 渲染后端与原生视频宿主控件，并实时展示后端诊断与热路径分配统计。</para>

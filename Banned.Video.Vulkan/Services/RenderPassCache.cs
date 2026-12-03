@@ -1,7 +1,7 @@
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
-namespace Banned.Video.Vulkan;
+namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
 ///     <para>按附件配置缓存 <see cref="VkRenderPass" />，避免每帧或每次尺寸变化重复创建渲染通道。</para>

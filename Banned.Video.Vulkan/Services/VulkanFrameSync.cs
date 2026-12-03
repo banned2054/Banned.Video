@@ -1,7 +1,7 @@
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
-namespace Banned.Video.Vulkan;
+namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
 ///     <para>管理两个帧槽的 CommandPool、CommandBuffer、提交 Fence 与图像获取 Semaphore，实现帧间 CPU/GPU 重叠。</para>

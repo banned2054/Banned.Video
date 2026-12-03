@@ -1,4 +1,6 @@
-namespace Banned.Video.Core;
+using Banned.Video.Core.Models;
+
+namespace Banned.Video.Core.Utils;
 
 /// <summary>
 ///     <para>合成测试图案的固定调色板与 CPU 侧参考生成，供 NUnit 对照 GPU 管线语义。</para>

@@ -3,7 +3,7 @@ using System.Text;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
-namespace Banned.Video.Vulkan;
+namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
 ///     <para>封装 Vulkan Loader、Instance、调试回调与逻辑设备的创建与释放，并向渲染引擎暴露队列与设备能力。</para>

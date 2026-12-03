@@ -1,4 +1,5 @@
-using Banned.Video.Core;
+using Banned.Video.Core.Models;
+using Banned.Video.Core.Services;
 
 namespace Banned.Video.Tests;
 

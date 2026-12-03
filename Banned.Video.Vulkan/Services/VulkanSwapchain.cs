@@ -2,7 +2,7 @@ using System.Text;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
-namespace Banned.Video.Vulkan;
+namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
 ///     <para>封装 Swapchain、其图像视图与按图像索引分配的呈现 Semaphore，并负责呈现边界的图像布局转换。</para>

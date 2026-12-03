@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using Banned.Video.Sandbox.Presentation.Views;
 
 namespace Banned.Video.Sandbox;
 
