@@ -10,28 +10,34 @@ English | [简体中文](Docs/README.zh-CN.md)
 
 ## Status
 
-Milestone 1 — the Vulkan 1.1 foundation and the Avalonia direct-presentation host — is **complete and verified on Windows**. Milestones 2–6 (frame upload, color pipeline, HDR, debanding, `.hook` shaders, shared-texture composition) have not started yet. The current Vulkan backend accepts Win32 surfaces only; other platforms arrive in later milestones. APIs and internals may change. See [PLAN.md](PLAN.md) for the milestone roadmap.
+Milestones 1 and 2 are **complete and verified on Windows**. Milestone 1 delivered the Vulkan 1.1 foundation and the Avalonia direct-presentation host. Milestone 2 adds staging frame upload for `YUV420P` / `NV12` / `YUV420P10LE` / `P010` with stride alignment and per-format 16-bit capability probing (`R16_UNORM` for `YUV420P10LE`, plus `R16G16_UNORM` for `P010`) with automatic `R8G8_UNORM` fallback, BT.601 / BT.709 / BT.2020 matrices with Limited/Full range expansion, and Catmull-Rom bicubic scaling with aspect-preserving letterbox/pillarbox bars. Milestones 3–6 (HDR, debanding, `.hook` shaders, shared-texture composition) have not started yet. The current Vulkan backend accepts Win32 surfaces only; other platforms arrive in later milestones. APIs and internals may change. See [PLAN.md](PLAN.md) for the milestone roadmap.
 
 **Verified on Windows:**
 
 - Vulkan 1.1 instance and device creation with capability probing; Debug builds enable the Khronos validation layer, which reports zero errors and zero warnings (confirmed with a deliberate invalid-`sType` negative control that proves the log path works).
 - Win32 presentation surface created from `NativeSurfaceHandle`; swapchain creation and rebuild verified across 30 rapid consecutive resizes, minimize/restore (a 0×0 client area never creates a zero-sized swapchain), and surface detach/reattach, reusing the existing device where possible.
 - Swapchain selected `B8G8R8A8_UNORM` / `SRGB_NONLINEAR` with `FIFO` presentation, two frame slots, and per-image present semaphores. The instance reports API version 1.1.0, and the device is chosen by validating presentation support against the actual surface.
-- Three chained `RGBA16F` intermediate passes plus a final present pass (quadrant pattern → horizontal flip → linear 0.5 scale → sRGB encode). A real Win32 window shows the expected green/red/white/blue quadrants, and the measured linear components are 0.5029, i.e. half of the Pass 2 value.
-- Five built-in GLSL 450 shaders are compiled at build time with `glslc --target-env=vulkan1.1` and embedded into the assembly, so the runtime needs no shader compiler. The generated SPIR-V was separately verified with `spirv-val --target-env=vulkan1.1`.
+- Frame upload converts `YUV420P` / `NV12` / `YUV420P10LE` / `P010` planes to `RGBA16F` through the YUV-to-RGB pass, then scales to the target-sized `RGBA16F` intermediate with Catmull-Rom or bilinear filtering, and presents without a second sRGB OETF. A real Win32 window renders synthetic SMPTE bars and diagonal-grid frames.
+- Four built-in GLSL 450 shaders (`fullscreen.vert`, `yuv_to_rgb.frag`, `scale.frag`, `present_video.frag`) are compiled at build time with `glslc --target-env=vulkan1.1` and embedded into the assembly, so the runtime needs no shader compiler. The generated SPIR-V was separately verified with `spirv-val --target-env=vulkan1.1`.
+- SMPTE bar error stays within 1/255 for 8-bit formats and is 0/255 for 10-bit formats. Native 10-bit upload and the forced `R8G8_UNORM` fallback differ by 0 internally, with full-frame RMSE 0.018 (`YUV420P10LE`) / 0.000 (`P010`).
+- Catmull-Rom sharpness measures 51.53 versus 39.32 for bilinear, and letterbox/pillarbox bars render pure black.
+- A real-window self-check passes 24/24 in Debug (validation layer zero errors and zero warnings) and matches in Release across repeated runs.
 - Zero managed allocations on the steady-state render hot path (0 B/frame measured with `GC.GetAllocatedBytesForCurrentThread()` after warm-up, excluding rebuild frames).
-- Debug and Release cold builds with zero warnings and zero errors; 17/17 NUnit tests pass.
+- Debug and Release cold builds with zero warnings and zero errors; 45/45 NUnit tests pass.
 
 **Pending environment verification** (not yet run; not claimed as passed):
 
+- Linux / Android / macOS (MoltenVK) platforms — only Windows with Vulkan 1.1 has been exercised.
 - Cross-monitor DPI switching — the development machine has a single 96-DPI display.
 - RenderDoc (or equivalent) GPU frame capture for per-pass pixel evidence.
 - Application-level GPU object counts — currently substituted with external video-memory sampling.
+- The `R8G8_UNORM` fallback is exercised through a forced switch on hardware that supports `R16_UNORM`, not on a device that genuinely lacks the format.
+- Self-checks rely on screen captures, which can be obstructed by external topmost overlays; crash-scene capture on screenshot failure, automatic retry hardening, and GPU offscreen readback remain deferred.
 - iOS / MoltenVK on-device presentation and packaging — an optional parallel item.
 
 **Not yet included:**
 
-- FFmpeg demuxing and decoding; the renderer currently draws only synthetic frames, and the frame-upload path is scheduled for Milestone 2.
+- FFmpeg demuxing and decoding; the renderer consumes frames supplied through `SubmitFrame` and currently draws only synthetic frames.
 - mpv `.hook` parsing and compilation.
 - HDR EOTF, BT.2390 tone mapping, gamut mapping, and OETF.
 - Debanding and blue-noise dithering.
@@ -42,7 +48,7 @@ Milestone 1 — the Vulkan 1.1 foundation and the Avalonia direct-presentation h
 - **Native & Zero-GC Hot Path**: Targets .NET 10 NativeAOT & Trimming compatibility, leveraging `Span<T>`, SIMD, and `[GeneratedRegex]` with zero per-frame heap allocations on the render hot path.
 - **Vulkan 1.1 Core Baseline** — The `Vortice.Vulkan` backend targets Vulkan 1.1 with classic `VkRenderPass`, cached `VkFramebuffer` objects, and `vkCmdPipelineBarrier`.
 - **Planned High-Quality Video Pipeline**
-  - `YUV/P010` staging upload (with automatic `R16_UNORM` -> `R8G8_UNORM` fallback for 10-bit frames)
+  - `YUV/P010` staging upload (probes 16-bit texture support per 10-bit format: `R16_UNORM` for `YUV420P10LE`, plus `R16G16_UNORM` for `P010`, automatically falling back to `R8G8_UNORM` packed sampling when unavailable)
   - mpv `.hook` (`LUMA`) on raw luma plane before YUV-to-RGB conversion
   - BT.601 / BT.709 / BT.2020 matrix & Limited/Full range expansion
   - Symmetric 4-tap Deband
@@ -83,12 +89,13 @@ dotnet test Banned.Video.slnx -c Debug --no-build
 dotnet run --project Banned.Video.Sandbox -c Debug --no-build
 ```
 
-Running the sandbox opens a Win32 window (through Avalonia `NativeControlHost`) that renders the synthetic pattern: three `RGBA16F` intermediate passes followed by the final sRGB-encoded present pass. Debug builds enable the Vulkan validation layer, and the on-screen diagnostics panel reports the selected device, instance and device API versions, swapchain format, validation error/warning counts, and steady-state per-frame allocations.
+Running the sandbox opens a Win32 window (through Avalonia `NativeControlHost`) that renders synthetic video frames: the YUV-to-RGB pass, the Catmull-Rom scaling pass, and the final present pass. The sandbox exposes switches for test pattern, pixel format, color matrix, color range, and scaling filter. Debug builds enable the Vulkan validation layer, and the on-screen diagnostics panel reports the selected device, instance and device API versions, swapchain format, validation error/warning counts, and steady-state per-frame allocations.
 
 ## Documentation
 
 - [PLAN.md](PLAN.md) — Architecture boundaries, rendering pipeline, and milestone roadmap (Chinese)
 - [Docs/Archive/M1-VulkanBase.md](Docs/Archive/M1-VulkanBase.md) — Archived Milestone 1 design and acceptance record (Chinese; completed)
+- [Docs/Archive/M2-FrameUploadAndScaling.md](Docs/Archive/M2-FrameUploadAndScaling.md) — Archived Milestone 2 design and acceptance record: staging frame upload, color matrix & bicubic scaling (Chinese; completed)
 - [AGENTS.md](AGENTS.md) — Engineering standards and clean-room rules (Chinese)
 
 ## License

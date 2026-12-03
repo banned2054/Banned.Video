@@ -43,11 +43,11 @@ Banned.Video.slnx
 | --- | --- |
 | `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放。Core 中唯一定义的 GPU 抽象。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着表面后建立。 |
 | `NativeSurfaceHandle` | 纯值类型跨平台原生表面句柄（Win32 `HWND`/`HINSTANCE`、Xlib `Display`/`Window`、Wayland `Display`/`Surface`、Android `ANativeWindow`、Apple `CAMetalLayer`），用于解耦 UI 框架与渲染后端。 |
-| `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、PQ/HLG EOTF、BT.2390 滚降、OETF 预计算（SIMD 友好）。 |
+| `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、10-bit 归一化与 `R8G8_UNORM` 解包、Catmull-Rom 权重、PQ/HLG EOTF、BT.2390 滚降、OETF 预计算（SIMD 友好）。 |
 | `MpvHookParser` | mpv `.hook` 文件解析（`//!DESC`、`//!HOOK`、`//!BIND`、`//!SAVE`、`//!WIDTH`、`//!WHEN` 等指令）。`[GeneratedRegex]` + `ReadOnlySpan<char>`。 |
 | `RpnEvaluator` | `.hook` 指令参数与 `//!WHEN` 条件的逆波兰表达式求值器。 |
 | `SyntheticTestBench` | 合成测试帧生成（SMPTE 彩条、PQ 阶梯、暗场渐变、细线文字、斜线网格）。 |
-| 帧与色彩元数据模型 | `VideoFrameDescriptor`、`PixelFormat`（YUV420P/NV12/YUV420P10LE/P010）、`ColorPrimaries`、`TransferFunction`、`ColorRange`、`HdrMetadata`。 |
+| 帧与色彩元数据模型 | `VideoFrameDescriptor`、`VideoFramePlane`、`VideoFrameData`、`VideoRenderOptions`、`PixelFormat`（YUV420P/NV12/YUV420P10LE/P010）、`ScalingFilter`、`ColorPrimaries`、`TransferFunction`、`ColorRange`、`HdrMetadata`。 |
 
 **约束**：不得引用 `Vortice.Vulkan`、Avalonia 或任何图形/UI API 程序集；必须可在纯控制台与单元测试环境中运行。
 
@@ -58,9 +58,9 @@ Banned.Video.slnx
 | `VulkanContext` | Instance / Device / Queue / 1.1 能力探测 / Validation Layer 启停。 |
 | `VulkanSwapchain` / `VulkanFrameSync` | 基于 `NativeSurfaceHandle` 的平台表面创建、Swapchain 重建、2 Frames in Flight、呈现同步（直出模式）。 |
 | `VulkanSharedTextureTarget` | 外部可导出共享纹理呈现目标（Win32 DXGI / Linux DMA-BUF / Apple IOSurface / Android AHardwareBuffer），供 UI 合成器零拷贝叠加渲染（合成模式，M6）。 |
-| `VulkanTexturePool` | 中间纹理与 Staging Buffer 生命周期、格式协商、按尺寸复用。 |
+| `VulkanTexturePool` | 中间纹理与 Staging Buffer 生命周期、格式协商、按尺寸复用；源/目标双尺寸域 `RGBA16F` 中间纹理。 |
 | `RenderPassCache` | `VkRenderPass` 按附件配置缓存与失效策略；`VkFramebuffer` 与实际附件视图、尺寸同生命周期。 |
-| `StagingFrameUploader` | YUV/P010 平面上传、Stride 对齐、10-bit 双格式回退路径。 |
+| `StagingFrameUploader` | YUV/P010 平面上传、Stride 对齐、双帧槽持久映射 Staging Buffer、按帧世代跳过重复上传、按像素格式探测 16-bit 能力（`YUV420P10LE` 仅需 `R16_UNORM`，`P010` 另需 `R16G16_UNORM`）、缺失时回退 `R8G8_UNORM`。 |
 | `VulkanGlsl450Rewriter` | 外部 `.hook` GLSL 改写：补全 `layout(set=0, binding=N)`、UBO/PushConstant、版本与扩展声明。 |
 | `ShadercCompiler` | `[LibraryImport]` 调用 `shaderc`，SPIR-V 哈希缓存与持久化。 |
 | 内置 GLSL 450 着色器 | `Shaders/` 下的矩阵、Deband、HDR、缩放、抖动着色器源码与 MSBuild `glslc` 编译管线。 |
@@ -113,7 +113,7 @@ Banned.Video.slnx
 **精度契约**：
 
 - 所有中间 Pass 默认 `VK_FORMAT_R16G16B16A16_SFLOAT`；单通道用 `R16_SFLOAT`，双通道用 `R16G16_SFLOAT`。
-- 10-bit 上传前探测 `VK_FORMAT_R16_UNORM`；缺失时回退 `R8G8_UNORM` 打包采样。
+- 10-bit 上传前按像素格式探测 16-bit 纹理能力（`YUV420P10LE` 需 `VK_FORMAT_R16_UNORM`；`P010` 另需 `VK_FORMAT_R16G16_UNORM`）；缺失时回退 `R8G8_UNORM` 打包采样。
 - 只有 Stage 6 输出到最终 8-bit 呈现目标（Swapchain 或共享纹理）时才发生最终量化。
 
 ---
@@ -134,15 +134,17 @@ Banned.Video.slnx
 
 **验收状态**：Windows 必验项已通过（Debug/Release 冷构建零警告零错误、NUnit 17/17、验证层零 Error / 零 Warning、稳定态 0 B/frame）；受环境限制尚未执行的取证项见 §5。
 
-### Milestone 2：Staging 帧上传、色彩矩阵与 Bicubic 缩放 `[ ]`
+### Milestone 2：Staging 帧上传、色彩矩阵与 Bicubic 缩放 `[x]`
 
-- [ ] YUV420P / NV12 / YUV420P10LE / P010 上传与 Stride 对齐。
-- [ ] `R16_UNORM` 缺失时自动回退 `R8G8_UNORM` 打包采样。
-- [ ] BT.601 / BT.709 / BT.2020 矩阵 + Limited/Full Range 展宽。
-- [ ] Catmull-Rom Bicubic 缩放。
-- [ ] `SyntheticTestBench` 合成 SMPTE 彩条与斜线网格帧。
+- [x] YUV420P / NV12 / YUV420P10LE / P010 上传与 Stride 对齐。
+- [x] `R16_UNORM` 缺失时自动回退 `R8G8_UNORM` 打包采样。
+- [x] BT.601 / BT.709 / BT.2020 矩阵 + Limited/Full Range 展宽。
+- [x] Catmull-Rom Bicubic 缩放。
+- [x] `SyntheticTestBench` 合成 SMPTE 彩条与斜线网格帧。
 
 **验收标准**：8-bit / 10-bit 合成 SMPTE 彩条色彩准确（数值容差内）；斜线缩放边缘清晰无明显锯齿或振铃。
+
+**验收状态**：Windows 必验项已通过——Debug/Release 冷构建零警告零错误；NUnit 45/45 通过；4 个内置着色器 SPIR-V 经 `spirv-val --target-env vulkan1.1` 全部通过；真窗口自检 24/24 PASS（Debug 验证层 0 Error / 0 Warning，Release 复核一致），连续多轮复测通过，稳态 0 B/frame；4 格式 SMPTE 彩条误差 8-bit ≤ 1/255、10-bit 0/255，10-bit 原生与强制 `R8G8_UNORM` 回退内部差 0（全帧 RMSE 0.018 `YUV420P10LE` / 0.000 `P010`），Catmull-Rom 锐度 51.53 高于 Bilinear 39.32，Letterbox/Pillarbox 黑边纯黑。受环境限制尚未执行的取证项见 §5。评审修复轮复核（2026-12-03）：Debug/Release 冷构建零警告零错误，NUnit 45/45（Debug / Release）；自检以 `--selftest-screen` 在 150% 缩放副屏运行 24/24 PASS（Debug 验证层 0 Error / 0 Warning，稳态 0 B/frame）。
 
 ### Milestone 3：HDR 转 SDR 核心管线（PQ/HLG + BT.2390）`[ ]`
 
@@ -200,4 +202,12 @@ Banned.Video.slnx
 - 应用级 GPU 对象计数（当前以外部显存采样代替）。
 - iOS / MoltenVK 合成帧上屏、签名安装与前后台恢复（可选并行项）。
 
-M2–M6 尚未启动，其工作内容保留在 §4，不在此重复。
+以下 M2 受限与未测项待环境或工具就绪后补做，不改变 M2 的 Windows 必验结论：
+
+- Linux / Android / macOS(MoltenVK) 平台未实测（当前仅 Windows + Vulkan 1.1）。
+- 未接入 FFmpeg 真实解码帧；验收帧全部由 `SyntheticTestBench` 合成。
+- `R8G8_UNORM` 回退路径仅在支持 `R16_UNORM` 的硬件上通过强制开关验证，未在真实缺失该格式的设备上验证。
+- 跨显示器 DPI 运行中切换未验证（已完成 150% 缩放副屏上的静态运行自检；窗口在 100% / 150% 显示器之间移动时的 DPI 切换仍未验证）。
+- 自检以屏幕截屏取证，受外部置顶浮层遮挡影响（可用 `--selftest-screen=<WxH>` 把自检窗口放到空闲显示器上规避）；截屏失败现场落盘、自动重试加固与 GPU 离屏回读替代方案延后。
+
+M3–M6 尚未启动，其工作内容保留在 §4，不在此重复。
