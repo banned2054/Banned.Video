@@ -1,0 +1,39 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:video="using:Banned.Video.Avalonia"
+        x:Class="Banned.Video.Sandbox.MainWindow"
+        Title="Banned.Video Sandbox"
+        Width="1280"
+        Height="720"
+        Background="#101418">
+    <Grid RowDefinitions="Auto,*"
+          Margin="12">
+        <Border Grid.Row="0"
+                BorderBrush="#2A3138"
+                BorderThickness="1"
+                CornerRadius="4"
+                Background="#161B20"
+                Padding="10,8">
+            <StackPanel Orientation="Horizontal"
+                        Spacing="12">
+                <Button x:Name="SurfaceToggleButton"
+                        VerticalAlignment="Top"
+                        Content="分离表面 / Detach Surface"
+                        Click="OnToggleSurfaceClick" />
+                <TextBlock x:Name="DiagnosticsText"
+                           VerticalAlignment="Center"
+                           Foreground="#B8C2CC"
+                           FontSize="12"
+                           FontFamily="Cascadia Mono,Consolas"
+                           TextWrapping="Wrap"
+                           Text="正在初始化 Vulkan 后端… / Initializing Vulkan backend…" />
+            </StackPanel>
+        </Border>
+
+        <video:VideoView x:Name="VideoView"
+                         Grid.Row="1"
+                         Margin="0,12,0,0"
+                         HorizontalAlignment="Stretch"
+                         VerticalAlignment="Stretch" />
+    </Grid>
+</Window>
