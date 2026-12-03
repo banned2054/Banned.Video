@@ -40,7 +40,41 @@ namespace Banned.Video.Vulkan.Models;
 ///     <para>最近一次后端错误描述；没有错误时为 <see langword="null" />。</para>
 ///     <para>The most recent backend error description, or <see langword="null" /> when no error was recorded.</para>
 /// </param>
+/// <param name="Native16BitTextureSupported">
+///     <para>所选物理设备是否支持 <c>R16_UNORM</c> 与 <c>R16G16_UNORM</c> 作为采样与传输目标纹理。</para>
+///     <para>Whether the selected physical device supports <c>R16_UNORM</c> and <c>R16G16_UNORM</c> for sampled and transfer-destination textures.</para>
+/// </param>
+/// <param name="ActiveUploadPath">
+///     <para>当前生效的视频帧平面上传路径描述，尚无已提交帧时为 <c>n/a</c>。</para>
+///     <para>Description of the active video-frame plane upload path, or <c>n/a</c> when no frame has been submitted.</para>
+/// </param>
 public readonly record struct VulkanDiagnostics(
     uint InstanceApiVersion, uint DeviceApiVersion, uint DriverVersion,
     string DeviceName, string SwapchainFormat, bool ValidationEnabled,
-    uint ValidationErrorCount, uint ValidationWarningCount, string? LastError);
+    uint ValidationErrorCount, uint ValidationWarningCount, string? LastError,
+    bool Native16BitTextureSupported, string ActiveUploadPath)
+{
+    /// <summary>
+    ///     <para>获取或初始化所选物理设备是否支持 <c>R16_UNORM</c> 作为采样与传输目标纹理。</para>
+    ///     <para>Gets or initializes whether the selected physical device supports <c>R16_UNORM</c> as a sampled and transfer-destination texture.</para>
+    /// </summary>
+    public bool NativeR16UnormTextureSupported { get; init; }
+
+    /// <summary>
+    ///     <para>获取或初始化所选物理设备的 <c>R16_UNORM</c> 格式特性是否包含硬件线性过滤（<c>SampledImageFilterLinear</c>）。</para>
+    ///     <para>Gets or initializes whether the <c>R16_UNORM</c> format features of the selected physical device include hardware linear filtering (<c>SampledImageFilterLinear</c>).</para>
+    /// </summary>
+    public bool NativeR16UnormLinearFilterSupported { get; init; }
+
+    /// <summary>
+    ///     <para>获取或初始化所选物理设备是否支持 <c>R16G16_UNORM</c> 作为采样与传输目标纹理。</para>
+    ///     <para>Gets or initializes whether the selected physical device supports <c>R16G16_UNORM</c> as a sampled and transfer-destination texture.</para>
+    /// </summary>
+    public bool NativeR16G16UnormTextureSupported { get; init; }
+
+    /// <summary>
+    ///     <para>获取或初始化所选物理设备的 <c>R16G16_UNORM</c> 格式特性是否包含硬件线性过滤（<c>SampledImageFilterLinear</c>）。</para>
+    ///     <para>Gets or initializes whether the <c>R16G16_UNORM</c> format features of the selected physical device include hardware linear filtering (<c>SampledImageFilterLinear</c>).</para>
+    /// </summary>
+    public bool NativeR16G16UnormLinearFilterSupported { get; init; }
+}

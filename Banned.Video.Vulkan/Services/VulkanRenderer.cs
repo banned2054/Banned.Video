@@ -1,30 +1,40 @@
+using Banned.Video.Core.Models;
+using Banned.Video.Core.Utils;
+using Banned.Video.Vulkan.Models;
 using Banned.Video.Vulkan.Utils;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
 namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
-///     <para>录制合成图案的四个渲染 Pass：图案、水平翻转、线性亮度缩放与 sRGB 呈现，并管理管线、描述符与帧缓冲。</para>
-///     <para>Records the four synthetic-pattern passes — pattern, horizontal flip, linear luminance scale and sRGB presentation — and owns the pipelines, descriptors and framebuffers.</para>
+///     <para>录制视频帧的 YUV 转 RGB、缩放与最终呈现三个渲染 Pass，并管理管线、描述符布局、双域纹理池与帧缓冲。</para>
+///     <para>Records the YUV-to-RGB, scaling, and final presentation passes for video frames, and owns the pipelines, descriptor layouts, two-domain texture pool, and framebuffers.</para>
 /// </summary>
 /// <remarks>
 ///     <para>
-///         三个中间 Pass 写入 <c>VK_FORMAT_R16G16B16A16_SFLOAT</c> 纹理，最终 Pass 直接写入 Swapchain 图像。
-///         所有图像布局转换都由本类型在 <see cref="Render" /> 内用显式 <c>vkCmdPipelineBarrier</c> 完成，
-///         RenderPass 的初始与最终布局保持一致，不产生隐式转换。录制过程零托管堆分配。
+///         源分辨率 YUV 转 RGB 与目标分辨率缩放两个中间 Pass 均写入 <c>VK_FORMAT_R16G16B16A16_SFLOAT</c> 纹理，
+///         最终呈现 Pass 直接写入 Swapchain 图像。所有图像布局转换都由本类型在录制期用显式
+///         <c>vkCmdPipelineBarrier</c> 完成，RenderPass 的初始与最终布局保持一致，不产生隐式转换。
+///         录制热路径严格零托管堆分配。
 ///     </para>
 ///     <para>
-///         The three intermediate passes write to <c>VK_FORMAT_R16G16B16A16_SFLOAT</c> textures and the final pass writes
-///         directly to the swapchain image. Every image layout transition is performed here inside <see cref="Render" />
-///         with explicit <c>vkCmdPipelineBarrier</c> calls, and render passes keep identical initial and final layouts so
-///         no implicit transition occurs. Recording performs no managed heap allocation.
+///         Both intermediate passes (source-resolution YUV-to-RGB and target-resolution scaling) write to
+///         <c>VK_FORMAT_R16G16B16A16_SFLOAT</c> textures, and the final presentation pass writes directly to the swapchain
+///         image. Every image layout transition is recorded explicitly with <c>vkCmdPipelineBarrier</c>, while render
+///         passes keep identical initial and final layouts so no implicit transitions occur. Recording performs zero
+///         managed heap allocations.
 ///     </para>
 /// </remarks>
 internal sealed unsafe class VulkanRenderer : IDisposable
 {
-    private const uint TextureBinding = 1;
+    private const uint SingleTextureBinding = 0;
+    private const uint YuvPlaneBindingCount = 3;
     private const int FullscreenVertexCount = 3;
+    private const uint YuvPushConstantSize = 96;
+    private const uint ScalePushConstantSize = 48;
     private const VkFormat IntermediateFormat = VkFormat.R16G16B16A16Sfloat;
 
     // 入口点名称只在管线创建路径使用；静态 UTF-8 缓冲区避免每次创建时重新编码。
@@ -35,31 +45,40 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     private readonly VkDeviceApi _deviceApi;
     private readonly RenderPassCache _renderPassCache;
     private readonly VulkanTexturePool _texturePool;
+    private readonly VkFramebuffer[] _sourceFramebuffers = new VkFramebuffer[VulkanTexturePool.FrameSlotCount];
+    private readonly VkFramebuffer[] _targetFramebuffers = new VkFramebuffer[VulkanTexturePool.FrameSlotCount];
 
     private VkShaderModule _fullscreenVertexModule;
-    private VkShaderModule _patternFragmentModule;
-    private VkShaderModule _flipFragmentModule;
+    private VkShaderModule _yuvToRgbFragmentModule;
     private VkShaderModule _scaleFragmentModule;
-    private VkShaderModule _presentFragmentModule;
-    private VkDescriptorSetLayout _descriptorSetLayout;
-    private VkPipelineLayout _pipelineLayout;
-    private VkPipeline _patternPipeline;
-    private VkPipeline _flipPipeline;
-    private VkPipeline _scalePipeline;
-    private VkRenderPass _intermediateRenderPass;
+    private VkShaderModule _presentVideoFragmentModule;
 
-    private VkFramebuffer[] _intermediateFramebuffers = Array.Empty<VkFramebuffer>();
-    private VkFramebuffer[] _presentFramebuffers = Array.Empty<VkFramebuffer>();
+    private VkDescriptorSetLayout _yuvDescriptorSetLayout;
+    private VkDescriptorSetLayout _singleTextureDescriptorSetLayout;
+
+    private VkPipelineLayout _yuvPipelineLayout;
+    private VkPipelineLayout _scalePipelineLayout;
+    private VkPipelineLayout _presentPipelineLayout;
+
+    private VkPipeline _yuvPipeline;
+    private VkPipeline _scalePipeline;
     private VkPipeline _presentPipeline = VkPipeline.Null;
+
+    private VkRenderPass _intermediateRenderPass;
     private VkRenderPass _presentRenderPass = VkRenderPass.Null;
     private VkFormat _presentFormat = VkFormat.Undefined;
+
+    private VkFramebuffer[] _presentFramebuffers = Array.Empty<VkFramebuffer>();
+
+    private VkExtent2D _sourceExtent;
     private VkExtent2D _extent;
+    private bool _sourceResourcesCreated;
     private bool _swapchainResourcesCreated;
     private bool _disposed;
 
     /// <summary>
-    ///     <para>加载内置着色器、创建描述符集布局、管线布局与三个中间 Pass 管线，并建立空的纹理池。</para>
-    ///     <para>Loads the built-in shaders, creates the descriptor set layout, pipeline layout and the three intermediate-pass pipelines, and prepares an empty texture pool.</para>
+    ///     <para>加载内置着色器，创建描述符集布局、管线布局与中间 Pass 管线，并初始化双域中间纹理池。</para>
+    ///     <para>Loads built-in shaders, creates descriptor set layouts, pipeline layouts, and intermediate pipelines, and initializes the two-domain intermediate texture pool.</para>
     /// </summary>
     /// <param name="context">
     ///     <para>已创建逻辑设备的 Vulkan 上下文。</para>
@@ -70,44 +89,44 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     ///     <para>The presentation target; its swapchain and format may be created after construction.</para>
     /// </param>
     /// <exception cref="InvalidOperationException">
-    ///     <para>逻辑设备尚未创建，或嵌入的 SPIR-V 资源缺失或损坏。</para>
-    ///     <para>The logical device is missing, or an embedded SPIR-V resource is missing or malformed.</para>
+    ///     <para>逻辑设备尚未创建、Push Constant 布局字节数与着色器契约不符，或嵌入的 SPIR-V 资源缺失或损坏。</para>
+    ///     <para>The logical device is missing, push-constant struct sizes do not match the shader contract, or an embedded SPIR-V resource is missing or malformed.</para>
     /// </exception>
-    /// <remarks>
-    ///     <para>
-    ///         呈现管线依赖 Swapchain 格式，因此在 <see cref="CreateSwapchainResources" /> 中按需创建；
-    ///         构造失败时已创建的原生对象会立即回收。
-    ///     </para>
-    ///     <para>
-    ///         The presentation pipeline depends on the swapchain format and is therefore created on demand by
-    ///         <see cref="CreateSwapchainResources" />; objects created before a constructor failure are released immediately.
-    ///     </para>
-    /// </remarks>
     internal VulkanRenderer(VulkanContext context, VulkanSwapchain swapchain)
     {
+        if (sizeof(YuvToRgbPushConstants) != YuvPushConstantSize)
+            throw new InvalidOperationException($"YuvToRgbPushConstants 大小应为 {YuvPushConstantSize} 字节，实际为 {sizeof(YuvToRgbPushConstants)} 字节。");
+
+        if (sizeof(ScalePushConstants) != ScalePushConstantSize)
+            throw new InvalidOperationException($"ScalePushConstants 大小应为 {ScalePushConstantSize} 字节，实际为 {sizeof(ScalePushConstants)} 字节。");
+
         _context = context;
         _swapchain = swapchain;
         _deviceApi = context.DeviceApi;
         _renderPassCache = new RenderPassCache(context);
 
-        // 描述符布局与纹理池不创建原生图像，先于可能失败的部分完成赋值，保证构造失败时 Dispose 仍有完整对象可回收。
-        _descriptorSetLayout = CreateDescriptorSetLayout();
-        _texturePool = new VulkanTexturePool(context, _descriptorSetLayout, TextureBinding);
+        _singleTextureDescriptorSetLayout = CreateSingleTextureDescriptorSetLayout();
+        _texturePool = new VulkanTexturePool(context, _singleTextureDescriptorSetLayout, SingleTextureBinding);
 
         try
         {
-            _fullscreenVertexModule = CreateShaderModule(BuiltInShaders.FullscreenVertex, "fullscreen.vert");
-            _patternFragmentModule = CreateShaderModule(BuiltInShaders.PatternFragment, "pattern.frag");
-            _flipFragmentModule = CreateShaderModule(BuiltInShaders.FlipFragment, "flip.frag");
-            _scaleFragmentModule = CreateShaderModule(BuiltInShaders.ScaleFragment, "scale.frag");
-            _presentFragmentModule = CreateShaderModule(BuiltInShaders.PresentFragment, "present.frag");
+            _yuvDescriptorSetLayout = CreateYuvDescriptorSetLayout();
 
-            _pipelineLayout = CreatePipelineLayout(_descriptorSetLayout);
+            _fullscreenVertexModule = CreateShaderModule(BuiltInShaders.FullscreenVertex, "fullscreen.vert");
+            _yuvToRgbFragmentModule = CreateShaderModule(BuiltInShaders.YuvToRgbFragment, "yuv_to_rgb.frag");
+            _scaleFragmentModule = CreateShaderModule(BuiltInShaders.ScaleFragment, "scale.frag");
+            _presentVideoFragmentModule = CreateShaderModule(BuiltInShaders.PresentVideoFragment, "present_video.frag");
+
+            _yuvPipelineLayout = CreatePipelineLayout(_yuvDescriptorSetLayout, YuvPushConstantSize);
+            _scalePipelineLayout = CreatePipelineLayout(_singleTextureDescriptorSetLayout, ScalePushConstantSize);
+            _presentPipelineLayout = CreatePipelineLayout(_singleTextureDescriptorSetLayout, 0);
+
             _intermediateRenderPass = _renderPassCache.GetIntermediate(IntermediateFormat);
 
-            _patternPipeline = CreatePipeline(_intermediateRenderPass, _fullscreenVertexModule, _patternFragmentModule, "pattern");
-            _flipPipeline = CreatePipeline(_intermediateRenderPass, _fullscreenVertexModule, _flipFragmentModule, "flip");
-            _scalePipeline = CreatePipeline(_intermediateRenderPass, _fullscreenVertexModule, _scaleFragmentModule, "scale");
+            _yuvPipeline = CreatePipeline(
+                _intermediateRenderPass, _yuvPipelineLayout, _fullscreenVertexModule, _yuvToRgbFragmentModule, "yuv_to_rgb");
+            _scalePipeline = CreatePipeline(
+                _intermediateRenderPass, _scalePipelineLayout, _fullscreenVertexModule, _scaleFragmentModule, "scale");
         }
         catch
         {
@@ -117,27 +136,65 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     }
 
     /// <summary>
-    ///     <para>按当前 Swapchain 尺寸重建中间纹理、中间与呈现帧缓冲，并确保呈现管线匹配当前 Swapchain 格式。</para>
-    ///     <para>Rebuilds the intermediate textures, intermediate and presentation framebuffers at the current swapchain size, and ensures the presentation pipeline matches the current swapchain format.</para>
+    ///     <para>获取 YUV 三平面输入描述符集布局（<c>set = 0, binding = 0, 1, 2</c>），供上传器分配兼容描述符集。</para>
+    ///     <para>Gets the three-plane YUV input descriptor set layout (<c>set = 0, binding = 0, 1, 2</c>) for allocating compatible descriptor sets in the uploader.</para>
     /// </summary>
-    /// <exception cref="InvalidOperationException">
-    ///     <para>Swapchain 尚未创建或尺寸为零。</para>
-    ///     <para>The swapchain is not created yet or its extent is zero.</para>
-    /// </exception>
-    /// <exception cref="NotSupportedException">
-    ///     <para>设备不支持所需的中间纹理格式或尺寸。</para>
-    ///     <para>The device does not support the required intermediate texture format or size.</para>
-    /// </exception>
+    internal VkDescriptorSetLayout YuvDescriptorSetLayout => _yuvDescriptorSetLayout;
+
+    /// <summary>
+    ///     <para>确保源分辨率中间纹理与源帧缓冲匹配指定的视频帧尺寸；尺寸未变化时直接复用。</para>
+    ///     <para>Ensures source-resolution intermediate textures and framebuffers match the specified video frame size, reusing them when unchanged.</para>
+    /// </summary>
+    /// <param name="srcWidth">
+    ///     <para>视频帧宽度（像素），必须大于 0。</para>
+    ///     <para>Video frame width in pixels; must be positive.</para>
+    /// </param>
+    /// <param name="srcHeight">
+    ///     <para>视频帧高度（像素），必须大于 0。</para>
+    ///     <para>Video frame height in pixels; must be positive.</para>
+    /// </param>
     /// <remarks>
-    ///     <para>
-    ///         调用方必须先保证 GPU 空闲并已销毁引用旧帧缓冲的同步对象；本方法会先释放旧尺寸资源再重建。
-    ///         重复调用是安全的。
-    ///     </para>
-    ///     <para>
-    ///         The caller must first ensure the GPU is idle and that synchronization objects referencing the old
-    ///         framebuffers are gone; this method releases the old size-dependent resources before rebuilding.
-    ///         Repeated calls are safe.
-    ///     </para>
+    ///     <para>调用方必须先保证 GPU 空闲；本方法不触碰目标尺寸与 Swapchain 资源。</para>
+    ///     <para>The caller must ensure the GPU is idle first; this method does not touch target-size or swapchain resources.</para>
+    /// </remarks>
+    internal void EnsureSourceResources(uint srcWidth, uint srcHeight)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (srcWidth == 0) throw new ArgumentOutOfRangeException(nameof(srcWidth), "源纹理宽度必须为正。");
+        if (srcHeight == 0) throw new ArgumentOutOfRangeException(nameof(srcHeight), "源纹理高度必须为正。");
+
+        if (_sourceResourcesCreated && _sourceExtent.width == srcWidth && _sourceExtent.height == srcHeight) return;
+
+        DestroySourceResources();
+
+        VkExtent2D extent = new(srcWidth, srcHeight);
+        try
+        {
+            _texturePool.EnsureSourceSize(srcWidth, srcHeight);
+
+            for (int slot = 0; slot < VulkanTexturePool.FrameSlotCount; slot++)
+            {
+                _sourceFramebuffers[slot] = CreateFramebuffer(
+                    _intermediateRenderPass, _texturePool.GetSourceView(slot), extent);
+            }
+        }
+        catch
+        {
+            DestroySourceResources();
+            throw;
+        }
+
+        _sourceExtent = extent;
+        _sourceResourcesCreated = true;
+    }
+
+    /// <summary>
+    ///     <para>按当前 Swapchain 尺寸重建目标分辨率中间纹理、目标与呈现帧缓冲，并确保呈现管线匹配 Swapchain 格式。</para>
+    ///     <para>Rebuilds target-resolution intermediate textures, target and presentation framebuffers at the current swapchain extent, and ensures the presentation pipeline matches the swapchain format.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>调用方必须先保证 GPU 空闲；本方法不释放或重建源分辨率域资源。</para>
+    ///     <para>The caller must ensure the GPU is idle first; this method does not release or rebuild source-resolution domain resources.</para>
     /// </remarks>
     internal void CreateSwapchainResources()
     {
@@ -151,14 +208,13 @@ internal sealed unsafe class VulkanRenderer : IDisposable
 
         try
         {
-            _texturePool.EnsureSize(extent.width, extent.height);
-            CreateIntermediateFramebuffers(extent);
+            _texturePool.EnsureTargetSize(extent.width, extent.height);
+            CreateTargetFramebuffers(extent);
             EnsurePresentPipeline();
             CreatePresentFramebuffers(extent);
         }
         catch
         {
-            // 建立中途失败时回到"无呈现资源"状态，避免调用方持有半初始化的帧缓冲。
             DestroySwapchainResources();
             throw;
         }
@@ -168,13 +224,9 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     }
 
     /// <summary>
-    ///     <para>销毁中间与呈现帧缓冲，并释放纹理池中与尺寸相关的图像、视图、采样器与描述符集。</para>
-    ///     <para>Destroys the intermediate and presentation framebuffers and releases the size-dependent images, views, samplers and descriptor sets of the texture pool.</para>
+    ///     <para>销毁目标分辨率帧缓冲、呈现帧缓冲及纹理池目标域资源，保留源分辨率域资源以支持 Swapchain 缩放复用。</para>
+    ///     <para>Destroys target and presentation framebuffers and releases the texture pool's target domain while preserving source-domain resources across swapchain resizes.</para>
     /// </summary>
-    /// <remarks>
-    ///     <para>调用方必须先保证 GPU 空闲；重复调用是幂等的。</para>
-    ///     <para>The caller must ensure the GPU is idle first; repeated calls are idempotent.</para>
-    /// </remarks>
     internal void DestroySwapchainResources()
     {
         _swapchainResourcesCreated = false;
@@ -183,9 +235,9 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         {
             VkDeviceApi deviceApi = _context.DeviceApi;
 
-            for (int i = 0; i < _intermediateFramebuffers.Length; i++)
+            for (int i = 0; i < _targetFramebuffers.Length; i++)
             {
-                if (_intermediateFramebuffers[i].IsNotNull) deviceApi.vkDestroyFramebuffer(_intermediateFramebuffers[i]);
+                if (_targetFramebuffers[i].IsNotNull) deviceApi.vkDestroyFramebuffer(_targetFramebuffers[i]);
             }
 
             for (int i = 0; i < _presentFramebuffers.Length; i++)
@@ -194,100 +246,152 @@ internal sealed unsafe class VulkanRenderer : IDisposable
             }
         }
 
-        _intermediateFramebuffers = Array.Empty<VkFramebuffer>();
+        Array.Clear(_targetFramebuffers);
         _presentFramebuffers = Array.Empty<VkFramebuffer>();
         _extent = default;
 
-        _texturePool.Release();
+        _texturePool.ReleaseTarget();
     }
 
     /// <summary>
-    ///     <para>在一个已开始录制的 CommandBuffer 中依次录制图案、翻转、缩放与呈现四个 Pass，并插入所需的图像布局与访问同步屏障。</para>
-    ///     <para>Records the pattern, flip, scale and presentation passes into an already-begun command buffer, inserting the required image layout and access synchronization barriers.</para>
+    ///     <para>当尚未提交任何视频帧时，仅对指定 Swapchain 图像执行一次清屏为纯黑不透明的呈现通道。</para>
+    ///     <para>Executes a single clear-to-opaque-black presentation pass on the specified swapchain image when no video frame has been submitted yet.</para>
     /// </summary>
     /// <param name="cmd">
-    ///     <para>处于录制状态的 CommandBuffer。</para>
-    ///     <para>The command buffer in recording state.</para>
+    ///     <para>处于录制状态的命令缓冲。</para>
+    ///     <para>Command buffer currently in recording state.</para>
+    /// </param>
+    /// <param name="swapchainExtent">
+    ///     <para>当前 Swapchain 图像尺寸。</para>
+    ///     <para>Current swapchain image extent.</para>
+    /// </param>
+    /// <param name="imageIndex">
+    ///     <para>本帧获取到的 Swapchain 图像索引。</para>
+    ///     <para>Acquired swapchain image index for the current frame.</para>
+    /// </param>
+    internal void RenderEmpty(VkCommandBuffer cmd, VkExtent2D swapchainExtent, uint imageIndex)
+    {
+        ValidatePresentArguments(swapchainExtent, imageIndex);
+
+        BeginPass(cmd, _presentFramebuffers[imageIndex], _presentRenderPass, swapchainExtent);
+        _deviceApi.vkCmdEndRenderPass(cmd);
+    }
+
+    /// <summary>
+    ///     <para>录制 YUV 转 RGB（源分辨率）、Letterbox 缩放（目标分辨率）与最终呈现三个 Pass，全程零托管堆分配。</para>
+    ///     <para>Records the YUV-to-RGB (source resolution), letterbox scaling (target resolution), and final presentation passes with zero managed heap allocations.</para>
+    /// </summary>
+    /// <param name="cmd">
+    ///     <para>处于录制状态的命令缓冲。</para>
+    ///     <para>Command buffer currently in recording state.</para>
     /// </param>
     /// <param name="frameSlot">
-    ///     <para>帧槽索引，决定写入哪一组中间纹理。</para>
-    ///     <para>The frame slot index that selects the intermediate texture set to write.</para>
+    ///     <para>当前帧槽索引（0 或 1）。</para>
+    ///     <para>Current frame slot index (0 or 1).</para>
     /// </param>
-    /// <param name="extent">
-    ///     <para>渲染范围，必须与 <see cref="CreateSwapchainResources" /> 使用的尺寸一致。</para>
-    ///     <para>The render extent, which must match the size used by <see cref="CreateSwapchainResources" />.</para>
+    /// <param name="swapchainExtent">
+    ///     <para>当前 Swapchain 渲染范围。</para>
+    ///     <para>Current swapchain render extent.</para>
     /// </param>
     /// <param name="imageIndex">
     ///     <para>本帧获取到的 Swapchain 图像索引，其布局必须已由调用方转换为 <c>COLOR_ATTACHMENT_OPTIMAL</c>。</para>
-    ///     <para>The acquired swapchain image index, whose layout must already be <c>COLOR_ATTACHMENT_OPTIMAL</c> as arranged by the caller.</para>
+    ///     <para>Acquired swapchain image index whose layout must already be <c>COLOR_ATTACHMENT_OPTIMAL</c>.</para>
     /// </param>
-    /// <exception cref="ObjectDisposedException">
-    ///     <para>渲染器已释放。</para>
-    ///     <para>The renderer has been disposed.</para>
-    /// </exception>
-    /// <exception cref="ArgumentOutOfRangeException">
-    ///     <para>帧槽或图像索引越界，或渲染范围与已创建的呈现资源尺寸不一致。</para>
-    ///     <para>The frame slot or image index is out of range, or the render extent differs from the created presentation resources.</para>
-    /// </exception>
-    /// <exception cref="InvalidOperationException">
-    ///     <para>呈现资源尚未创建。</para>
-    ///     <para>The presentation resources have not been created.</para>
-    /// </exception>
-    internal void Render(VkCommandBuffer cmd, int frameSlot, VkExtent2D extent, uint imageIndex)
+    /// <param name="frame">
+    ///     <para>上传器提供的当前帧平面描述符集与色彩转换参数快照。</para>
+    ///     <para>Current frame plane descriptor set and color-transform snapshot from the uploader.</para>
+    /// </param>
+    /// <param name="options">
+    ///     <para>当前生效的视频渲染管线选项。</para>
+    ///     <para>Active video rendering pipeline options.</para>
+    /// </param>
+    internal void Render(
+        VkCommandBuffer cmd, int frameSlot, VkExtent2D swapchainExtent, uint imageIndex,
+        in UploadFrameBinding frame, VideoRenderOptions options)
     {
-        ValidateRenderArguments(frameSlot, extent, imageIndex);
+        ValidatePresentArguments(swapchainExtent, imageIndex);
 
-        // Pass 1：四象限图案写入中间纹理 0。
-        TransitionForColorAttachment(cmd, 0, frameSlot);
-        BeginPass(cmd, _intermediateFramebuffers[FramebufferIndex(0, frameSlot)], _intermediateRenderPass, extent);
-        BindPipeline(cmd, _patternPipeline);
+        if ((uint)frameSlot >= VulkanTexturePool.FrameSlotCount)
+            throw new ArgumentOutOfRangeException(nameof(frameSlot), frameSlot, "帧槽索引超出范围。");
+
+        if (!_sourceResourcesCreated)
+            throw new InvalidOperationException("源分辨率渲染资源尚未建立，不能录制视频帧渲染命令。");
+
+        VideoFrameDescriptor desc = frame.Descriptor;
+        if (_sourceExtent.width != (uint)desc.Width || _sourceExtent.height != (uint)desc.Height)
+        {
+            throw new InvalidOperationException(
+                $"源分辨率渲染资源尺寸 {_sourceExtent.width}x{_sourceExtent.height} 与输入帧尺寸 {desc.Width}x{desc.Height} 不一致。");
+        }
+
+        // Stage 1：YUV 平面纹理 → 源分辨率 RGBA16F 中间纹理。
+        TransitionSourceForColorAttachment(cmd, frameSlot);
+        BeginPass(cmd, _sourceFramebuffers[frameSlot], _intermediateRenderPass, _sourceExtent);
+        BindPipelineAndDescriptor(cmd, _yuvPipeline, _yuvPipelineLayout, frame.DescriptorSet);
+
+        YuvToRgbPushConstants yuvConstants = new()
+        {
+            Row0AndScale = new Vector4(frame.Transform.Row0, frame.SampleScale),
+            Row1 = new Vector4(frame.Transform.Row1, 0f),
+            Row2 = new Vector4(frame.Transform.Row2, 0f),
+            YuvOffset = new Vector4(frame.Transform.Offset, 0f),
+            LumaWidth = desc.Width,
+            LumaHeight = desc.Height,
+            ChromaWidth = desc.ChromaWidth,
+            ChromaHeight = desc.ChromaHeight,
+            LayoutMode = desc.PlaneCount == 3 ? 0 : 1,
+            Packed16Fallback = frame.UsePackedFallback ? 1 : 0,
+            ManualChroma = frame.UseManualChroma ? 1 : 0,
+            Reserved = 0,
+        };
+        _deviceApi.vkCmdPushConstants(
+            cmd, _yuvPipelineLayout, VkShaderStageFlags.Fragment, 0, YuvPushConstantSize, &yuvConstants);
         _deviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
         _deviceApi.vkCmdEndRenderPass(cmd);
-        TransitionToShaderRead(cmd, 0, frameSlot);
+        TransitionSourceToShaderRead(cmd, frameSlot);
 
-        // Pass 2：采样纹理 0 做水平翻转，写入中间纹理 1。
-        TransitionForColorAttachment(cmd, 1, frameSlot);
-        BeginPass(cmd, _intermediateFramebuffers[FramebufferIndex(1, frameSlot)], _intermediateRenderPass, extent);
-        BindPipelineWithTexture(cmd, _flipPipeline, _texturePool.GetDescriptor(0, frameSlot));
+        // Stage 5：源分辨率 RGBA16F → 目标分辨率 RGBA16F（支持 Bilinear 与 Catmull-Rom，保持宽高比居中）。
+        TransitionTargetForColorAttachment(cmd, frameSlot);
+        BeginPass(cmd, _targetFramebuffers[frameSlot], _intermediateRenderPass, swapchainExtent);
+        BindPipelineAndDescriptor(cmd, _scalePipeline, _scalePipelineLayout, _texturePool.GetSourceDescriptor(frameSlot));
+
+        Vector4 contentRect = ColorPipelineMath.ComputeLetterboxRect(
+            desc.Width, desc.Height, (int)swapchainExtent.width, (int)swapchainExtent.height);
+        ScalePushConstants scaleConstants = new()
+        {
+            ContentRect = contentRect,
+            SrcSize = new Vector2(desc.Width, desc.Height),
+            DstSize = new Vector2(swapchainExtent.width, swapchainExtent.height),
+            FilterMode = options.ScalingFilter == ScalingFilter.Bilinear ? 0 : 1,
+            Reserved1 = 0,
+            Reserved2 = 0,
+            Reserved3 = 0,
+        };
+        _deviceApi.vkCmdPushConstants(
+            cmd, _scalePipelineLayout, VkShaderStageFlags.Fragment, 0, ScalePushConstantSize, &scaleConstants);
         _deviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
         _deviceApi.vkCmdEndRenderPass(cmd);
-        TransitionToShaderRead(cmd, 1, frameSlot);
+        TransitionTargetToShaderRead(cmd, frameSlot);
 
-        // Pass 3：采样纹理 1 做线性亮度缩放，写入中间纹理 2。
-        TransitionForColorAttachment(cmd, 2, frameSlot);
-        BeginPass(cmd, _intermediateFramebuffers[FramebufferIndex(2, frameSlot)], _intermediateRenderPass, extent);
-        BindPipelineWithTexture(cmd, _scalePipeline, _texturePool.GetDescriptor(1, frameSlot));
-        _deviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
-        _deviceApi.vkCmdEndRenderPass(cmd);
-        TransitionToShaderRead(cmd, 2, frameSlot);
-
-        // 最终 Pass：采样纹理 2 做 sRGB 编码并直接写入 Swapchain 图像。
-        BeginPass(cmd, _presentFramebuffers[imageIndex], _presentRenderPass, extent);
-        BindPipelineWithTexture(cmd, _presentPipeline, _texturePool.GetDescriptor(2, frameSlot));
+        // Present：目标分辨率 RGBA16F → Swapchain UNORM 图像。
+        BeginPass(cmd, _presentFramebuffers[imageIndex], _presentRenderPass, swapchainExtent);
+        BindPipelineAndDescriptor(
+            cmd, _presentPipeline, _presentPipelineLayout, _texturePool.GetTargetDescriptor(frameSlot));
         _deviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
         _deviceApi.vkCmdEndRenderPass(cmd);
     }
 
     /// <summary>
-    ///     <para>销毁呈现资源、管线、着色器模块、描述符布局与渲染通道缓存。</para>
-    ///     <para>Destroys the presentation resources, pipelines, shader modules, descriptor layout and render-pass cache.</para>
+    ///     <para>销毁全部帧缓冲、纹理池、管线、布局、着色器模块与渲染通道缓存。</para>
+    ///     <para>Destroys all framebuffers, the texture pool, pipelines, layouts, shader modules, and the render-pass cache.</para>
     /// </summary>
-    /// <remarks>
-    ///     <para>
-    ///         调用方必须先保证 GPU 空闲；本方法不销毁 <see cref="VulkanSwapchain" /> 与逻辑设备本身。
-    ///         重复调用是幂等的。
-    ///     </para>
-    ///     <para>
-    ///         The caller must ensure the GPU is idle first; this method does not destroy the <see cref="VulkanSwapchain" />
-    ///         or the logical device. Repeated calls are idempotent.
-    ///     </para>
-    /// </remarks>
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
 
         DestroySwapchainResources();
+        DestroySourceResources();
         _texturePool.Dispose();
 
         if (_context.HasDevice)
@@ -295,54 +399,70 @@ internal sealed unsafe class VulkanRenderer : IDisposable
             VkDeviceApi deviceApi = _context.DeviceApi;
 
             if (_presentPipeline.IsNotNull) deviceApi.vkDestroyPipeline(_presentPipeline);
-            if (_patternPipeline.IsNotNull) deviceApi.vkDestroyPipeline(_patternPipeline);
-            if (_flipPipeline.IsNotNull) deviceApi.vkDestroyPipeline(_flipPipeline);
             if (_scalePipeline.IsNotNull) deviceApi.vkDestroyPipeline(_scalePipeline);
+            if (_yuvPipeline.IsNotNull) deviceApi.vkDestroyPipeline(_yuvPipeline);
 
-            if (_pipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(_pipelineLayout);
-            if (_descriptorSetLayout.IsNotNull) deviceApi.vkDestroyDescriptorSetLayout(_descriptorSetLayout);
+            if (_presentPipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(_presentPipelineLayout);
+            if (_scalePipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(_scalePipelineLayout);
+            if (_yuvPipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(_yuvPipelineLayout);
 
-            if (_presentFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_presentFragmentModule);
+            if (_yuvDescriptorSetLayout.IsNotNull) deviceApi.vkDestroyDescriptorSetLayout(_yuvDescriptorSetLayout);
+            if (_singleTextureDescriptorSetLayout.IsNotNull)
+                deviceApi.vkDestroyDescriptorSetLayout(_singleTextureDescriptorSetLayout);
+
+            if (_presentVideoFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_presentVideoFragmentModule);
             if (_scaleFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_scaleFragmentModule);
-            if (_flipFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_flipFragmentModule);
-            if (_patternFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_patternFragmentModule);
+            if (_yuvToRgbFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_yuvToRgbFragmentModule);
             if (_fullscreenVertexModule.IsNotNull) deviceApi.vkDestroyShaderModule(_fullscreenVertexModule);
         }
 
-        // 销毁后统一回到空句柄，保持"句柄非空才销毁"的幂等约定。
         _presentPipeline = VkPipeline.Null;
-        _patternPipeline = VkPipeline.Null;
-        _flipPipeline = VkPipeline.Null;
         _scalePipeline = VkPipeline.Null;
-        _pipelineLayout = VkPipelineLayout.Null;
-        _descriptorSetLayout = VkDescriptorSetLayout.Null;
-        _presentFragmentModule = VkShaderModule.Null;
+        _yuvPipeline = VkPipeline.Null;
+        _presentPipelineLayout = VkPipelineLayout.Null;
+        _scalePipelineLayout = VkPipelineLayout.Null;
+        _yuvPipelineLayout = VkPipelineLayout.Null;
+        _yuvDescriptorSetLayout = VkDescriptorSetLayout.Null;
+        _singleTextureDescriptorSetLayout = VkDescriptorSetLayout.Null;
+        _presentVideoFragmentModule = VkShaderModule.Null;
         _scaleFragmentModule = VkShaderModule.Null;
-        _flipFragmentModule = VkShaderModule.Null;
-        _patternFragmentModule = VkShaderModule.Null;
+        _yuvToRgbFragmentModule = VkShaderModule.Null;
         _fullscreenVertexModule = VkShaderModule.Null;
 
-        // 两个 RenderPass 句柄由缓存持有并销毁，这里只清空本类的引用。
         _presentRenderPass = VkRenderPass.Null;
         _intermediateRenderPass = VkRenderPass.Null;
         _presentFormat = VkFormat.Undefined;
-        _intermediateFramebuffers = Array.Empty<VkFramebuffer>();
         _presentFramebuffers = Array.Empty<VkFramebuffer>();
+        _sourceExtent = default;
         _extent = default;
 
         _renderPassCache.Dispose();
     }
 
-    private void ValidateRenderArguments(int frameSlot, VkExtent2D extent, uint imageIndex)
+    private void DestroySourceResources()
+    {
+        _sourceResourcesCreated = false;
+
+        if (_context.HasDevice)
+        {
+            VkDeviceApi deviceApi = _context.DeviceApi;
+            for (int i = 0; i < _sourceFramebuffers.Length; i++)
+            {
+                if (_sourceFramebuffers[i].IsNotNull) deviceApi.vkDestroyFramebuffer(_sourceFramebuffers[i]);
+            }
+        }
+
+        Array.Clear(_sourceFramebuffers);
+        _sourceExtent = default;
+        _texturePool.ReleaseSource();
+    }
+
+    private void ValidatePresentArguments(VkExtent2D extent, uint imageIndex)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        if ((uint)frameSlot >= VulkanTexturePool.FrameSlotCount)
-        {
-            throw new ArgumentOutOfRangeException(nameof(frameSlot), frameSlot, "帧槽索引超出范围。");
-        }
-
-        if (!_swapchainResourcesCreated) throw new InvalidOperationException("呈现资源尚未创建，不能录制渲染命令。");
+        if (!_swapchainResourcesCreated)
+            throw new InvalidOperationException("呈现资源尚未创建，不能录制渲染命令。");
 
         if (extent.width != _extent.width || extent.height != _extent.height)
         {
@@ -351,26 +471,15 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         }
 
         if (imageIndex >= (uint)_presentFramebuffers.Length)
-        {
             throw new ArgumentOutOfRangeException(nameof(imageIndex), imageIndex, "Swapchain 图像索引超出范围。");
-        }
     }
 
-    private void CreateIntermediateFramebuffers(VkExtent2D extent)
+    private void CreateTargetFramebuffers(VkExtent2D extent)
     {
-        int count = VulkanTexturePool.PassCount * VulkanTexturePool.FrameSlotCount;
-        VkFramebuffer[] framebuffers = new VkFramebuffer[count];
-
-        for (int pass = 0; pass < VulkanTexturePool.PassCount; pass++)
+        for (int slot = 0; slot < VulkanTexturePool.FrameSlotCount; slot++)
         {
-            for (int slot = 0; slot < VulkanTexturePool.FrameSlotCount; slot++)
-            {
-                framebuffers[FramebufferIndex(pass, slot)] =
-                    CreateFramebuffer(_intermediateRenderPass, _texturePool.GetView(pass, slot), extent);
-            }
+            _targetFramebuffers[slot] = CreateFramebuffer(_intermediateRenderPass, _texturePool.GetTargetView(slot), extent);
         }
-
-        _intermediateFramebuffers = framebuffers;
     }
 
     private void CreatePresentFramebuffers(VkExtent2D extent)
@@ -397,9 +506,9 @@ internal sealed unsafe class VulkanRenderer : IDisposable
             _presentPipeline = VkPipeline.Null;
         }
 
-        // 呈现通道的初始与最终布局都是 COLOR_ATTACHMENT_OPTIMAL；与 PRESENT_SRC_KHR 的转换由渲染引擎用显式屏障负责。
         _presentRenderPass = _renderPassCache.GetPresent(format);
-        _presentPipeline = CreatePipeline(_presentRenderPass, _fullscreenVertexModule, _presentFragmentModule, "present");
+        _presentPipeline = CreatePipeline(
+            _presentRenderPass, _presentPipelineLayout, _fullscreenVertexModule, _presentVideoFragmentModule, "present_video");
         _presentFormat = format;
     }
 
@@ -420,45 +529,69 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         return framebuffer;
     }
 
-    private void TransitionForColorAttachment(VkCommandBuffer cmd, int pass, int slot)
+    private void TransitionSourceForColorAttachment(VkCommandBuffer cmd, int slot)
     {
-        VkImageLayout current = _texturePool.GetLayout(pass, slot);
+        VkImageLayout current = _texturePool.GetSourceLayout(slot);
         if (current == VkImageLayout.ColorAttachmentOptimal) return;
 
+        TransitionToColorAttachment(cmd, _texturePool.GetSourceImage(slot), current);
+        _texturePool.SetSourceLayout(slot, VkImageLayout.ColorAttachmentOptimal);
+    }
+
+    private void TransitionSourceToShaderRead(VkCommandBuffer cmd, int slot)
+    {
+        VkImageLayout current = _texturePool.GetSourceLayout(slot);
+        if (current == VkImageLayout.ShaderReadOnlyOptimal) return;
+
+        TransitionToShaderRead(cmd, _texturePool.GetSourceImage(slot), current);
+        _texturePool.SetSourceLayout(slot, VkImageLayout.ShaderReadOnlyOptimal);
+    }
+
+    private void TransitionTargetForColorAttachment(VkCommandBuffer cmd, int slot)
+    {
+        VkImageLayout current = _texturePool.GetTargetLayout(slot);
+        if (current == VkImageLayout.ColorAttachmentOptimal) return;
+
+        TransitionToColorAttachment(cmd, _texturePool.GetTargetImage(slot), current);
+        _texturePool.SetTargetLayout(slot, VkImageLayout.ColorAttachmentOptimal);
+    }
+
+    private void TransitionTargetToShaderRead(VkCommandBuffer cmd, int slot)
+    {
+        VkImageLayout current = _texturePool.GetTargetLayout(slot);
+        if (current == VkImageLayout.ShaderReadOnlyOptimal) return;
+
+        TransitionToShaderRead(cmd, _texturePool.GetTargetImage(slot), current);
+        _texturePool.SetTargetLayout(slot, VkImageLayout.ShaderReadOnlyOptimal);
+    }
+
+    private void TransitionToColorAttachment(VkCommandBuffer cmd, VkImage image, VkImageLayout current)
+    {
         VkPipelineStageFlags srcStage;
         VkAccessFlags srcAccess;
 
         if (current == VkImageLayout.ShaderReadOnlyOptimal)
         {
-            // 上一帧采样过该纹理：等待片元着色器读取完成后才能作为颜色附件写入。
             srcStage = VkPipelineStageFlags.FragmentShader;
             srcAccess = VkAccessFlags.ShaderRead;
         }
         else
         {
-            // 首次使用（UNDEFINED）：无需等待前序访问，内容由 RenderPass 的 Clear 覆盖。
             srcStage = VkPipelineStageFlags.TopOfPipe;
             srcAccess = VkAccessFlags.None;
         }
 
-        RecordImageBarrier(cmd, _texturePool.GetImage(pass, slot), srcStage, srcAccess,
+        RecordImageBarrier(cmd, image, srcStage, srcAccess,
                            VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
                            current, VkImageLayout.ColorAttachmentOptimal);
-
-        _texturePool.SetLayout(pass, slot, VkImageLayout.ColorAttachmentOptimal);
     }
 
-    private void TransitionToShaderRead(VkCommandBuffer cmd, int pass, int slot)
+    private void TransitionToShaderRead(VkCommandBuffer cmd, VkImage image, VkImageLayout current)
     {
-        VkImageLayout current = _texturePool.GetLayout(pass, slot);
-        if (current == VkImageLayout.ShaderReadOnlyOptimal) return;
-
-        RecordImageBarrier(cmd, _texturePool.GetImage(pass, slot),
+        RecordImageBarrier(cmd, image,
                            VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
                            VkPipelineStageFlags.FragmentShader, VkAccessFlags.ShaderRead,
                            current, VkImageLayout.ShaderReadOnlyOptimal);
-
-        _texturePool.SetLayout(pass, slot, VkImageLayout.ShaderReadOnlyOptimal);
     }
 
     private void RecordImageBarrier(
@@ -500,19 +633,15 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         _deviceApi.vkCmdSetScissor(cmd, 0, new VkRect2D(0, 0, extent.width, extent.height));
     }
 
-    private void BindPipeline(VkCommandBuffer cmd, VkPipeline pipeline)
-    {
-        _deviceApi.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Graphics, pipeline);
-    }
-
-    private void BindPipelineWithTexture(VkCommandBuffer cmd, VkPipeline pipeline, VkDescriptorSet descriptorSet)
+    private void BindPipelineAndDescriptor(
+        VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout pipelineLayout, VkDescriptorSet descriptorSet)
     {
         _deviceApi.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Graphics, pipeline);
 
         Span<VkDescriptorSet> descriptorSets = stackalloc VkDescriptorSet[1];
         descriptorSets[0] = descriptorSet;
 
-        _deviceApi.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, _pipelineLayout, 0, descriptorSets);
+        _deviceApi.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, pipelineLayout, 0, descriptorSets);
     }
 
     private VkShaderModule CreateShaderModule(ReadOnlySpan<byte> bytecode, string name)
@@ -522,12 +651,12 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         return module;
     }
 
-    private VkDescriptorSetLayout CreateDescriptorSetLayout()
+    private VkDescriptorSetLayout CreateSingleTextureDescriptorSetLayout()
     {
         VkDescriptorSetLayoutBinding* bindings = stackalloc VkDescriptorSetLayoutBinding[1];
         bindings[0] = new VkDescriptorSetLayoutBinding
         {
-            binding = TextureBinding,
+            binding = SingleTextureBinding,
             descriptorType = VkDescriptorType.CombinedImageSampler,
             descriptorCount = 1,
             stageFlags = VkShaderStageFlags.Fragment,
@@ -541,21 +670,54 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         };
 
         VkResult result = _deviceApi.vkCreateDescriptorSetLayout(in createInfo, out VkDescriptorSetLayout setLayout);
-        VulkanApi.CheckResult(result, "创建描述符集布局失败。");
+        VulkanApi.CheckResult(result, "创建单纹理描述符集布局失败。");
         return setLayout;
     }
 
-    private VkPipelineLayout CreatePipelineLayout(VkDescriptorSetLayout setLayout)
+    private VkDescriptorSetLayout CreateYuvDescriptorSetLayout()
+    {
+        VkDescriptorSetLayoutBinding* bindings = stackalloc VkDescriptorSetLayoutBinding[(int)YuvPlaneBindingCount];
+        for (uint i = 0; i < YuvPlaneBindingCount; i++)
+        {
+            bindings[i] = new VkDescriptorSetLayoutBinding
+            {
+                binding = i,
+                descriptorType = VkDescriptorType.CombinedImageSampler,
+                descriptorCount = 1,
+                stageFlags = VkShaderStageFlags.Fragment,
+                pImmutableSamplers = null,
+            };
+        }
+
+        VkDescriptorSetLayoutCreateInfo createInfo = new()
+        {
+            bindingCount = YuvPlaneBindingCount,
+            pBindings = bindings,
+        };
+
+        VkResult result = _deviceApi.vkCreateDescriptorSetLayout(in createInfo, out VkDescriptorSetLayout setLayout);
+        VulkanApi.CheckResult(result, "创建 YUV 三平面描述符集布局失败。");
+        return setLayout;
+    }
+
+    private VkPipelineLayout CreatePipelineLayout(VkDescriptorSetLayout setLayout, uint pushConstantSize)
     {
         VkDescriptorSetLayout* setLayouts = stackalloc VkDescriptorSetLayout[1];
         setLayouts[0] = setLayout;
+
+        VkPushConstantRange pushConstantRange = new()
+        {
+            stageFlags = VkShaderStageFlags.Fragment,
+            offset = 0,
+            size = pushConstantSize,
+        };
 
         VkPipelineLayoutCreateInfo createInfo = new()
         {
             setLayoutCount = 1,
             pSetLayouts = setLayouts,
-            pushConstantRangeCount = 0,
-            pPushConstantRanges = null,
+            pushConstantRangeCount = pushConstantSize > 0 ? 1u : 0u,
+            pPushConstantRanges = pushConstantSize > 0 ? &pushConstantRange : null,
         };
 
         VkResult result = _deviceApi.vkCreatePipelineLayout(in createInfo, out VkPipelineLayout pipelineLayout);
@@ -564,7 +726,8 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     }
 
     private VkPipeline CreatePipeline(
-        VkRenderPass renderPass, VkShaderModule vertexShader, VkShaderModule fragmentShader, string description)
+        VkRenderPass renderPass, VkPipelineLayout pipelineLayout,
+        VkShaderModule vertexShader, VkShaderModule fragmentShader, string description)
     {
         VkPipelineShaderStageCreateInfo* stages = stackalloc VkPipelineShaderStageCreateInfo[2];
 
@@ -650,7 +813,7 @@ internal sealed unsafe class VulkanRenderer : IDisposable
                 pMultisampleState = &multisample,
                 pColorBlendState = &colorBlend,
                 pDynamicState = &dynamicState,
-                layout = _pipelineLayout,
+                layout = pipelineLayout,
                 renderPass = renderPass,
                 subpass = 0,
                 basePipelineHandle = VkPipeline.Null,
@@ -664,5 +827,32 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         }
     }
 
-    private static int FramebufferIndex(int pass, int slot) => pass * VulkanTexturePool.FrameSlotCount + slot;
+    [StructLayout(LayoutKind.Sequential)]
+    private struct YuvToRgbPushConstants
+    {
+        public Vector4 Row0AndScale;
+        public Vector4 Row1;
+        public Vector4 Row2;
+        public Vector4 YuvOffset;
+        public int LumaWidth;
+        public int LumaHeight;
+        public int ChromaWidth;
+        public int ChromaHeight;
+        public int LayoutMode;
+        public int Packed16Fallback;
+        public int ManualChroma;
+        public int Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ScalePushConstants
+    {
+        public Vector4 ContentRect;
+        public Vector2 SrcSize;
+        public Vector2 DstSize;
+        public int FilterMode;
+        public int Reserved1;
+        public int Reserved2;
+        public int Reserved3;
+    }
 }

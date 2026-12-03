@@ -25,10 +25,9 @@ internal static class BuiltInShaders
     private const int SpirVMagicNumber = 0x07230203;
 
     private static readonly byte[] s_fullscreenVertex = ReadResource(ResourcePrefix + "fullscreen.vert.spv");
-    private static readonly byte[] s_patternFragment = ReadResource(ResourcePrefix + "pattern.frag.spv");
-    private static readonly byte[] s_flipFragment = ReadResource(ResourcePrefix + "flip.frag.spv");
+    private static readonly byte[] s_yuvToRgbFragment = ReadResource(ResourcePrefix + "yuv_to_rgb.frag.spv");
     private static readonly byte[] s_scaleFragment = ReadResource(ResourcePrefix + "scale.frag.spv");
-    private static readonly byte[] s_presentFragment = ReadResource(ResourcePrefix + "present.frag.spv");
+    private static readonly byte[] s_presentVideoFragment = ReadResource(ResourcePrefix + "present_video.frag.spv");
 
     /// <summary>
     ///     <para>获取全屏三角形顶点着色器的 SPIR-V 字节码。</para>
@@ -37,28 +36,22 @@ internal static class BuiltInShaders
     internal static ReadOnlySpan<byte> FullscreenVertex => s_fullscreenVertex;
 
     /// <summary>
-    ///     <para>获取四象限图案片元着色器的 SPIR-V 字节码。</para>
-    ///     <para>Gets the SPIR-V bytecode of the four-quadrant pattern fragment shader.</para>
+    ///     <para>获取 YUV 转 RGB 色彩矩阵片元着色器的 SPIR-V 字节码。</para>
+    ///     <para>Gets the SPIR-V bytecode of the YUV-to-RGB color matrix fragment shader.</para>
     /// </summary>
-    internal static ReadOnlySpan<byte> PatternFragment => s_patternFragment;
+    internal static ReadOnlySpan<byte> YuvToRgbFragment => s_yuvToRgbFragment;
 
     /// <summary>
-    ///     <para>获取水平翻转片元着色器的 SPIR-V 字节码。</para>
-    ///     <para>Gets the SPIR-V bytecode of the horizontal-flip fragment shader.</para>
-    /// </summary>
-    internal static ReadOnlySpan<byte> FlipFragment => s_flipFragment;
-
-    /// <summary>
-    ///     <para>获取线性亮度缩放片元着色器的 SPIR-V 字节码。</para>
-    ///     <para>Gets the SPIR-V bytecode of the linear luminance-scale fragment shader.</para>
+    ///     <para>获取视频缩放片元着色器的 SPIR-V 字节码。</para>
+    ///     <para>Gets the SPIR-V bytecode of the video scaling fragment shader.</para>
     /// </summary>
     internal static ReadOnlySpan<byte> ScaleFragment => s_scaleFragment;
 
     /// <summary>
-    ///     <para>获取最终 sRGB 呈现片元着色器的 SPIR-V 字节码。</para>
-    ///     <para>Gets the SPIR-V bytecode of the final sRGB presentation fragment shader.</para>
+    ///     <para>获取最终视频呈现片元着色器的 SPIR-V 字节码。</para>
+    ///     <para>Gets the SPIR-V bytecode of the final video presentation fragment shader.</para>
     /// </summary>
-    internal static ReadOnlySpan<byte> PresentFragment => s_presentFragment;
+    internal static ReadOnlySpan<byte> PresentVideoFragment => s_presentVideoFragment;
 
     // 只读取一次嵌入资源；资源名与长度校验都在类型初始化路径完成，失败信息直接指出缺失的资源。
     private static byte[] ReadResource(string resourceName)

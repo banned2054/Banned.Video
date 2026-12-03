@@ -77,6 +77,30 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal string DeviceName { get; private set; } = "n/a";
 
     /// <summary>
+    ///     <para>获取所选物理设备是否支持 <c>R16_UNORM</c> 作为采样与传输目标纹理。</para>
+    ///     <para>Gets whether the selected physical device supports <c>R16_UNORM</c> as a sampled and transfer-destination texture.</para>
+    /// </summary>
+    internal bool NativeR16UnormTextureSupported { get; private set; }
+
+    /// <summary>
+    ///     <para>获取所选物理设备的 <c>R16_UNORM</c> 格式特性是否包含硬件线性过滤（<c>SampledImageFilterLinear</c>）。</para>
+    ///     <para>Gets whether the <c>R16_UNORM</c> format features of the selected physical device include hardware linear filtering (<c>SampledImageFilterLinear</c>).</para>
+    /// </summary>
+    internal bool NativeR16UnormLinearFilterSupported { get; private set; }
+
+    /// <summary>
+    ///     <para>获取所选物理设备是否支持 <c>R16G16_UNORM</c> 作为采样与传输目标纹理。</para>
+    ///     <para>Gets whether the selected physical device supports <c>R16G16_UNORM</c> as a sampled and transfer-destination texture.</para>
+    /// </summary>
+    internal bool NativeR16G16UnormTextureSupported { get; private set; }
+
+    /// <summary>
+    ///     <para>获取所选物理设备的 <c>R16G16_UNORM</c> 格式特性是否包含硬件线性过滤（<c>SampledImageFilterLinear</c>）。</para>
+    ///     <para>Gets whether the <c>R16G16_UNORM</c> format features of the selected physical device include hardware linear filtering (<c>SampledImageFilterLinear</c>).</para>
+    /// </summary>
+    internal bool NativeR16G16UnormLinearFilterSupported { get; private set; }
+
+    /// <summary>
     ///     <para>获取是否启用了 Khronos 验证层。</para>
     ///     <para>Gets whether the Khronos validation layer is enabled.</para>
     /// </summary>
@@ -386,6 +410,10 @@ internal sealed unsafe class VulkanContext : IDisposable
         _presentQueue = VkQueue.Null;
         _graphicsQueueFamily = 0;
         _presentQueueFamily = 0;
+        NativeR16UnormTextureSupported = false;
+        NativeR16UnormLinearFilterSupported = false;
+        NativeR16G16UnormTextureSupported = false;
+        NativeR16G16UnormLinearFilterSupported = false;
     }
 
     /// <summary>
@@ -556,6 +584,7 @@ internal sealed unsafe class VulkanContext : IDisposable
         _candidates = ordered;
         _physicalDevice = ordered[0].Device;
         ApplyDeviceProperties(ordered[0].Properties);
+        Probe16BitTextureCapabilities(api, ordered[0].Device);
     }
 
     private void CreateDevice(VkInstanceApi api, in DeviceCandidate candidate, QueueSelection selection)
@@ -595,6 +624,7 @@ internal sealed unsafe class VulkanContext : IDisposable
         _deviceApi = VulkanApi.GetApi(_instance, device);
         _physicalDevice = candidate.Device;
         ApplyDeviceProperties(candidate.Properties);
+        Probe16BitTextureCapabilities(api, candidate.Device);
         _graphicsQueueFamily = selection.GraphicsFamily;
         _presentQueueFamily = selection.PresentFamily;
 
@@ -728,6 +758,22 @@ internal sealed unsafe class VulkanContext : IDisposable
         DeviceApiVersion = properties.apiVersion.Value;
         DriverVersion = properties.driverVersion;
         DeviceName = VkStringInterop.ConvertToManaged(properties.deviceName) ?? "n/a";
+    }
+
+    // 四个能力位独立记录：R16_UNORM 承载全部 10-bit 亮度平面与 Yuv420P10Le 的色度平面，
+    // R16G16_UNORM 只被 P010 的交错色度需要；线性过滤只决定色度能否交给 sampler 插值。
+    // 各像素格式按自己实际用到的格式判断，不在这里捆绑成单一开关。
+    private void Probe16BitTextureCapabilities(VkInstanceApi api, VkPhysicalDevice physicalDevice)
+    {
+        const VkFormatFeatureFlags required = VkFormatFeatureFlags.SampledImage | VkFormatFeatureFlags.TransferDst;
+
+        api.vkGetPhysicalDeviceFormatProperties(physicalDevice, VkFormat.R16Unorm, out VkFormatProperties r16Props);
+        api.vkGetPhysicalDeviceFormatProperties(physicalDevice, VkFormat.R16G16Unorm, out VkFormatProperties r16G16Props);
+
+        NativeR16UnormTextureSupported = (r16Props.optimalTilingFeatures & required) == required;
+        NativeR16UnormLinearFilterSupported = (r16Props.optimalTilingFeatures & VkFormatFeatureFlags.SampledImageFilterLinear) != 0;
+        NativeR16G16UnormTextureSupported = (r16G16Props.optimalTilingFeatures & required) == required;
+        NativeR16G16UnormLinearFilterSupported = (r16G16Props.optimalTilingFeatures & VkFormatFeatureFlags.SampledImageFilterLinear) != 0;
     }
 
     private static string DescribeDevice(in DeviceCandidate candidate)

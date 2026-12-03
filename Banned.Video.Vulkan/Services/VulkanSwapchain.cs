@@ -556,8 +556,8 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
 
         VulkanApi.CheckResult(result, "查询表面格式失败。");
 
-        // 最终 Pass 在着色器内固定做 sRGB OETF 编码，因此只接受 UNORM 格式与 SRGB_NONLINEAR 色彩空间的组合：
-        // *_SRGB 格式会再解码一次，非 sRGB 色彩空间则按错误的传递函数上屏，两者都会导致偏色。
+        // 只接受 UNORM 格式与 SRGB_NONLINEAR 色彩空间的组合，避免硬件在写入时自动附加二次 sRGB 转换，
+        // 由渲染管线显式控制色彩编码输出；非 sRGB 色彩空间会按错误的传递函数上屏，同样导致偏色。
         for (int i = 0; i < formats.Length; i++)
         {
             if (IsPreferredFormat(formats[i], VkFormat.B8G8R8A8Unorm)) return formats[i];

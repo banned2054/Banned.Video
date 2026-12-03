@@ -36,7 +36,9 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
     private const string Backend = "Vulkan 1.1 (Win32)";
 
     private readonly VulkanContext _context = new();
+    private readonly StagingFrameUploader _uploader;
 
+    private VideoRenderOptions _renderOptions = VideoRenderOptions.Default;
     private VkSurfaceKHR _surface = VkSurfaceKHR.Null;
     private VulkanSwapchain? _swapchain;
     private VulkanFrameSync? _frameSync;
@@ -53,6 +55,12 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
     private bool _disposed;
 
     /// <summary>
+    ///     <para>创建基于 Vulkan 1.1 的视频渲染引擎实例。</para>
+    ///     <para>Creates a Vulkan 1.1 video render engine instance.</para>
+    /// </summary>
+    public VulkanRenderEngine() => _uploader = new StagingFrameUploader(_context);
+
+    /// <summary>
     ///     <para>获取后端标识名称。</para>
     ///     <para>Gets the backend identifier name.</para>
     /// </summary>
@@ -63,6 +71,39 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
     ///     <para>Gets whether the backend is initialized and able to accept a presentation surface; the logical device is created when a surface is attached.</para>
     /// </summary>
     public bool IsInitialized => _initialized && !_disposed;
+
+    /// <summary>
+    ///     <para>获取或设置当前生效的视频渲染管线选项。</para>
+    ///     <para>Gets or sets the active video rendering pipeline options.</para>
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>设置的 <see cref="VideoRenderOptions.ScalingFilter" /> 不是已定义的有效枚举值。</para>
+    ///     <para>The specified <see cref="VideoRenderOptions.ScalingFilter" /> is not a defined valid enumeration value.</para>
+    /// </exception>
+    public VideoRenderOptions RenderOptions
+    {
+        get => _renderOptions;
+        set
+        {
+            if (value.ScalingFilter is not (ScalingFilter.Bilinear or ScalingFilter.CatmullRom))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(value), value.ScalingFilter, "未定义的缩放滤镜枚举值。");
+            }
+
+            _renderOptions = value;
+        }
+    }
+
+    /// <summary>
+    ///     <para>获取或设置是否强制 10-bit 像素格式走 <c>R8G8_UNORM</c> / <c>R8G8B8A8_UNORM</c> 打包回退路径，便于在支持 16-bit 纹理的设备上对比验收。</para>
+    ///     <para>Gets or sets whether 10-bit pixel formats are forced onto the <c>R8G8_UNORM</c> / <c>R8G8B8A8_UNORM</c> packed fallback path for comparison and verification on 16-bit-capable GPUs.</para>
+    /// </summary>
+    public bool ForcePacked10BitFallback
+    {
+        get => _uploader.ForcePacked10BitFallback;
+        set => _uploader.ForcePacked10BitFallback = value;
+    }
 
     /// <summary>
     ///     <para>获取当前 Vulkan 运行状态快照，用于宿主诊断展示；设备字段反映最终选用的物理设备。</para>
@@ -77,7 +118,15 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
         _context.ValidationEnabled,
         _context.ValidationErrorCount,
         _context.ValidationWarningCount,
-        _lastError ?? _context.LastError ?? _context.FirstValidationError);
+        _lastError ?? _context.LastError ?? _context.FirstValidationError,
+        _context.NativeR16UnormTextureSupported && _context.NativeR16G16UnormTextureSupported,
+        _uploader.ActiveUploadPath)
+    {
+        NativeR16UnormTextureSupported         = _context.NativeR16UnormTextureSupported,
+        NativeR16UnormLinearFilterSupported    = _context.NativeR16UnormLinearFilterSupported,
+        NativeR16G16UnormTextureSupported      = _context.NativeR16G16UnormTextureSupported,
+        NativeR16G16UnormLinearFilterSupported = _context.NativeR16G16UnormLinearFilterSupported,
+    };
 
     /// <summary>
     ///     <para>加载 Vulkan Loader、创建 Instance（Debug 构建启用验证层与调试回调）并枚举候选物理设备；不创建逻辑设备。</para>
@@ -201,6 +250,24 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
     }
 
     /// <summary>
+    ///     <para>提交一帧 CPU 侧视频数据到引擎内部紧凑暂存缓冲；可在附着表面前或分离期间调用，返回后调用方可立即复用源缓冲。</para>
+    ///     <para>Submits a CPU-side video frame into internal compact staging storage; safe to call before surface attachment or while detached, and source buffers may be reused immediately on return.</para>
+    /// </summary>
+    /// <param name="frame">
+    ///     <para>待提交的视频帧元数据与多平面像素视图。</para>
+    ///     <para>Video frame metadata and multi-plane pixel views to submit.</para>
+    /// </param>
+    /// <exception cref="ObjectDisposedException">
+    ///     <para>引擎已释放。</para>
+    ///     <para>The engine has been disposed.</para>
+    /// </exception>
+    public void SubmitFrame(VideoFrameData frame)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _uploader.SubmitFrame(frame);
+    }
+
+    /// <summary>
     ///     <para>在设备与呈现目标均就绪时推进一帧；尚未就绪时静默返回；致命错误记录诊断后抛出，由宿主停止帧调度。</para>
     ///     <para>Advances one frame when both the device and presentation target are ready; returns silently when they are not, and throws after recording diagnostics on fatal errors so the host stops frame scheduling.</para>
     /// </summary>
@@ -216,6 +283,17 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
     ///         swapchain's retired list until the new swapchain presents successfully for the first time. If a fatal error
     ///         happens after a successful image acquire but before submission, that slot's acquire semaphore can no longer
     ///         be reused, so the engine stops scheduling further frames.
+    ///     </para>
+    ///     <para>
+    ///         致命错误记录诊断后抛出并停止后续帧调度。仅因当前帧的参数或尺寸与设备能力不兼容（例如超出纹理尺寸上限）
+    ///         导致的源资源重建失败属于单帧错误：照常记录 <see cref="VulkanDiagnostics.LastError" /> 并抛出，但引擎不锁死，
+    ///         调用方提交合法新帧后即可恢复渲染。
+    ///     </para>
+    ///     <para>
+    ///         Fatal errors are recorded, thrown, and stop further frame scheduling. A source-resource rebuild failure caused
+    ///         only by the current frame's parameters or dimensions being incompatible with device capabilities (for example
+    ///         exceeding the maximum texture size) is a per-frame error: <see cref="VulkanDiagnostics.LastError" /> is recorded
+    ///         and the exception is thrown, but the engine is not locked and rendering recovers once the caller submits a valid frame.
     ///     </para>
     /// </remarks>
     public void RenderFrame()
@@ -255,6 +333,33 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
             throw;
         }
 
+        // 帧格式、分辨率或 10-bit 回退路径变化时，在获取图像与录制前同步等待 GPU 空闲并重建源资源。
+        if (_uploader.HasSubmittedFrame && _uploader.NeedsGpuRebuild())
+        {
+            VkResult idleResult = deviceApi.vkDeviceWaitIdle();
+            if (idleResult != VkResult.Success)
+            {
+                FailFrameAndThrow(idleResult, "等待设备空闲以重建视频帧上传资源");
+                return;
+            }
+
+            try
+            {
+                _uploader.RebuildGpuResources();
+                VideoFrameDescriptor submitted = _uploader.SubmittedDescriptor;
+                renderer.EnsureSourceResources((uint)submitted.Width, (uint)submitted.Height);
+            }
+            catch (Exception exception)
+            {
+                // 重建中途失败时上传器与渲染器都已自行回滚；这里再释放上传器侧可能已建成的资源，
+                // 让两侧簿记一致回到"源资源缺失"，下一次合法帧会重新进入本分支而不是拿旧簿记继续录制。
+                _uploader.ReleaseGpuResources();
+                _lastError = exception.Message;
+                if (!IsFrameScopedRebuildFailure(exception)) _frameFailed = true;
+                throw;
+            }
+        }
+
         VkResult acquireResult = deviceApi.vkAcquireNextImageKHR(
             swapchainHandle, ulong.MaxValue, frameSync.ImageAvailableSemaphore(slot), VkFence.Null, out uint imageIndex);
 
@@ -288,9 +393,19 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
         }
 
         // 呈现边界布局由引擎负责：渲染器的 Swapchain Pass 首尾都停留在 COLOR_ATTACHMENT_OPTIMAL。
-        swapchain.RecordAcquireTransition(commandBuffer, imageIndex);
-        renderer.Render(commandBuffer, slot, swapchain.Extent, imageIndex);
-        swapchain.RecordPresentTransition(commandBuffer, imageIndex);
+        if (_uploader.HasSubmittedFrame)
+        {
+            UploadFrameBinding binding = _uploader.RecordUploadIfNeeded(commandBuffer, slot);
+            swapchain.RecordAcquireTransition(commandBuffer, imageIndex);
+            renderer.Render(commandBuffer, slot, swapchain.Extent, imageIndex, in binding, _renderOptions);
+            swapchain.RecordPresentTransition(commandBuffer, imageIndex);
+        }
+        else
+        {
+            swapchain.RecordAcquireTransition(commandBuffer, imageIndex);
+            renderer.RenderEmpty(commandBuffer, swapchain.Extent, imageIndex);
+            swapchain.RecordPresentTransition(commandBuffer, imageIndex);
+        }
 
         VkResult endResult = deviceApi.vkEndCommandBuffer(commandBuffer);
         if (endResult != VkResult.Success)
@@ -392,6 +507,7 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
 
         ReleasePresentationResources();
         DestroySurface();
+        _uploader.Dispose();
         _context.Dispose();
 
         _initialized = false;
@@ -437,6 +553,7 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
         _frameSync = new VulkanFrameSync(_context);
         _renderer = new VulkanRenderer(_context, swapchain);
         _renderer.CreateSwapchainResources();
+        _uploader.AttachDevice(_context, _renderer.YuvDescriptorSetLayout);
     }
 
     private bool RecreateSwapchain(VulkanSwapchain swapchain, VulkanRenderer renderer)
@@ -488,7 +605,10 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
 
     private void ReleasePresentationResources()
     {
-        // 渲染器持有尺寸相关的 Framebuffer 与纹理池，必须最先释放。
+        // 先释放上传器 GPU 资源并解除设备与布局引用（保留 CPU 暂存帧以供重挂表面恢复），再释放渲染器、Swapchain 与帧同步对象。
+        _uploader.DetachDevice();
+
+        // 渲染器持有尺寸相关的 Framebuffer 与纹理池，必须先于 Swapchain 释放。
         _renderer?.Dispose();
         _renderer = null;
 
@@ -506,6 +626,11 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
         _context.InstanceApi.vkDestroySurfaceKHR(_surface);
         _surface = VkSurfaceKHR.Null;
     }
+
+    // 仅把"当前帧参数或尺寸与设备能力不兼容"视为单帧失败：调用方换一帧合法数据即可恢复。
+    // 设备丢失、显存不足等其他异常仍按致命错误锁死，不扩大放行范围。
+    private static bool IsFrameScopedRebuildFailure(Exception exception) =>
+        exception is NotSupportedException or ArgumentException;
 
     // 错误路径允许分配；热路径正常执行时不会进入。
     private void FailFrame(VkResult result, string operation)

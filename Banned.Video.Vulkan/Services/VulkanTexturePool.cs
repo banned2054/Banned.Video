@@ -4,66 +4,51 @@ using VulkanApi = Vortice.Vulkan.Vulkan;
 namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
-///     <para>按尺寸与帧槽复用三个 Pass 的 <c>RGBA16F</c> 中间渲染目标，并为每个目标维护图像视图、采样器与描述符集。</para>
-///     <para>Reuses the three-pass <c>RGBA16F</c> intermediate render targets by size and frame slot, maintaining an image view, sampler and descriptor set for each target.</para>
+///     <para>按源分辨率与目标分辨率两个独立尺寸域复用 <c>RGBA16F</c> 中间渲染目标，每域按帧槽维护图像、视图、采样器与描述符集。</para>
+///     <para>Reuses <c>RGBA16F</c> intermediate render targets across two independent size domains (source and target), maintaining images, views, samplers, and descriptor sets per frame slot.</para>
 /// </summary>
 /// <remarks>
 ///     <para>
-///         共 <see cref="PassCount" /> × <see cref="FrameSlotCount" /> 张图像，每个帧槽独享写入目标，避免帧间写后写竞争。
-///         尺寸变化时销毁全部旧图像再重建；调用方必须保证设备已空闲。每个目标的当前图像布局由本类型跟踪，
-///         渲染方据此省略多余屏障。本类型不参与每帧命令录制，热路径只读取已缓存的句柄。
+///         源分辨率域（存放 YUV 转 RGB 输出）与目标分辨率域（存放缩放输出）各自持有独立的描述符池与图像资源，
+///         因此视频分辨率变化只重建源域，Swapchain 尺寸变化只重建目标域，互不影响。每个域包含
+///         <see cref="FrameSlotCount" /> 张图像以避免帧间写后写竞争，热路径只读取已缓存的句柄，零托管堆分配。
 ///     </para>
 ///     <para>
-///         There are <see cref="PassCount" /> × <see cref="FrameSlotCount" /> images, and each frame slot owns its write
-///         targets so frames never write the same image concurrently. A size change destroys every image before
-///         recreating them; the caller must ensure the device is idle. This type tracks each target's current image
-///         layout so the renderer can skip redundant barriers. It takes no part in per-frame command recording, and the
-///         hot path only reads cached handles.
+///         The source-resolution domain (YUV-to-RGB output) and target-resolution domain (scaled output) each own an
+///         independent descriptor pool and image set, so video resolution changes rebuild only the source domain while
+///         swapchain resizes rebuild only the target domain. Each domain holds <see cref="FrameSlotCount" /> images to
+///         avoid write-after-write hazards across frames in flight, and the hot path only reads cached handles with zero
+///         managed heap allocations.
 ///     </para>
 /// </remarks>
 internal sealed unsafe class VulkanTexturePool : IDisposable
 {
-    /// <summary>
-    ///     <para>中间渲染目标的 Pass 数量。</para>
-    ///     <para>The number of intermediate render-target passes.</para>
-    /// </summary>
-    internal const int PassCount = 3;
-
     /// <summary>
     ///     <para>帧槽数量，与帧同步层保持一致。</para>
     ///     <para>The number of frame slots, matching the frame synchronization layer.</para>
     /// </summary>
     internal const int FrameSlotCount = 2;
 
-    private const int TextureCount = PassCount * FrameSlotCount;
     private const VkFormat IntermediateFormat = VkFormat.R16G16B16A16Sfloat;
 
     private readonly VulkanContext _context;
     private readonly VkDescriptorSetLayout _descriptorSetLayout;
     private readonly uint _textureBinding;
-    private readonly VkImage[] _images = new VkImage[TextureCount];
-    private readonly VkDeviceMemory[] _memories = new VkDeviceMemory[TextureCount];
-    private readonly VkImageView[] _views = new VkImageView[TextureCount];
-    private readonly VkSampler[] _samplers = new VkSampler[TextureCount];
-    private readonly VkDescriptorSet[] _descriptorSets = new VkDescriptorSet[TextureCount];
-    private readonly VkImageLayout[] _layouts = new VkImageLayout[TextureCount];
-
-    private VkDescriptorPool _descriptorPool = VkDescriptorPool.Null;
-    private uint _width;
-    private uint _height;
+    private readonly TextureDomain _source = new();
+    private readonly TextureDomain _target = new();
     private bool _disposed;
 
     /// <summary>
-    ///     <para>绑定上下文、描述符集布局与采样纹理的绑定槽位，并准备空的图像池。</para>
-    ///     <para>Binds the context, the descriptor set layout and the sampled-texture binding, and prepares an empty image pool.</para>
+    ///     <para>绑定上下文、单纹理描述符集布局与绑定槽位，并准备空的双域纹理池。</para>
+    ///     <para>Binds the context, single-texture descriptor set layout, and binding slot, and prepares an empty two-domain texture pool.</para>
     /// </summary>
     /// <param name="context">
     ///     <para>已创建逻辑设备的 Vulkan 上下文。</para>
     ///     <para>The Vulkan context with a created logical device.</para>
     /// </param>
     /// <param name="descriptorSetLayout">
-    ///     <para>与所有中间 Pass 管线兼容的描述符集布局。</para>
-    ///     <para>The descriptor set layout compatible with every intermediate-pass pipeline.</para>
+    ///     <para>与采样中间纹理的管线兼容的单纹理描述符集布局。</para>
+    ///     <para>The single-texture descriptor set layout compatible with pipelines that sample intermediate textures.</para>
     /// </param>
     /// <param name="textureBinding">
     ///     <para>片元着色器采样器所在的 <c>binding</c> 槽位。</para>
@@ -77,225 +62,263 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
     }
 
     /// <summary>
-    ///     <para>确保三个 Pass × 两个帧槽的中间纹理按指定像素尺寸存在，尺寸变化时重建全部图像。</para>
-    ///     <para>Ensures the three-pass × two-frame-slot intermediate textures exist at the specified pixel size, recreating every image when the size changes.</para>
+    ///     <para>获取当前源分辨率域纹理宽度（像素）；未创建时为 0。</para>
+    ///     <para>Gets the current width in pixels of the source-resolution domain textures, or 0 when unallocated.</para>
+    /// </summary>
+    internal uint SourceWidth => _source.Width;
+
+    /// <summary>
+    ///     <para>获取当前源分辨率域纹理高度（像素）；未创建时为 0。</para>
+    ///     <para>Gets the current height in pixels of the source-resolution domain textures, or 0 when unallocated.</para>
+    /// </summary>
+    internal uint SourceHeight => _source.Height;
+
+    /// <summary>
+    ///     <para>获取当前目标分辨率域纹理宽度（像素）；未创建时为 0。</para>
+    ///     <para>Gets the current width in pixels of the target-resolution domain textures, or 0 when unallocated.</para>
+    /// </summary>
+    internal uint TargetWidth => _target.Width;
+
+    /// <summary>
+    ///     <para>获取当前目标分辨率域纹理高度（像素）；未创建时为 0。</para>
+    ///     <para>Gets the current height in pixels of the target-resolution domain textures, or 0 when unallocated.</para>
+    /// </summary>
+    internal uint TargetHeight => _target.Height;
+
+    /// <summary>
+    ///     <para>确保源分辨率域的双帧槽 <c>RGBA16F</c> 纹理按指定像素尺寸存在；尺寸变化时重建源域图像。</para>
+    ///     <para>Ensures the two-slot source-resolution <c>RGBA16F</c> textures exist at the specified pixel size, recreating source-domain images when dimensions change.</para>
     /// </summary>
     /// <param name="width">
-    ///     <para>目标像素宽度，必须大于 0。</para>
-    ///     <para>The target pixel width; must be positive.</para>
+    ///     <para>源纹理像素宽度，必须大于 0。</para>
+    ///     <para>Source texture width in pixels; must be positive.</para>
     /// </param>
     /// <param name="height">
-    ///     <para>目标像素高度，必须大于 0。</para>
-    ///     <para>The target pixel height; must be positive.</para>
+    ///     <para>源纹理像素高度，必须大于 0。</para>
+    ///     <para>Source texture height in pixels; must be positive.</para>
     /// </param>
-    /// <exception cref="ArgumentOutOfRangeException">
-    ///     <para>宽或高为 0。</para>
-    ///     <para>The width or height is zero.</para>
-    /// </exception>
-    /// <exception cref="NotSupportedException">
-    ///     <para>物理设备不支持所需的 <c>RGBA16F</c> 图像用法或尺寸。</para>
-    ///     <para>The physical device does not support the required <c>RGBA16F</c> image usage or size.</para>
-    /// </exception>
     /// <remarks>
-    ///     <para>调用方必须先保证 GPU 空闲；本方法不等待队列，也不插入同步。</para>
-    ///     <para>The caller must ensure the GPU is idle first; this method neither waits on queues nor inserts synchronization.</para>
+    ///     <para>调用方必须先保证 GPU 空闲；本方法不触碰目标分辨率域资源。</para>
+    ///     <para>The caller must ensure the GPU is idle first; this method does not touch target-resolution domain resources.</para>
     /// </remarks>
-    internal void EnsureSize(uint width, uint height)
+    internal void EnsureSourceSize(uint width, uint height)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (width == 0) throw new ArgumentOutOfRangeException(nameof(width), "中间纹理宽度必须为正。");
-        if (height == 0) throw new ArgumentOutOfRangeException(nameof(height), "中间纹理高度必须为正。");
-
-        if (width == _width && height == _height && _images[0].IsNotNull) return;
-
-        Release();
-
-        ValidateFormat(width, height);
-
-        try
-        {
-            CreateResources(width, height);
-        }
-        catch
-        {
-            // 部分创建失败时立即回收到干净状态，调用方无需判断已完成到第几张。
-            Release();
-            throw;
-        }
-
-        _width = width;
-        _height = height;
+        EnsureDomainSize(_source, width, height);
     }
 
     /// <summary>
-    ///     <para>获取指定 Pass 与帧槽的中间图像。</para>
-    ///     <para>Gets the intermediate image of the specified pass and frame slot.</para>
+    ///     <para>释放源分辨率域的全部图像、视图、采样器、描述符集与描述符池；不影响目标域。</para>
+    ///     <para>Releases all images, views, samplers, descriptor sets, and the descriptor pool of the source domain without affecting the target domain.</para>
     /// </summary>
-    /// <param name="pass">
-    ///     <para>Pass 索引，取值 0 到 <see cref="PassCount" /> - 1。</para>
-    ///     <para>The pass index, from 0 to <see cref="PassCount" /> - 1.</para>
-    /// </param>
-    /// <param name="slot">
-    ///     <para>帧槽索引，取值 0 到 <see cref="FrameSlotCount" /> - 1。</para>
-    ///     <para>The frame slot index, from 0 to <see cref="FrameSlotCount" /> - 1.</para>
-    /// </param>
-    /// <returns>
-    ///     <para>该目标的图像句柄。</para>
-    ///     <para>The image handle of that target.</para>
-    /// </returns>
-    internal VkImage GetImage(int pass, int slot) => _images[Index(pass, slot)];
+    internal void ReleaseSource() => ReleaseDomain(_source);
 
     /// <summary>
-    ///     <para>获取指定 Pass 与帧槽的中间图像视图。</para>
-    ///     <para>Gets the intermediate image view of the specified pass and frame slot.</para>
+    ///     <para>获取源分辨率域指定帧槽的中间图像。</para>
+    ///     <para>Gets the source-domain intermediate image for the specified frame slot.</para>
     /// </summary>
-    /// <param name="pass">
-    ///     <para>Pass 索引，取值 0 到 <see cref="PassCount" /> - 1。</para>
-    ///     <para>The pass index, from 0 to <see cref="PassCount" /> - 1.</para>
-    /// </param>
     /// <param name="slot">
-    ///     <para>帧槽索引，取值 0 到 <see cref="FrameSlotCount" /> - 1。</para>
-    ///     <para>The frame slot index, from 0 to <see cref="FrameSlotCount" /> - 1.</para>
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
     /// </param>
-    /// <returns>
-    ///     <para>该目标的图像视图句柄。</para>
-    ///     <para>The image view handle of that target.</para>
-    /// </returns>
-    internal VkImageView GetView(int pass, int slot) => _views[Index(pass, slot)];
+    internal VkImage GetSourceImage(int slot) => _source.Images[ValidateSlot(slot)];
 
     /// <summary>
-    ///     <para>获取指定 Pass 与帧槽的采样描述符集，其图像布局固定为 <c>SHADER_READ_ONLY_OPTIMAL</c>。</para>
-    ///     <para>Gets the sampled descriptor set of the specified pass and frame slot, whose image layout is <c>SHADER_READ_ONLY_OPTIMAL</c>.</para>
+    ///     <para>获取源分辨率域指定帧槽的中间图像视图。</para>
+    ///     <para>Gets the source-domain intermediate image view for the specified frame slot.</para>
     /// </summary>
-    /// <param name="pass">
-    ///     <para>Pass 索引，取值 0 到 <see cref="PassCount" /> - 1。</para>
-    ///     <para>The pass index, from 0 to <see cref="PassCount" /> - 1.</para>
-    /// </param>
     /// <param name="slot">
-    ///     <para>帧槽索引，取值 0 到 <see cref="FrameSlotCount" /> - 1。</para>
-    ///     <para>The frame slot index, from 0 to <see cref="FrameSlotCount" /> - 1.</para>
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
     /// </param>
-    /// <returns>
-    ///     <para>该目标的描述符集句柄。</para>
-    ///     <para>The descriptor set handle of that target.</para>
-    /// </returns>
-    internal VkDescriptorSet GetDescriptor(int pass, int slot) => _descriptorSets[Index(pass, slot)];
+    internal VkImageView GetSourceView(int slot) => _source.Views[ValidateSlot(slot)];
 
     /// <summary>
-    ///     <para>获取指定目标的当前图像布局，供渲染方判断是否需要布局转换屏障。</para>
-    ///     <para>Gets the current image layout of the specified target so the renderer can decide whether a transition barrier is needed.</para>
+    ///     <para>获取源分辨率域指定帧槽的采样描述符集（布局固定为 <c>SHADER_READ_ONLY_OPTIMAL</c>）。</para>
+    ///     <para>Gets the sampled descriptor set of the source domain for the specified frame slot (layout fixed at <c>SHADER_READ_ONLY_OPTIMAL</c>).</para>
     /// </summary>
-    /// <param name="pass">
-    ///     <para>Pass 索引，取值 0 到 <see cref="PassCount" /> - 1。</para>
-    ///     <para>The pass index, from 0 to <see cref="PassCount" /> - 1.</para>
-    /// </param>
     /// <param name="slot">
-    ///     <para>帧槽索引，取值 0 到 <see cref="FrameSlotCount" /> - 1。</para>
-    ///     <para>The frame slot index, from 0 to <see cref="FrameSlotCount" /> - 1.</para>
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
     /// </param>
-    /// <returns>
-    ///     <para>该目标的当前布局；从未使用过时为 <c>UNDEFINED</c>。</para>
-    ///     <para>The current layout of that target, or <c>UNDEFINED</c> when it has never been used.</para>
-    /// </returns>
-    internal VkImageLayout GetLayout(int pass, int slot) => _layouts[Index(pass, slot)];
+    internal VkDescriptorSet GetSourceDescriptor(int slot) => _source.DescriptorSets[ValidateSlot(slot)];
 
     /// <summary>
-    ///     <para>记录指定目标的新图像布局；必须与命令缓冲中实际插入的屏障一致。</para>
-    ///     <para>Records the new image layout of the specified target; it must match the barrier actually recorded in the command buffer.</para>
+    ///     <para>获取源分辨率域指定帧槽当前跟踪的图像布局。</para>
+    ///     <para>Gets the currently tracked image layout of the source domain for the specified frame slot.</para>
     /// </summary>
-    /// <param name="pass">
-    ///     <para>Pass 索引，取值 0 到 <see cref="PassCount" /> - 1。</para>
-    ///     <para>The pass index, from 0 to <see cref="PassCount" /> - 1.</para>
-    /// </param>
     /// <param name="slot">
-    ///     <para>帧槽索引，取值 0 到 <see cref="FrameSlotCount" /> - 1。</para>
-    ///     <para>The frame slot index, from 0 to <see cref="FrameSlotCount" /> - 1.</para>
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
+    /// </param>
+    internal VkImageLayout GetSourceLayout(int slot) => _source.Layouts[ValidateSlot(slot)];
+
+    /// <summary>
+    ///     <para>更新源分辨率域指定帧槽跟踪的图像布局。</para>
+    ///     <para>Updates the tracked image layout of the source domain for the specified frame slot.</para>
+    /// </summary>
+    /// <param name="slot">
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
     /// </param>
     /// <param name="layout">
-    ///     <para>屏障执行后的图像布局。</para>
-    ///     <para>The image layout after the barrier executes.</para>
+    ///     <para>屏障执行后的新图像布局。</para>
+    ///     <para>New image layout after the barrier executes.</para>
     /// </param>
-    internal void SetLayout(int pass, int slot, VkImageLayout layout) => _layouts[Index(pass, slot)] = layout;
+    internal void SetSourceLayout(int slot, VkImageLayout layout) => _source.Layouts[ValidateSlot(slot)] = layout;
 
     /// <summary>
-    ///     <para>销毁全部中间图像、视图、采样器、描述符集与描述符池，并把布局跟踪重置为 <c>UNDEFINED</c>。</para>
-    ///     <para>Destroys every intermediate image, view, sampler, descriptor set and the descriptor pool, and resets layout tracking to <c>UNDEFINED</c>.</para>
+    ///     <para>确保目标分辨率域的双帧槽 <c>RGBA16F</c> 纹理按指定像素尺寸存在；尺寸变化时重建目标域图像。</para>
+    ///     <para>Ensures the two-slot target-resolution <c>RGBA16F</c> textures exist at the specified pixel size, recreating target-domain images when dimensions change.</para>
     /// </summary>
+    /// <param name="width">
+    ///     <para>目标纹理像素宽度，必须大于 0。</para>
+    ///     <para>Target texture width in pixels; must be positive.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>目标纹理像素高度，必须大于 0。</para>
+    ///     <para>Target texture height in pixels; must be positive.</para>
+    /// </param>
     /// <remarks>
-    ///     <para>调用方必须先保证 GPU 空闲；重复调用是幂等的。</para>
-    ///     <para>The caller must ensure the GPU is idle first; repeated calls are idempotent.</para>
+    ///     <para>调用方必须先保证 GPU 空闲；本方法不触碰源分辨率域资源。</para>
+    ///     <para>The caller must ensure the GPU is idle first; this method does not touch source-resolution domain resources.</para>
     /// </remarks>
-    internal void Release()
+    internal void EnsureTargetSize(uint width, uint height)
     {
-        if (!_context.HasDevice)
-        {
-            ResetState();
-            return;
-        }
-
-        VkDeviceApi deviceApi = _context.DeviceApi;
-
-        if (_descriptorPool.IsNotNull)
-        {
-            deviceApi.vkDestroyDescriptorPool(_descriptorPool);
-            _descriptorPool = VkDescriptorPool.Null;
-        }
-
-        // 共享分配的内存只释放一次；当前每张图独占分配，扫描仍保留以覆盖未来合并分配的情况。
-        for (int i = 0; i < TextureCount; i++)
-        {
-            if (_memories[i].IsNull) continue;
-
-            for (int j = 0; j < i; j++)
-            {
-                if (_memories[j] != _memories[i]) continue;
-                _memories[i] = VkDeviceMemory.Null;
-                break;
-            }
-        }
-
-        for (int i = 0; i < TextureCount; i++)
-        {
-            if (_views[i].IsNotNull) deviceApi.vkDestroyImageView(_views[i]);
-            if (_samplers[i].IsNotNull) deviceApi.vkDestroySampler(_samplers[i]);
-            if (_images[i].IsNotNull) deviceApi.vkDestroyImage(_images[i]);
-            if (_memories[i].IsNotNull) deviceApi.vkFreeMemory(_memories[i]);
-        }
-
-        ResetState();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureDomainSize(_target, width, height);
     }
 
     /// <summary>
-    ///     <para>销毁纹理池；逻辑设备已释放时只清理托管状态。</para>
-    ///     <para>Destroys the texture pool; when the logical device is already gone, only managed state is cleared.</para>
+    ///     <para>释放目标分辨率域的全部图像、视图、采样器、描述符集与描述符池；不影响源域。</para>
+    ///     <para>Releases all images, views, samplers, descriptor sets, and the descriptor pool of the target domain without affecting the source domain.</para>
+    /// </summary>
+    internal void ReleaseTarget() => ReleaseDomain(_target);
+
+    /// <summary>
+    ///     <para>获取目标分辨率域指定帧槽的中间图像。</para>
+    ///     <para>Gets the target-domain intermediate image for the specified frame slot.</para>
+    /// </summary>
+    /// <param name="slot">
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
+    /// </param>
+    internal VkImage GetTargetImage(int slot) => _target.Images[ValidateSlot(slot)];
+
+    /// <summary>
+    ///     <para>获取目标分辨率域指定帧槽的中间图像视图。</para>
+    ///     <para>Gets the target-domain intermediate image view for the specified frame slot.</para>
+    /// </summary>
+    /// <param name="slot">
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
+    /// </param>
+    internal VkImageView GetTargetView(int slot) => _target.Views[ValidateSlot(slot)];
+
+    /// <summary>
+    ///     <para>获取目标分辨率域指定帧槽的采样描述符集（布局固定为 <c>SHADER_READ_ONLY_OPTIMAL</c>）。</para>
+    ///     <para>Gets the sampled descriptor set of the target domain for the specified frame slot (layout fixed at <c>SHADER_READ_ONLY_OPTIMAL</c>).</para>
+    /// </summary>
+    /// <param name="slot">
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
+    /// </param>
+    internal VkDescriptorSet GetTargetDescriptor(int slot) => _target.DescriptorSets[ValidateSlot(slot)];
+
+    /// <summary>
+    ///     <para>获取目标分辨率域指定帧槽当前跟踪的图像布局。</para>
+    ///     <para>Gets the currently tracked image layout of the target domain for the specified frame slot.</para>
+    /// </summary>
+    /// <param name="slot">
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
+    /// </param>
+    internal VkImageLayout GetTargetLayout(int slot) => _target.Layouts[ValidateSlot(slot)];
+
+    /// <summary>
+    ///     <para>更新目标分辨率域指定帧槽跟踪的图像布局。</para>
+    ///     <para>Updates the tracked image layout of the target domain for the specified frame slot.</para>
+    /// </summary>
+    /// <param name="slot">
+    ///     <para>帧槽索引（0 或 1）。</para>
+    ///     <para>Frame slot index (0 or 1).</para>
+    /// </param>
+    /// <param name="layout">
+    ///     <para>屏障执行后的新图像布局。</para>
+    ///     <para>New image layout after the barrier executes.</para>
+    /// </param>
+    internal void SetTargetLayout(int slot, VkImageLayout layout) => _target.Layouts[ValidateSlot(slot)] = layout;
+
+    /// <summary>
+    ///     <para>销毁源域与目标域的全部中间纹理资源；逻辑设备已释放时只清理托管状态。</para>
+    ///     <para>Destroys all intermediate texture resources across both source and target domains; clears only managed state if the logical device is already gone.</para>
     /// </summary>
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        Release();
+
+        ReleaseDomain(_target);
+        ReleaseDomain(_source);
     }
 
-    private void ResetState()
+    private static int ValidateSlot(int slot)
     {
-        Array.Clear(_images);
-        Array.Clear(_memories);
-        Array.Clear(_views);
-        Array.Clear(_samplers);
-        Array.Clear(_descriptorSets);
+        if ((uint)slot >= FrameSlotCount)
+            throw new ArgumentOutOfRangeException(nameof(slot), slot, "帧槽索引超出范围。");
 
-        for (int i = 0; i < _layouts.Length; i++) _layouts[i] = VkImageLayout.Undefined;
-
-        _width = 0;
-        _height = 0;
+        return slot;
     }
 
-    private static int Index(int pass, int slot)
+    private void EnsureDomainSize(TextureDomain domain, uint width, uint height)
     {
-        if ((uint)pass >= PassCount) throw new ArgumentOutOfRangeException(nameof(pass), pass, "Pass 索引超出中间目标范围。");
-        if ((uint)slot >= FrameSlotCount) throw new ArgumentOutOfRangeException(nameof(slot), slot, "帧槽索引超出范围。");
+        if (width == 0) throw new ArgumentOutOfRangeException(nameof(width), "中间纹理宽度必须为正。");
+        if (height == 0) throw new ArgumentOutOfRangeException(nameof(height), "中间纹理高度必须为正。");
 
-        return pass * FrameSlotCount + slot;
+        if (width == domain.Width && height == domain.Height && domain.Images[0].IsNotNull) return;
+
+        ReleaseDomain(domain);
+        ValidateFormat(width, height);
+
+        try
+        {
+            CreateDomainResources(domain, width, height);
+        }
+        catch
+        {
+            ReleaseDomain(domain);
+            throw;
+        }
+
+        domain.Width = width;
+        domain.Height = height;
+    }
+
+    private void ReleaseDomain(TextureDomain domain)
+    {
+        if (!_context.HasDevice)
+        {
+            domain.ResetState();
+            return;
+        }
+
+        VkDeviceApi deviceApi = _context.DeviceApi;
+
+        if (domain.DescriptorPool.IsNotNull)
+        {
+            deviceApi.vkDestroyDescriptorPool(domain.DescriptorPool);
+            domain.DescriptorPool = VkDescriptorPool.Null;
+        }
+
+        for (int i = 0; i < FrameSlotCount; i++)
+        {
+            if (domain.Views[i].IsNotNull) deviceApi.vkDestroyImageView(domain.Views[i]);
+            if (domain.Samplers[i].IsNotNull) deviceApi.vkDestroySampler(domain.Samplers[i]);
+            if (domain.Images[i].IsNotNull) deviceApi.vkDestroyImage(domain.Images[i]);
+            if (domain.Memories[i].IsNotNull) deviceApi.vkFreeMemory(domain.Memories[i]);
+        }
+
+        domain.ResetState();
     }
 
     private void ValidateFormat(uint width, uint height)
@@ -318,40 +341,41 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
         }
     }
 
-    private void CreateResources(uint width, uint height)
+    private void CreateDomainResources(TextureDomain domain, uint width, uint height)
     {
         VkDeviceApi deviceApi = _context.DeviceApi;
 
         _context.InstanceApi.vkGetPhysicalDeviceMemoryProperties(
             _context.PhysicalDevice, out VkPhysicalDeviceMemoryProperties memoryProperties);
 
-        CreateDescriptorPool(deviceApi);
+        domain.DescriptorPool = CreateDescriptorPool(deviceApi);
 
-        for (int i = 0; i < TextureCount; i++)
+        for (int i = 0; i < FrameSlotCount; i++)
         {
-            _images[i] = CreateImage(deviceApi, width, height);
-            _memories[i] = AllocateAndBindMemory(deviceApi, _images[i], memoryProperties);
-            _samplers[i] = CreateSampler(deviceApi);
-            _views[i] = CreateImageView(deviceApi, _images[i]);
-            _descriptorSets[i] = AllocateDescriptorSet(deviceApi);
-            WriteDescriptor(deviceApi, i);
+            domain.Images[i] = CreateImage(deviceApi, width, height);
+            domain.Memories[i] = AllocateAndBindMemory(deviceApi, domain.Images[i], memoryProperties);
+            domain.Samplers[i] = CreateSampler(deviceApi);
+            domain.Views[i] = CreateImageView(deviceApi, domain.Images[i]);
+            domain.DescriptorSets[i] = AllocateDescriptorSet(deviceApi, domain.DescriptorPool);
+            WriteDescriptor(deviceApi, domain, i);
         }
     }
 
-    private void CreateDescriptorPool(VkDeviceApi deviceApi)
+    private static VkDescriptorPool CreateDescriptorPool(VkDeviceApi deviceApi)
     {
         VkDescriptorPoolSize* poolSizes = stackalloc VkDescriptorPoolSize[1];
-        poolSizes[0] = new VkDescriptorPoolSize(VkDescriptorType.CombinedImageSampler, TextureCount);
+        poolSizes[0] = new VkDescriptorPoolSize(VkDescriptorType.CombinedImageSampler, FrameSlotCount);
 
         VkDescriptorPoolCreateInfo createInfo = new()
         {
-            maxSets = TextureCount,
+            maxSets = FrameSlotCount,
             poolSizeCount = 1,
             pPoolSizes = poolSizes,
         };
 
-        VkResult result = deviceApi.vkCreateDescriptorPool(in createInfo, out _descriptorPool);
+        VkResult result = deviceApi.vkCreateDescriptorPool(in createInfo, out VkDescriptorPool pool);
         VulkanApi.CheckResult(result, "创建中间纹理描述符池失败。");
+        return pool;
     }
 
     private static VkImage CreateImage(VkDeviceApi deviceApi, uint width, uint height)
@@ -387,11 +411,16 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
             memoryTypeIndex = memoryTypeIndex,
         };
 
-        // 该重载只有指针入参形式，本地结构体在栈上固定，无需 fixed 块。
         VkResult result = deviceApi.vkAllocateMemory(&allocateInfo, out VkDeviceMemory memory);
         VulkanApi.CheckResult(result, "为中间纹理分配设备内存失败。");
 
-        VulkanApi.CheckResult(deviceApi.vkBindImageMemory(image, memory, 0), "绑定中间纹理内存失败。");
+        VkResult bindResult = deviceApi.vkBindImageMemory(image, memory, 0);
+        if (bindResult != VkResult.Success)
+        {
+            deviceApi.vkFreeMemory(memory);
+            VulkanApi.CheckResult(bindResult, "绑定中间纹理内存失败。");
+        }
+
         return memory;
     }
 
@@ -450,14 +479,14 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
         return view;
     }
 
-    private VkDescriptorSet AllocateDescriptorSet(VkDeviceApi deviceApi)
+    private VkDescriptorSet AllocateDescriptorSet(VkDeviceApi deviceApi, VkDescriptorPool pool)
     {
         VkDescriptorSetLayout* setLayouts = stackalloc VkDescriptorSetLayout[1];
         setLayouts[0] = _descriptorSetLayout;
 
         VkDescriptorSetAllocateInfo allocateInfo = new()
         {
-            descriptorPool = _descriptorPool,
+            descriptorPool = pool,
             descriptorSetCount = 1,
             pSetLayouts = setLayouts,
         };
@@ -467,19 +496,19 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
         return descriptorSet;
     }
 
-    private void WriteDescriptor(VkDeviceApi deviceApi, int index)
+    private void WriteDescriptor(VkDeviceApi deviceApi, TextureDomain domain, int slot)
     {
         VkDescriptorImageInfo* imageInfo = stackalloc VkDescriptorImageInfo[1];
         imageInfo[0] = new VkDescriptorImageInfo
         {
-            sampler = _samplers[index],
-            imageView = _views[index],
+            sampler = domain.Samplers[slot],
+            imageView = domain.Views[slot],
             imageLayout = VkImageLayout.ShaderReadOnlyOptimal,
         };
 
         VkWriteDescriptorSet write = new()
         {
-            dstSet = _descriptorSets[index],
+            dstSet = domain.DescriptorSets[slot],
             dstBinding = _textureBinding,
             dstArrayElement = 0,
             descriptorCount = 1,
@@ -488,5 +517,39 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
         };
 
         deviceApi.vkUpdateDescriptorSets(write);
+    }
+
+    private sealed class TextureDomain
+    {
+        internal readonly VkImage[] Images = new VkImage[FrameSlotCount];
+        internal readonly VkDeviceMemory[] Memories = new VkDeviceMemory[FrameSlotCount];
+        internal readonly VkImageView[] Views = new VkImageView[FrameSlotCount];
+        internal readonly VkSampler[] Samplers = new VkSampler[FrameSlotCount];
+        internal readonly VkDescriptorSet[] DescriptorSets = new VkDescriptorSet[FrameSlotCount];
+        internal readonly VkImageLayout[] Layouts = new VkImageLayout[FrameSlotCount];
+        internal VkDescriptorPool DescriptorPool = VkDescriptorPool.Null;
+        internal uint Width;
+        internal uint Height;
+
+        internal TextureDomain() => ResetLayouts();
+
+        internal void ResetState()
+        {
+            Array.Clear(Images);
+            Array.Clear(Memories);
+            Array.Clear(Views);
+            Array.Clear(Samplers);
+            Array.Clear(DescriptorSets);
+            ResetLayouts();
+
+            DescriptorPool = VkDescriptorPool.Null;
+            Width = 0;
+            Height = 0;
+        }
+
+        private void ResetLayouts()
+        {
+            for (int i = 0; i < Layouts.Length; i++) Layouts[i] = VkImageLayout.Undefined;
+        }
     }
 }

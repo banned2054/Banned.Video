@@ -9,7 +9,7 @@
 //
 // 坐标约定：Vulkan 的 NDC y 轴向下（gl_Position.y = -1 为帧缓冲顶边），故 vUv.y = 0 对应帧缓冲顶行，
 // vUv 以屏幕左上角为原点、行主序向下增长，与渲染目标的行号方向一致。
-// pattern.frag 依据这一约定把 vUv.y < 0.5 解释为屏幕上半。
+// 各片元着色器依据这一约定把 vUv.y = 0 解释为画面顶行。
 layout(location = 0) out vec2 vUv;
 
 void main()
