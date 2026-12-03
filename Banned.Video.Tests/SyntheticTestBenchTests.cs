@@ -1,5 +1,7 @@
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Utils;
+using System.Buffers.Binary;
+using System.Numerics;
 
 namespace Banned.Video.Tests;
 
@@ -317,10 +319,406 @@ public sealed class SyntheticTestBenchTests
         Assert.That(allocated, Is.Zero, "reference generation must not allocate on the managed heap");
     }
 
+    /// <summary>
+    ///     <para>验证 SMPTE 彩条在全部 4 种像素格式、3 种色彩矩阵与 2 种范围下生成的像素均可准确还原为参考彩条与灰阶颜色。</para>
+    ///     <para>Verifies SMPTE color bars generated across all 4 pixel formats, 3 color matrices, and 2 ranges decode accurately to the reference bar and ramp colors.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_SmpteBarsDecodeAccuratelyAcrossAllFormatsMatricesAndRanges()
+    {
+        const int   width          = 56;
+        const int   height         = 32;
+        const float eightBitLimit  = 1.5f / 255f;
+        const float tenBitLimit    = 1.5f / 1023f;
+
+        PixelFormat[] formats  = [PixelFormat.Yuv420P, PixelFormat.Nv12, PixelFormat.Yuv420P10Le, PixelFormat.P010];
+        ColorMatrix[] matrices = [ColorMatrix.Bt601, ColorMatrix.Bt709, ColorMatrix.Bt2020];
+        ColorRange[]  ranges   = [ColorRange.Limited, ColorRange.Full];
+
+        foreach (PixelFormat format in formats)
+        {
+            foreach (ColorMatrix matrix in matrices)
+            {
+                foreach (ColorRange range in ranges)
+                {
+                    VideoFrameDescriptor descriptor = new(width, height, format, matrix, ColorPrimaries.Bt709, TransferFunction.Bt1886, range);
+                    int stride0 = descriptor.GetPlaneRowBytes(0);
+                    int stride1 = descriptor.GetPlaneRowBytes(1);
+                    int stride2 = descriptor.PlaneCount == 3 ? descriptor.GetPlaneRowBytes(2) : 0;
+
+                    byte[] plane0 = new byte[descriptor.GetCompactPlaneSize(0)];
+                    byte[] plane1 = new byte[descriptor.GetCompactPlaneSize(1)];
+                    byte[] plane2 = descriptor.PlaneCount == 3 ? new byte[descriptor.GetCompactPlaneSize(2)] : [];
+
+                    SyntheticTestBench.GenerateSmpteBars(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
+
+                    YuvToRgbTransform transform = ColorPipelineMath.ComputeYuvToRgbMatrix(matrix, range, descriptor.BitDepth);
+                    float             limit     = descriptor.BitDepth == 8 ? eightBitLimit : tenBitLimit;
+                    string            combo     = $"{format}/{matrix}/{range}";
+
+                    // 顶区 7 条彩条（每条宽 8 px，顶区高 24 px），采样中心偶数像素避免跨边界色度混合。
+                    for (int bar = 0; bar < SyntheticTestBench.SmpteBarCount; bar++)
+                    {
+                        int     px       = bar * 8 + 4;
+                        int     py       = 12;
+                        Vector3 yuvNorm  = ReadNormalizedYuvSample(descriptor, plane0, stride0, plane1, stride1, plane2, stride2, px, py);
+                        Vector3 actual   = transform.Transform(yuvNorm);
+                        Vector3 expected = SyntheticTestBench.GetSmpteBarRgb(bar);
+
+                        AssertVector3Within(actual, expected, limit, $"{combo} bar[{bar}]");
+                    }
+
+                    // 底区 4 阶灰阶块（每块宽 14 px，底区 y=24..31），采样中心偶数像素。
+                    for (int step = 0; step < 4; step++)
+                    {
+                        int     px       = step * 14 + 6;
+                        int     py       = 28;
+                        Vector3 yuvNorm  = ReadNormalizedYuvSample(descriptor, plane0, stride0, plane1, stride1, plane2, stride2, px, py);
+                        Vector3 actual   = transform.Transform(yuvNorm);
+                        Vector3 expected = SyntheticTestBench.GetSmpteRampRgb(step);
+
+                        AssertVector3Within(actual, expected, limit, $"{combo} ramp[{step}]");
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证 4 种像素格式在非紧凑行步长下生成 SMPTE 彩条与斜线网格时，不踩踏行尾 <c>0xAA</c> 哨兵且有效区与紧凑输出逐字节一致。</para>
+    ///     <para>Verifies generating SMPTE bars and diagonal grids with padded strides preserves trailing <c>0xAA</c> sentinel bytes and matches compact output byte-for-byte across all 4 formats.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_PaddedStridePreservesSentinelsAndMatchesCompactOutput()
+    {
+        const byte sentinel = 0xAA;
+        const int  width    = 56;
+        const int  height   = 32;
+        const int  pad0     = 17;
+        const int  pad1     = 13;
+        const int  pad2     = 11;
+
+        PixelFormat[] formats = [PixelFormat.Yuv420P, PixelFormat.Nv12, PixelFormat.Yuv420P10Le, PixelFormat.P010];
+
+        foreach (PixelFormat format in formats)
+        {
+            VideoFrameDescriptor descriptor = new(width, height, format, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Bt1886, ColorRange.Limited);
+            AssertPaddedMatchesCompact(descriptor, pad0, pad1, pad2, sentinel, isDiagonalGrid: false);
+            AssertPaddedMatchesCompact(descriptor, pad0, pad1, pad2, sentinel, isDiagonalGrid: true);
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证 4 种像素格式生成的斜线网格帧包含预期暗灰背景与高对比度亮线，且全部色度采样均为中性码值。</para>
+    ///     <para>Verifies diagonal grid frames generated in all 4 pixel formats contain dark background and high-contrast bright strokes with strictly neutral chroma everywhere.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DiagonalGridHasExpectedContrastAndNeutralChroma()
+    {
+        const int width  = 128;
+        const int height = 96;
+
+        PixelFormat[] formats = [PixelFormat.Yuv420P, PixelFormat.Nv12, PixelFormat.Yuv420P10Le, PixelFormat.P010];
+
+        foreach (PixelFormat format in formats)
+        {
+            VideoFrameDescriptor descriptor = new(width, height, format, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Bt1886, ColorRange.Limited);
+            int stride0 = descriptor.GetPlaneRowBytes(0);
+            int stride1 = descriptor.GetPlaneRowBytes(1);
+            int stride2 = descriptor.PlaneCount == 3 ? descriptor.GetPlaneRowBytes(2) : 0;
+
+            byte[] plane0 = new byte[descriptor.GetCompactPlaneSize(0)];
+            byte[] plane1 = new byte[descriptor.GetCompactPlaneSize(1)];
+            byte[] plane2 = descriptor.PlaneCount == 3 ? new byte[descriptor.GetCompactPlaneSize(2)] : [];
+
+            SyntheticTestBench.GenerateDiagonalGrid(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
+
+            (ushort expectedBgY, ushort expectedNeutralCb, ushort expectedNeutralCr) =
+                ColorPipelineMath.RgbToYuvCode(0.12f, 0.12f, 0.12f, descriptor.ColorMatrix, descriptor.ColorRange, descriptor.BitDepth);
+            (ushort brightThresholdY, _, _) =
+                ColorPipelineMath.RgbToYuvCode(0.80f, 0.80f, 0.80f, descriptor.ColorMatrix, descriptor.ColorRange, descriptor.BitDepth);
+
+            ushort minY = ushort.MaxValue;
+            ushort maxY = 0;
+
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    ushort lumaCode = ReadLumaCodeAndValidateStorage(descriptor, plane0, stride0, x, y);
+                    if (lumaCode < minY) minY = lumaCode;
+                    if (lumaCode > maxY) maxY = lumaCode;
+                }
+            }
+
+            Assert.That(minY, Is.EqualTo(expectedBgY), $"{format} background luma");
+            Assert.That(maxY, Is.GreaterThan(brightThresholdY), $"{format} bright stroke luma");
+
+            // 检查全部色度采样严格为中性码值（8-bit: 128，10-bit: 512）。
+            ushort expectedNeutral = descriptor.BitDepth == 8 ? (ushort)128 : (ushort)512;
+            Assert.That(expectedNeutralCb, Is.EqualTo(expectedNeutral));
+            Assert.That(expectedNeutralCr, Is.EqualTo(expectedNeutral));
+
+            for (int cy = 0; cy < descriptor.ChromaHeight; cy++)
+            {
+                for (int cx = 0; cx < descriptor.ChromaWidth; cx++)
+                {
+                    (ushort cbCode, ushort crCode) = ReadChromaCodesAndValidateStorage(descriptor, plane1, stride1, plane2, stride2, cx, cy);
+                    Assert.That(cbCode, Is.EqualTo(expectedNeutral), $"{format} Cb at ({cx},{cy})");
+                    Assert.That(crCode, Is.EqualTo(expectedNeutral), $"{format} Cr at ({cx},{cy})");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GenerateSmpteBars" /> 与 <see cref="SyntheticTestBench.GenerateDiagonalGrid" /> 在 4 种格式轮换预热后托管堆分配为 0 字节。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GenerateSmpteBars" /> and <see cref="SyntheticTestBench.GenerateDiagonalGrid" /> allocate zero managed bytes after warm-up across all 4 pixel formats.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_YuvGeneratorsDoNotAllocateAfterWarmup()
+    {
+        const int width         = 64;
+        const int height        = 36;
+        const int warmupRounds  = 200;
+        const int measureRounds = 40;
+
+        VideoFrameDescriptor[] descriptors =
+        [
+            new(width, height, PixelFormat.Yuv420P, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Bt1886, ColorRange.Limited),
+            new(width, height, PixelFormat.Nv12, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Bt1886, ColorRange.Limited),
+            new(width, height, PixelFormat.Yuv420P10Le, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited),
+            new(width, height, PixelFormat.P010, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Full),
+        ];
+
+        // 预分配足以容纳最大 10-bit 平面的复用缓冲区。
+        byte[] plane0 = new byte[width * height * 2];
+        byte[] plane1 = new byte[width * height];
+        byte[] plane2 = new byte[width * height / 2];
+
+        for (int round = 0; round < warmupRounds; round++)
+        {
+            for (int i = 0; i < descriptors.Length; i++)
+            {
+                VideoFrameDescriptor desc    = descriptors[i];
+                int                  stride0 = desc.GetPlaneRowBytes(0);
+                int                  stride1 = desc.GetPlaneRowBytes(1);
+                int                  stride2 = desc.PlaneCount == 3 ? desc.GetPlaneRowBytes(2) : 0;
+
+                SyntheticTestBench.GenerateSmpteBars(desc, plane0, stride0, plane1, stride1, plane2, stride2);
+                SyntheticTestBench.GenerateDiagonalGrid(desc, plane0, stride0, plane1, stride1, plane2, stride2);
+            }
+        }
+
+        long beforeSmpte = GC.GetAllocatedBytesForCurrentThread();
+        for (int round = 0; round < measureRounds; round++)
+        {
+            for (int i = 0; i < descriptors.Length; i++)
+            {
+                VideoFrameDescriptor desc    = descriptors[i];
+                int                  stride0 = desc.GetPlaneRowBytes(0);
+                int                  stride1 = desc.GetPlaneRowBytes(1);
+                int                  stride2 = desc.PlaneCount == 3 ? desc.GetPlaneRowBytes(2) : 0;
+
+                SyntheticTestBench.GenerateSmpteBars(desc, plane0, stride0, plane1, stride1, plane2, stride2);
+            }
+        }
+
+        long smpteAllocated = GC.GetAllocatedBytesForCurrentThread() - beforeSmpte;
+
+        long beforeGrid = GC.GetAllocatedBytesForCurrentThread();
+        for (int round = 0; round < measureRounds; round++)
+        {
+            for (int i = 0; i < descriptors.Length; i++)
+            {
+                VideoFrameDescriptor desc    = descriptors[i];
+                int                  stride0 = desc.GetPlaneRowBytes(0);
+                int                  stride1 = desc.GetPlaneRowBytes(1);
+                int                  stride2 = desc.PlaneCount == 3 ? desc.GetPlaneRowBytes(2) : 0;
+
+                SyntheticTestBench.GenerateDiagonalGrid(desc, plane0, stride0, plane1, stride1, plane2, stride2);
+            }
+        }
+
+        long gridAllocated = GC.GetAllocatedBytesForCurrentThread() - beforeGrid;
+
+        Assert.That(smpteAllocated, Is.Zero, "GenerateSmpteBars must not allocate on the managed heap");
+        Assert.That(gridAllocated, Is.Zero, "GenerateDiagonalGrid must not allocate on the managed heap");
+    }
+
     private static void AssertColorNear(ColorRgbLinear actual, ColorRgbLinear expected, string because)
     {
         Assert.That(actual.R, Is.EqualTo(expected.R).Within(Tolerance), $"{because} (red)");
         Assert.That(actual.G, Is.EqualTo(expected.G).Within(Tolerance), $"{because} (green)");
         Assert.That(actual.B, Is.EqualTo(expected.B).Within(Tolerance), $"{because} (blue)");
+    }
+
+    private static void AssertVector3Within(Vector3 actual, Vector3 expected, float limit, string because)
+    {
+        Assert.That(MathF.Abs(actual.X - expected.X), Is.LessThanOrEqualTo(limit), $"{because} R");
+        Assert.That(MathF.Abs(actual.Y - expected.Y), Is.LessThanOrEqualTo(limit), $"{because} G");
+        Assert.That(MathF.Abs(actual.Z - expected.Z), Is.LessThanOrEqualTo(limit), $"{because} B");
+    }
+
+    private static Vector3 ReadNormalizedYuvSample(
+        VideoFrameDescriptor descriptor,
+        ReadOnlySpan<byte> plane0, int stride0,
+        ReadOnlySpan<byte> plane1, int stride1,
+        ReadOnlySpan<byte> plane2, int stride2,
+        int x, int y)
+    {
+        int cx = x / 2;
+        int cy = y / 2;
+
+        if (descriptor.BitDepth == 8)
+        {
+            byte yVal = plane0[y * stride0 + x];
+            (ushort cbVal, ushort crVal) = ReadChromaCodesAndValidateStorage(descriptor, plane1, stride1, plane2, stride2, cx, cy);
+            return new Vector3(yVal / 255f, cbVal / 255f, crVal / 255f);
+        }
+
+        ushort rawY = BinaryPrimitives.ReadUInt16LittleEndian(plane0.Slice(y * stride0 + x * 2, 2));
+        ValidateTenBitStorage(descriptor.PixelFormat, rawY, $"Y at ({x},{y})");
+
+        ushort rawCb;
+        ushort rawCr;
+        if (descriptor.PixelFormat == PixelFormat.Yuv420P10Le)
+        {
+            rawCb = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(cy * stride1 + cx * 2, 2));
+            rawCr = BinaryPrimitives.ReadUInt16LittleEndian(plane2.Slice(cy * stride2 + cx * 2, 2));
+        }
+        else
+        {
+            int uvOffset = cy * stride1 + cx * 4;
+            rawCb = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(uvOffset, 2));
+            rawCr = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(uvOffset + 2, 2));
+        }
+
+        ValidateTenBitStorage(descriptor.PixelFormat, rawCb, $"Cb at ({cx},{cy})");
+        ValidateTenBitStorage(descriptor.PixelFormat, rawCr, $"Cr at ({cx},{cy})");
+
+        return new Vector3(ColorPipelineMath.Normalize10BitSample(rawY, descriptor.PixelFormat),
+                           ColorPipelineMath.Normalize10BitSample(rawCb, descriptor.PixelFormat),
+                           ColorPipelineMath.Normalize10BitSample(rawCr, descriptor.PixelFormat));
+    }
+
+    private static ushort ReadLumaCodeAndValidateStorage(
+        VideoFrameDescriptor descriptor, ReadOnlySpan<byte> plane0, int stride0, int x, int y)
+    {
+        if (descriptor.BitDepth == 8) return plane0[y * stride0 + x];
+
+        ushort raw = BinaryPrimitives.ReadUInt16LittleEndian(plane0.Slice(y * stride0 + x * 2, 2));
+        ValidateTenBitStorage(descriptor.PixelFormat, raw, $"Y at ({x},{y})");
+        return descriptor.PixelFormat == PixelFormat.P010 ? (ushort)(raw >> 6) : raw;
+    }
+
+    private static (ushort Cb, ushort Cr) ReadChromaCodesAndValidateStorage(
+        VideoFrameDescriptor descriptor,
+        ReadOnlySpan<byte> plane1, int stride1,
+        ReadOnlySpan<byte> plane2, int stride2,
+        int cx, int cy)
+    {
+        switch (descriptor.PixelFormat)
+        {
+            case PixelFormat.Yuv420P:
+                return (plane1[cy * stride1 + cx], plane2[cy * stride2 + cx]);
+
+            case PixelFormat.Nv12:
+            {
+                int offset = cy * stride1 + cx * 2;
+                return (plane1[offset], plane1[offset + 1]);
+            }
+
+            case PixelFormat.Yuv420P10Le:
+            {
+                ushort cb = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(cy * stride1 + cx * 2, 2));
+                ushort cr = BinaryPrimitives.ReadUInt16LittleEndian(plane2.Slice(cy * stride2 + cx * 2, 2));
+                ValidateTenBitStorage(PixelFormat.Yuv420P10Le, cb, $"Cb at ({cx},{cy})");
+                ValidateTenBitStorage(PixelFormat.Yuv420P10Le, cr, $"Cr at ({cx},{cy})");
+                return (cb, cr);
+            }
+
+            case PixelFormat.P010:
+            {
+                int    offset = cy * stride1 + cx * 4;
+                ushort rawCb  = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(offset, 2));
+                ushort rawCr  = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(offset + 2, 2));
+                ValidateTenBitStorage(PixelFormat.P010, rawCb, $"Cb at ({cx},{cy})");
+                ValidateTenBitStorage(PixelFormat.P010, rawCr, $"Cr at ({cx},{cy})");
+                return ((ushort)(rawCb >> 6), (ushort)(rawCr >> 6));
+            }
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(descriptor), descriptor.PixelFormat, "Undefined pixel format.");
+        }
+    }
+
+    private static void ValidateTenBitStorage(PixelFormat format, ushort raw, string context)
+    {
+        if (format == PixelFormat.Yuv420P10Le)
+            Assert.That(raw, Is.LessThanOrEqualTo((ushort)1023), $"{format} {context} must fit in low 10 bits");
+        else if (format == PixelFormat.P010)
+            Assert.That(raw & 0x3F, Is.Zero, $"{format} {context} low 6 bits must be zero");
+    }
+
+    private static void AssertPaddedMatchesCompact(
+        VideoFrameDescriptor descriptor, int pad0, int pad1, int pad2, byte sentinel, bool isDiagonalGrid)
+    {
+        int rowBytes0 = descriptor.GetPlaneRowBytes(0);
+        int rowBytes1 = descriptor.GetPlaneRowBytes(1);
+        int rowBytes2 = descriptor.PlaneCount == 3 ? descriptor.GetPlaneRowBytes(2) : 0;
+
+        int height0 = descriptor.GetPlaneHeight(0);
+        int height1 = descriptor.GetPlaneHeight(1);
+        int height2 = descriptor.PlaneCount == 3 ? descriptor.GetPlaneHeight(2) : 0;
+
+        int stride0 = rowBytes0 + pad0;
+        int stride1 = rowBytes1 + pad1;
+        int stride2 = descriptor.PlaneCount == 3 ? rowBytes2 + pad2 : 0;
+
+        byte[] compact0 = new byte[descriptor.GetCompactPlaneSize(0)];
+        byte[] compact1 = new byte[descriptor.GetCompactPlaneSize(1)];
+        byte[] compact2 = descriptor.PlaneCount == 3 ? new byte[descriptor.GetCompactPlaneSize(2)] : [];
+
+        byte[] padded0 = new byte[stride0 * height0];
+        byte[] padded1 = new byte[stride1 * height1];
+        byte[] padded2 = descriptor.PlaneCount == 3 ? new byte[stride2 * height2] : [];
+        Array.Fill(padded0, sentinel);
+        Array.Fill(padded1, sentinel);
+        Array.Fill(padded2, sentinel);
+
+        if (isDiagonalGrid)
+        {
+            SyntheticTestBench.GenerateDiagonalGrid(descriptor, compact0, rowBytes0, compact1, rowBytes1, compact2, rowBytes2);
+            SyntheticTestBench.GenerateDiagonalGrid(descriptor, padded0, stride0, padded1, stride1, padded2, stride2);
+        }
+        else
+        {
+            SyntheticTestBench.GenerateSmpteBars(descriptor, compact0, rowBytes0, compact1, rowBytes1, compact2, rowBytes2);
+            SyntheticTestBench.GenerateSmpteBars(descriptor, padded0, stride0, padded1, stride1, padded2, stride2);
+        }
+
+        string label = $"{descriptor.PixelFormat}/{(isDiagonalGrid ? "DiagonalGrid" : "SmpteBars")}";
+        AssertPlaneActiveAndSentinels(compact0, padded0, rowBytes0, stride0, height0, sentinel, $"{label} plane0");
+        AssertPlaneActiveAndSentinels(compact1, padded1, rowBytes1, stride1, height1, sentinel, $"{label} plane1");
+
+        if (descriptor.PlaneCount == 3)
+            AssertPlaneActiveAndSentinels(compact2, padded2, rowBytes2, stride2, height2, sentinel, $"{label} plane2");
+    }
+
+    private static void AssertPlaneActiveAndSentinels(
+        byte[] compact, byte[] padded, int rowBytes, int stride, int height, byte sentinel, string context)
+    {
+        for (int y = 0; y < height; y++)
+        {
+            int compactOffset = y * rowBytes;
+            int paddedOffset  = y * stride;
+
+            for (int x = 0; x < rowBytes; x++)
+                Assert.That(padded[paddedOffset + x], Is.EqualTo(compact[compactOffset + x]), $"{context} active byte ({x},{y})");
+
+            for (int x = rowBytes; x < stride; x++)
+                Assert.That(padded[paddedOffset + x], Is.EqualTo(sentinel), $"{context} sentinel byte ({x},{y})");
+        }
     }
 }
