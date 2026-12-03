@@ -33,7 +33,7 @@
     <Product>Banned.Video</Product>
     <Copyright>Copyright (c) 2026 Banned</Copyright>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
-    <PackageProjectUrl>https://github.com/Banned/Banned.Video</PackageProjectUrl>
+    <PackageProjectUrl>https://github.com/banned2054/Banned.Video</PackageProjectUrl>
     <RepositoryType>git</RepositoryType>
     <Version>0.1.0</Version>
   </PropertyGroup>
