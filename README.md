@@ -21,18 +21,18 @@ Milestones 1 and 2 are **complete and verified on Windows**. Milestone 1 deliver
 - Four built-in GLSL 450 shaders (`fullscreen.vert`, `yuv_to_rgb.frag`, `scale.frag`, `present_video.frag`) are compiled at build time with `glslc --target-env=vulkan1.1` and embedded into the assembly, so the runtime needs no shader compiler. The generated SPIR-V was separately verified with `spirv-val --target-env=vulkan1.1`.
 - SMPTE bar error stays within 1/255 for 8-bit formats and is 0/255 for 10-bit formats. Native 10-bit upload and the forced `R8G8_UNORM` fallback differ by 0 internally, with full-frame RMSE 0.018 (`YUV420P10LE`) / 0.000 (`P010`).
 - Catmull-Rom sharpness measures 51.53 versus 39.32 for bilinear, and letterbox/pillarbox bars render pure black.
-- A real-window self-check passes 24/24 in Debug (validation layer zero errors and zero warnings) and matches in Release across repeated runs.
+- A real-window self-check passes 24/24 in Debug (validation layer zero errors and zero warnings), including a run on a 150%-scaled secondary display via `--selftest-screen`, and matches in Release across repeated runs.
 - Zero managed allocations on the steady-state render hot path (0 B/frame measured with `GC.GetAllocatedBytesForCurrentThread()` after warm-up, excluding rebuild frames).
 - Debug and Release cold builds with zero warnings and zero errors; 45/45 NUnit tests pass.
 
 **Pending environment verification** (not yet run; not claimed as passed):
 
 - Linux / Android / macOS (MoltenVK) platforms — only Windows with Vulkan 1.1 has been exercised.
-- Cross-monitor DPI switching — the development machine has a single 96-DPI display.
+- Cross-monitor DPI switching while a window is open — a static run on a 150%-scaled secondary display has been verified, but moving the window between 100% and 150% displays has not.
 - RenderDoc (or equivalent) GPU frame capture for per-pass pixel evidence.
 - Application-level GPU object counts — currently substituted with external video-memory sampling.
 - The `R8G8_UNORM` fallback is exercised through a forced switch on hardware that supports `R16_UNORM`, not on a device that genuinely lacks the format.
-- Self-checks rely on screen captures, which can be obstructed by external topmost overlays; crash-scene capture on screenshot failure, automatic retry hardening, and GPU offscreen readback remain deferred.
+- Self-checks rely on screen captures, which can be obstructed by external topmost overlays (use `--selftest-screen=<WxH>` to place the self-test window on an idle display); crash-scene capture on screenshot failure, automatic retry hardening, and GPU offscreen readback remain deferred.
 - iOS / MoltenVK on-device presentation and packaging — an optional parallel item.
 
 **Not yet included:**
@@ -90,6 +90,8 @@ dotnet run --project Banned.Video.Sandbox -c Debug --no-build
 ```
 
 Running the sandbox opens a Win32 window (through Avalonia `NativeControlHost`) that renders synthetic video frames: the YUV-to-RGB pass, the Catmull-Rom scaling pass, and the final present pass. The sandbox exposes switches for test pattern, pixel format, color matrix, color range, and scaling filter. Debug builds enable the Vulkan validation layer, and the on-screen diagnostics panel reports the selected device, instance and device API versions, swapchain format, validation error/warning counts, and steady-state per-frame allocations.
+
+For an unattended self-check instead, pass a report path (required) after `--`: `dotnet run --project Banned.Video.Sandbox -c Debug --no-build -- --selftest=selftest-report.txt`. Append `--selftest-screen=<WxH>` (for example `2560x1600`) to open the window on that display instead of the primary one. The run takes tens of seconds, writes one `[PASS]`/`[FAIL]` line per step followed by `OVERALL: PASS` or `FAIL` to the report, and exits with code 0 only on `OVERALL: PASS`.
 
 ## Documentation
 

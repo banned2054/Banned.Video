@@ -21,18 +21,18 @@ Milestone 1 与 Milestone 2 **已在 Windows 完成并通过验收**。M1 交付
 - 4 个内置 GLSL 450 着色器（`fullscreen.vert`、`yuv_to_rgb.frag`、`scale.frag`、`present_video.frag`）在构建期由 `glslc --target-env=vulkan1.1` 编译并嵌入程序集，运行时无需着色器编译器；生成的 SPIR-V 另经 `spirv-val --target-env=vulkan1.1` 校验。
 - SMPTE 彩条误差：8-bit 格式 ≤ 1/255，10-bit 格式 0/255；10-bit 原生上传与强制 `R8G8_UNORM` 回退内部差 0，全帧 RMSE 0.018（`YUV420P10LE`）/ 0.000（`P010`）。
 - Catmull-Rom 锐度实测 51.53，高于 Bilinear 的 39.32；Letterbox/Pillarbox 黑边为纯黑。
-- 真窗口自检 Debug 下 24/24 通过（验证层零 Error / 零 Warning），Release 复核一致且连续多轮复测通过。
+- 真窗口自检 Debug 下 24/24 通过（验证层零 Error / 零 Warning），含经 `--selftest-screen` 在 150% 缩放副屏上的一轮运行；Release 复核一致且连续多轮复测通过。
 - 稳定态渲染热路径零托管分配（预热后用 `GC.GetAllocatedBytesForCurrentThread()` 实测 0 B/frame，已排除重建帧）。
 - Debug 与 Release 冷构建均零警告零错误；NUnit 测试 45/45 通过。
 
 **待环境验证（尚未执行，不计为已通过）：**
 
 - Linux / Android / macOS（MoltenVK）平台——目前仅实测 Windows + Vulkan 1.1。
-- 跨显示器 DPI 切换——当前开发机只有单显示器、96 DPI。
+- 跨显示器 DPI 运行中切换——已完成 150% 缩放副屏上的静态运行自检；窗口在 100% / 150% 显示器之间移动时的 DPI 切换仍未验证。
 - RenderDoc 等 GPU 帧捕获逐 Pass 像素取证。
 - 应用级 GPU 对象计数——目前以外部显存采样代替。
 - `R8G8_UNORM` 回退仅在支持 `R16_UNORM` 的硬件上通过强制开关验证，未在真实缺失该格式的设备上验证。
-- 自检以屏幕截屏取证，可能受外部置顶浮层遮挡；截屏失败现场落盘、自动重试加固与 GPU 离屏回读替代方案延后。
+- 自检以屏幕截屏取证，可能受外部置顶浮层遮挡（可用 `--selftest-screen=<WxH>` 把自检窗口放到空闲显示器上规避）；截屏失败现场落盘、自动重试加固与 GPU 离屏回读替代方案延后。
 - iOS / MoltenVK 真机上屏与打包——可选并行项。
 
 **尚未包含：**
@@ -90,6 +90,8 @@ dotnet run --project Banned.Video.Sandbox -c Debug --no-build
 ```
 
 运行沙盒会通过 Avalonia `NativeControlHost` 打开 Win32 窗口，渲染合成视频帧：YUV→RGB Pass、Catmull-Rom 缩放 Pass 与最终呈现 Pass 依次执行。沙盒可切换测试图案、像素格式、色彩矩阵、色彩范围与缩放滤镜。Debug 构建启用 Vulkan 验证层，界面上的诊断面板实时显示选用的设备、Instance 与设备 API 版本、Swapchain 格式、验证层 Error/Warning 计数以及稳定态单帧分配量。
+
+如需改为无人值守自检，在 `--` 之后传入报告路径（必填）：`dotnet run --project Banned.Video.Sandbox -c Debug --no-build -- --selftest=selftest-report.txt`。追加 `--selftest-screen=<WxH>`（例如 `2560x1600`）可把窗口开到指定显示器而非主屏。每轮耗时数十秒，逐步向报告写入 `[PASS]`/`[FAIL]` 行并以 `OVERALL: PASS` 或 `FAIL` 收尾，仅 `OVERALL: PASS` 时退出码为 0。
 
 ## 相关文档
 

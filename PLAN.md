@@ -79,7 +79,7 @@ Banned.Video.slnx
 
 - 引用 `Core` + `Vulkan` + `Avalonia`（锁定具体 Avalonia 12.x 版本，确保构建可重复）。
 - 提供实时开关与参数调优面板：管线各阶段开关、`PeakNits` / `TargetNits`、Deband 强度、缩放滤镜、测试图切换；M6 起增加视频上方半透明 UI / OSD / 弹幕叠加验收场景。
-- 所有里程碑的验收入口：不依赖 FFmpeg，只用 `SyntheticTestBench` 合成帧。
+- 所有里程碑的验收入口：不依赖 FFmpeg，只用 `SyntheticTestBench` 合成帧；内置 `--selftest` 真窗口自检，可用 `--selftest-screen=<WxH>` 指定显示器。
 
 ### 2.5 `Banned.Video.Tests`（NUnit）
 
@@ -197,7 +197,7 @@ Banned.Video.slnx
 
 以下 M1 取证项受当前环境限制尚未执行，待环境就绪后补做，不改变 M1 的 Windows 必验结论：
 
-- 跨显示器 DPI 切换验证（当前开发机只有单显示器、固定 96 DPI）。
+- 跨显示器 DPI 切换验证（已完成 150% 缩放副屏上的静态运行自检；窗口在 100% / 150% 显示器之间移动时的运行中切换仍未验证）。
 - RenderDoc 等 GPU 帧捕获逐 Pass 像素取证（当前以屏幕实测四象限颜色与线性分量 0.5029 代替）。
 - 应用级 GPU 对象计数（当前以外部显存采样代替）。
 - iOS / MoltenVK 合成帧上屏、签名安装与前后台恢复（可选并行项）。
