@@ -1,12 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
 	<!--
-    Banned.Mpv.Tests — NUnit 单元测试。
+    Banned.Video.Tests — NUnit 单元测试。
     覆盖：色彩数学、10-bit 归一化与回退决策、MpvHookParser、RpnEvaluator、VulkanGlsl450Rewriter。
   -->
 	<PropertyGroup>
-		<RootNamespace>Banned.Mpv.Tests</RootNamespace>
-		<AssemblyName>Banned.Mpv.Tests</AssemblyName>
+		<RootNamespace>Banned.Video.Tests</RootNamespace>
+		<AssemblyName>Banned.Video.Tests</AssemblyName>
 		<IsPackable>false</IsPackable>
 		<IsTestProject>true</IsTestProject>
 	</PropertyGroup>
@@ -20,7 +20,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<ProjectReference Include="..\Banned.Mpv.Core\Banned.Mpv.Core.csproj" />
+		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>

@@ -1,10 +1,10 @@
-using Banned.Mpv.Core;
+using Banned.Video.Core;
 
-namespace Banned.Mpv.Tests;
+namespace Banned.Video.Tests;
 
 /// <summary>
-///     <para>核心契约单元测试，验证 <c>Banned.Mpv.Core</c> 公开接口与跨平台原生表面句柄语义。</para>
-///     <para>Core contract unit tests verifying <c>Banned.Mpv.Core</c> public interfaces and cross-platform native surface handle semantics.</para>
+///     <para>核心契约单元测试，验证 <c>Banned.Video.Core</c> 公开接口与跨平台原生表面句柄语义。</para>
+///     <para>Core contract unit tests verifying <c>Banned.Video.Core</c> public interfaces and cross-platform native surface handle semantics.</para>
 /// </summary>
 [TestFixture]
 public sealed class CoreContractTests

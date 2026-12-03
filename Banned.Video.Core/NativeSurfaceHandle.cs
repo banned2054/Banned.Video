@@ -1,4 +1,4 @@
-namespace Banned.Mpv.Core;
+namespace Banned.Video.Core;
 
 /// <summary>
 ///     <para>原生窗口或图层表面的平台句柄类型。</para>

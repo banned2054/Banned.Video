@@ -1,13 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
 	<!--
-    Banned.Mpv.Avalonia — Avalonia 12+ 薄 UI 适配层。
+    Banned.Video.Avalonia — Avalonia 12+ 薄 UI 适配层。
     约束：只负责向 Avalonia 申请原生表面或合成视觉层并转发物理像素尺寸；
     不引用任何 Vulkan 后端类型（见 AGENTS.md §3.3）。
   -->
 	<PropertyGroup>
-		<RootNamespace>Banned.Mpv.Avalonia</RootNamespace>
-		<AssemblyName>Banned.Mpv.Avalonia</AssemblyName>
+		<RootNamespace>Banned.Video.Avalonia</RootNamespace>
+		<AssemblyName>Banned.Video.Avalonia</AssemblyName>
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -15,7 +15,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<ProjectReference Include="..\Banned.Mpv.Core\Banned.Mpv.Core.csproj" />
+		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
 	</ItemGroup>
 
 </Project>

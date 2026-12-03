@@ -1,7 +1,0 @@
-<Solution>
-  <Project Path="Banned.Mpv.Avalonia/Banned.Mpv.Avalonia.csproj" />
-  <Project Path="Banned.Mpv.Core/Banned.Mpv.Core.csproj" />
-  <Project Path="Banned.Mpv.Sandbox/Banned.Mpv.Sandbox.csproj" />
-  <Project Path="Banned.Mpv.Tests/Banned.Mpv.Tests.csproj" />
-  <Project Path="Banned.Mpv.Vulkan/Banned.Mpv.Vulkan.csproj" />
-</Solution>

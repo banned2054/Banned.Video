@@ -1,8 +1,8 @@
-namespace Banned.Mpv.Core;
+namespace Banned.Video.Core;
 
 /// <summary>
-///     <para>粗粒度视频渲染后端契约，由 <c>Banned.Mpv.Vulkan</c> 或其他原生图形后端实现。</para>
-///     <para>Coarse-grained video rendering backend contract implemented by <c>Banned.Mpv.Vulkan</c> or other native graphics backends.</para>
+///     <para>粗粒度视频渲染后端契约，由 <c>Banned.Video.Vulkan</c> 或其他原生图形后端实现。</para>
+///     <para>Coarse-grained video rendering backend contract implemented by <c>Banned.Video.Vulkan</c> or other native graphics backends.</para>
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -23,9 +23,19 @@ public interface IVideoRenderEngine : IDisposable
     string BackendName { get; }
 
     /// <summary>
-    ///     <para>获取后端是否已完成图形设备初始化并具备渲染能力。</para>
-    ///     <para>Gets whether the backend has completed graphics device initialization and is ready to render.</para>
+    ///     <para>获取后端是否已完成基础初始化；图形设备与呈现目标可能在此之后才建立。</para>
+    ///     <para>Gets whether the backend has completed base initialization; the graphics device and presentation target may be created afterwards.</para>
     /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         当前 Vulkan 实现中为真表示 Instance 与诊断已就绪；Device 与呈现资源在
+    ///         <see cref="AttachSurface" /> 成功后建立。
+    ///     </para>
+    ///     <para>
+    ///         In the current Vulkan implementation it is <see langword="true" /> once the instance and diagnostics
+    ///         are ready; the device and presentation resources are created after <see cref="AttachSurface" /> succeeds.
+    ///     </para>
+    /// </remarks>
     bool IsInitialized { get; }
 
     /// <summary>

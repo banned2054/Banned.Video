@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="Banned.Video.Avalonia/Banned.Video.Avalonia.csproj" />
+  <Project Path="Banned.Video.Core/Banned.Video.Core.csproj" />
+  <Project Path="Banned.Video.Sandbox/Banned.Video.Sandbox.csproj" />
+  <Project Path="Banned.Video.Tests/Banned.Video.Tests.csproj" />
+  <Project Path="Banned.Video.Vulkan/Banned.Video.Vulkan.csproj" />
+</Solution>
