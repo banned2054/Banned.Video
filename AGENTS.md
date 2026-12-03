@@ -1,13 +1,13 @@
 # AGENTS.md
 
-> 本文件是 `Banned.Mpv` 仓库的最高优先级行为规范。
+> 本文件是 `Banned.Video` 仓库的最高优先级行为规范。
 > **每个新会话的第一件事：完整读取本文件。** 若本文件与任何其他文档、注释、口头约定冲突，以本文件为准。
 
 ---
 
 ## 0. 项目一句话定位
 
-`Banned.Mpv` 是一个以 **Apache-2.0 协议** 发布的、基于 **.NET 10 NativeAOT** 与 **Vulkan 1.1 核心集** 的原生高画质视频渲染引擎，兼容 mpv `.hook` 着色器，内置 BT.2390 色调映射、去色带与蓝噪声抖动管线。
+`Banned.Video` 是一个以 **Apache-2.0 协议** 发布的、基于 **.NET 10 NativeAOT** 与 **Vulkan 1.1 核心集** 的原生高画质视频渲染引擎，兼容 mpv `.hook` 着色器，内置 BT.2390 色调映射、去色带与蓝噪声抖动管线。
 
 ---
 
@@ -72,11 +72,11 @@ README 语言约定：
 
 ### 3.3 架构解耦（多 UI 框架与未来原生 Metal 后端）
 
-- 零图形 API 与零 UI 依赖的代码必须放在 `Banned.Mpv.Core`：色彩数学、配置结构、`NativeSurfaceHandle`、`MpvHookParser`、`RpnEvaluator`、`SyntheticTestBench`、帧与色彩元数据模型。
+- 零图形 API 与零 UI 依赖的代码必须放在 `Banned.Video.Core`：色彩数学、配置结构、`NativeSurfaceHandle`、`MpvHookParser`、`RpnEvaluator`、`SyntheticTestBench`、帧与色彩元数据模型。
 - GPU 后端通过粗粒度接口 `IVideoRenderEngine` 暴露。**不做过度设计、碎片化的微粒 RHI 抽象层**：只在"整帧渲染"这一层抽象，不为每个 Buffer/Descriptor 造抽象。
-- **`Banned.Mpv.Vulkan` 严禁引用任何 UI 框架包**（Avalonia / WPF / WinForms / Uno），只通过 `Core` 定义的原生句柄/共享纹理呈现目标与 UI 层解耦。
-- UI 框架适配必须收拢在独立的薄适配包中（首版为 `Banned.Mpv.Avalonia`，锁定 Avalonia `12.*`；未来可扩展 `Wpf` / `WinForms` / `Uno`）。为满足在视频上方叠加半透明 UI（控制栏、OSD、字幕、弹幕）的需求，引擎架构支持**双呈现模式**：直出 Swapchain 模式（零拷贝最低延迟）与**共享显存合成模式（无 Airspace 遮挡）**。
-- 平台基线：Windows / Linux 原生 Vulkan 1.1；Android 参考 API 29+（首版可用 Mono AOT，共享库保持 NativeAOT/Trimming 兼容）；macOS 与 iOS 过渡期共用 **MoltenVK**（经 `CAMetalLayer`），不引入 WebGPU；后期补齐原生 `Banned.Mpv.Metal` 时，`Core` 不得出现任何 Vulkan 类型。
+- **`Banned.Video.Vulkan` 严禁引用任何 UI 框架包**（Avalonia / WPF / WinForms / Uno），只通过 `Core` 定义的原生句柄/共享纹理呈现目标与 UI 层解耦。
+- UI 框架适配必须收拢在独立的薄适配包中（首版为 `Banned.Video.Avalonia`，锁定 Avalonia `12.*`；未来可扩展 `Wpf` / `WinForms` / `Uno`）。为满足在视频上方叠加半透明 UI（控制栏、OSD、字幕、弹幕）的需求，引擎架构支持**双呈现模式**：直出 Swapchain 模式（零拷贝最低延迟）与**共享显存合成模式（无 Airspace 遮挡）**。
+- 平台基线：Windows / Linux 原生 Vulkan 1.1；Android 参考 API 29+（首版可用 Mono AOT，共享库保持 NativeAOT/Trimming 兼容）；macOS 与 iOS 过渡期共用 **MoltenVK**（经 `CAMetalLayer`），不引入 WebGPU；后期补齐原生 `Banned.Video.Metal` 时，`Core` 不得出现任何 Vulkan 类型。
 
 ### 3.4 精度与固定渲染管线顺序
 
@@ -113,9 +113,9 @@ README 语言约定：
 
 ## 4. 编码与提交规范
 
-- 所有项目平铺在仓库根目录（`Banned.Mpv.Core` / `Banned.Mpv.Vulkan` / `Banned.Mpv.Avalonia` / `Banned.Mpv.Sandbox` / `Banned.Mpv.Tests`），不设 `src/` 或 `tests/` 中间层。
+- 所有项目平铺在仓库根目录（`Banned.Video.Core` / `Banned.Video.Vulkan` / `Banned.Video.Avalonia` / `Banned.Video.Sandbox` / `Banned.Video.Tests`），不设 `src/` 或 `tests/` 中间层。
 - 测试框架统一使用 **NUnit**，不得引入 xUnit / MSTest 作为替代或补充。
-- 所有 `unsafe` 代码集中在 `Banned.Mpv.Vulkan` 的互操作与上传层，业务逻辑层不出现指针。
+- 所有 `unsafe` 代码集中在 `Banned.Video.Vulkan` 的互操作与上传层，业务逻辑层不出现指针。
 - 公开 API 必须带中英双语 XML 文档注释（规则见下）；`Core` 的公开 API 视为对外契约，改动需同步 `PLAN.md` 的"核心契约"章节。
 
 ### 4.1 格式化与代码排版标准
@@ -123,7 +123,7 @@ README 语言约定：
 格式化与代码风格的仓库级来源（按优先级）：
 
 1. `Directory.Build.props` 与 `.editorconfig`；
-2. `Banned.Mpv.sln.DotSettings` 中的 JetBrains solution team-shared 设置；
+2. `Banned.Video.sln.DotSettings` 中的 JetBrains solution team-shared 设置；
 3. 现有邻近代码风格（保持 `file-scoped namespace`、`sealed` 优先、`readonly struct` 优先）。
 
 - `.editorconfig` 与 JetBrains 设置冲突时，以 `.editorconfig` 为准。

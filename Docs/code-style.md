@@ -185,13 +185,10 @@ if (result is { Status: RunStatus.Completed, Budget: { ModelRequests: 3 } })
 发现左括号后立即换行时，先在该表达式范围重新收编并格式化、检查结果；若仍不能满足要求，
 如实指出具体位置，不静默修改共享设置，也不不断重复清理使人工排版来回变化。
 
-## 9. 项目补充：TinyHarness
+## 9. 项目补充：Banned.Video
 
-本文件是本项目的完整规则副本，供所有参与本项目的 Agent 使用；正文不依赖 Codex 全局目录
-或本机绝对路径。可复制的通用[母版](Templates/dotnet-code-style.md)和[接入说明](Templates/README.md)
-单独保存；各项目副本可以独立演进，母版更新不自动覆盖项目调整。
+本文件是 Banned.Video 的项目级排版约定，供所有参与本项目的 Agent 使用。正文可在仓库内独立查阅。
 
-- 本项目的具体共享设置为 `TinyHarness.sln.DotSettings`，与 `.editorconfig` 的优先关系见根 `AGENTS.md`。
-- 当前选定的 `banned甄选` profile 保留 C# using 原顺序；这不等于已经执行字母排序。
-- 本项目未修改源码的排版观察保留在[源码参考记录](Archive/code-style-evidence.md)，不复制到其他项目作为其源码证据。
+- 本项目使用 [Banned.Video.sln.DotSettings](../Banned.Video.sln.DotSettings) 作为 JetBrains 解决方案共享设置，与 `.editorconfig` 的优先关系见 [AGENTS.md](../AGENTS.md) 第 4.1 节。
+- 共享设置中的 `SilentCleanupProfile` 指向 `banned甄选`。该配置启用了 C# 格式化（`CSReformatCode`），未配置 C# `using` 优化步骤。`using` 的字母顺序按第 8 节核对。
 - 本文没有授予批量格式化、功能修改或 Git 操作权限；只处理当前任务明确授权的范围。
