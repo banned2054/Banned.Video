@@ -37,6 +37,36 @@ public static class SyntheticTestBench
     public const int SmpteBarCount = 7;
 
     /// <summary>
+    ///     <para>PQ 阶梯图顶区中性灰亮度阶梯的阶数。</para>
+    ///     <para>Number of neutral gray luminance steps in the top region of the PQ step chart.</para>
+    /// </summary>
+    public const int PqStepCount = 14;
+
+    /// <summary>
+    ///     <para>HLG 测试图顶区场景线性光灰阶的阶数。</para>
+    ///     <para>Number of scene-linear gray steps in the top region of the HLG test chart.</para>
+    /// </summary>
+    public const int HlgStepCount = 10;
+
+    /// <summary>
+    ///     <para>PQ 阶梯图与 HLG 测试图底区共有的色块数量，从左到右依次为白、黄、青、绿、品红、红、蓝。</para>
+    ///     <para>Number of color patches shared by the bottom region of the PQ step chart and the HLG test chart: white, yellow, cyan, green, magenta, red, and blue from left to right.</para>
+    /// </summary>
+    public const int HdrColorPatchCount = 7;
+
+    /// <summary>
+    ///     <para>PQ 阶梯图底区色块各激活通道的绝对线性亮度（nits）。</para>
+    ///     <para>Absolute linear luminance in nits of each active channel in the PQ step chart color patches.</para>
+    /// </summary>
+    public const float PqColorPatchNits = 1000f;
+
+    /// <summary>
+    ///     <para>HLG 测试图底区彩条各激活通道的场景线性光幅度。</para>
+    ///     <para>Scene-linear amplitude of each active channel in the HLG test chart color bars.</para>
+    /// </summary>
+    public const float HlgColorPatchAmplitude = 0.75f;
+
+    /// <summary>
     ///     <para>获取左上象限的线性颜色（纯红）。</para>
     ///     <para>Gets the linear color of the top-left quadrant (pure red).</para>
     /// </summary>
@@ -415,6 +445,348 @@ public static class SyntheticTestBench
     };
 
     /// <summary>
+    ///     <para>获取 PQ 阶梯图顶区各阶的绝对线性亮度真值（nits），从左到右排列。</para>
+    ///     <para>Gets the ground-truth absolute linear luminance in nits of each top-region step of the PQ step chart, ordered left to right.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         内容为 <c>0, 1, 5, 10, 25, 50, 100, 203, 400, 600, 1000, 2000, 4000, 10000</c>，长度恒为 <see cref="PqStepCount" />；
+    ///         数据在类型初始化时以静态只读数组建立一次，之后每次访问只返回只读视图，不产生托管分配。
+    ///     </para>
+    ///     <para>
+    ///         The contents are <c>0, 1, 5, 10, 25, 50, 100, 203, 400, 600, 1000, 2000, 4000, 10000</c> with a fixed length of <see cref="PqStepCount" />;
+    ///         the data is built once as a static read-only array during type initialization, and every subsequent access only returns a read-only view without allocating.
+    ///     </para>
+    /// </remarks>
+    /// <returns>
+    ///     <para>各阶亮度（nits）的只读视图。</para>
+    ///     <para>A read-only view of the per-step luminance in nits.</para>
+    /// </returns>
+    public static ReadOnlySpan<float> PqStepLuminances => PqStepLuminanceTable;
+
+    /// <summary>
+    ///     <para>获取 PQ 阶梯图顶区指定阶（0..<see cref="PqStepCount" />-1）的绝对线性亮度真值（nits）。</para>
+    ///     <para>Gets the ground-truth absolute linear luminance in nits of the specified top-region step (0..<see cref="PqStepCount" />-1) of the PQ step chart.</para>
+    /// </summary>
+    /// <param name="index">
+    ///     <para>阶梯索引，<c>0</c> 对应最左侧的 <c>0</c> nits 阶。</para>
+    ///     <para>Step index; <c>0</c> is the leftmost <c>0</c>-nit step.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该阶的绝对线性亮度（nits）。</para>
+    ///     <para>The absolute linear luminance of that step in nits.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="index" /> 不在 <c>[0, <see cref="PqStepCount" /> - 1]</c> 范围内。</para>
+    ///     <para><paramref name="index" /> is outside the range <c>[0, <see cref="PqStepCount" /> - 1]</c>.</para>
+    /// </exception>
+    public static float GetPqStepNits(int index)
+    {
+        ReadOnlySpan<float> luminances = PqStepLuminances;
+        if ((uint)index >= (uint)luminances.Length)
+            throw new ArgumentOutOfRangeException(nameof(index), index, "PQ step index must be in the range [0, 13].");
+
+        return luminances[index];
+    }
+
+    /// <summary>
+    ///     <para>获取 HLG 测试图顶区各阶的场景线性光真值，从左到右排列。</para>
+    ///     <para>Gets the ground-truth scene-linear light of each top-region step of the HLG test chart, ordered left to right.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         内容为 <c>0.0, 0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 1.0</c>，长度恒为 <see cref="HlgStepCount" />；
+    ///         数据在类型初始化时以静态只读数组建立一次，之后每次访问只返回只读视图，不产生托管分配。
+    ///     </para>
+    ///     <para>
+    ///         The contents are <c>0.0, 0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.7, 0.85, 1.0</c> with a fixed length of <see cref="HlgStepCount" />;
+    ///         the data is built once as a static read-only array during type initialization, and every subsequent access only returns a read-only view without allocating.
+    ///     </para>
+    /// </remarks>
+    /// <returns>
+    ///     <para>各阶场景线性光的只读视图。</para>
+    ///     <para>A read-only view of the per-step scene-linear light.</para>
+    /// </returns>
+    public static ReadOnlySpan<float> HlgStepSceneLinear => HlgStepSceneLinearTable;
+
+    /// <summary>
+    ///     <para>获取 HLG 测试图顶区指定阶（0..<see cref="HlgStepCount" />-1）的场景线性光真值。</para>
+    ///     <para>Gets the ground-truth scene-linear light of the specified top-region step (0..<see cref="HlgStepCount" />-1) of the HLG test chart.</para>
+    /// </summary>
+    /// <param name="index">
+    ///     <para>阶梯索引，<c>0</c> 对应最左侧的 <c>0.0</c> 阶。</para>
+    ///     <para>Step index; <c>0</c> is the leftmost <c>0.0</c> step.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该阶的场景线性光。</para>
+    ///     <para>The scene-linear light of that step.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="index" /> 不在 <c>[0, <see cref="HlgStepCount" /> - 1]</c> 范围内。</para>
+    ///     <para><paramref name="index" /> is outside the range <c>[0, <see cref="HlgStepCount" /> - 1]</c>.</para>
+    /// </exception>
+    public static float GetHlgStepSceneLinear(int index)
+    {
+        ReadOnlySpan<float> steps = HlgStepSceneLinear;
+        if ((uint)index >= (uint)steps.Length)
+            throw new ArgumentOutOfRangeException(nameof(index), index, "HLG step index must be in the range [0, 9].");
+
+        return steps[index];
+    }
+
+    /// <summary>
+    ///     <para>获取 PQ 阶梯图底区指定色块（0..<see cref="HdrColorPatchCount" />-1）的绝对线性 RGB 亮度（nits）。</para>
+    ///     <para>Gets the absolute linear RGB luminance in nits of the specified bottom-region color patch (0..<see cref="HdrColorPatchCount" />-1) of the PQ step chart.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>色块只含 <c>0</c> 与 <see cref="PqColorPatchNits" /> 两种分量值，属于描述符所声明色域的原色组合。</para>
+    ///     <para>Each patch uses only the component values <c>0</c> and <see cref="PqColorPatchNits" />, forming primary combinations in the primaries declared by the descriptor.</para>
+    /// </remarks>
+    /// <param name="index">
+    ///     <para>色块索引，依次对应白、黄、青、绿、品红、红、蓝。</para>
+    ///     <para>Patch index mapping in order to white, yellow, cyan, green, magenta, red, and blue.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>色块的绝对线性 RGB 亮度向量（nits）。</para>
+    ///     <para>The absolute linear RGB luminance vector of the patch in nits.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="index" /> 不在 <c>[0, <see cref="HdrColorPatchCount" /> - 1]</c> 范围内。</para>
+    ///     <para><paramref name="index" /> is outside the range <c>[0, <see cref="HdrColorPatchCount" /> - 1]</c>.</para>
+    /// </exception>
+    public static Vector3 GetPqColorPatchLinearNits(int index) => GetColorPatchMask(index) * PqColorPatchNits;
+
+    /// <summary>
+    ///     <para>获取 HLG 测试图底区指定彩条（0..<see cref="HdrColorPatchCount" />-1）的场景线性 RGB。</para>
+    ///     <para>Gets the scene-linear RGB of the specified bottom-region color bar (0..<see cref="HdrColorPatchCount" />-1) of the HLG test chart.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>彩条只含 <c>0</c> 与 <see cref="HlgColorPatchAmplitude" /> 两种分量值，属于描述符所声明色域的原色组合。</para>
+    ///     <para>Each bar uses only the component values <c>0</c> and <see cref="HlgColorPatchAmplitude" />, forming primary combinations in the primaries declared by the descriptor.</para>
+    /// </remarks>
+    /// <param name="index">
+    ///     <para>彩条索引，依次对应白、黄、青、绿、品红、红、蓝。</para>
+    ///     <para>Bar index mapping in order to white, yellow, cyan, green, magenta, red, and blue.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>彩条的场景线性 RGB 向量。</para>
+    ///     <para>The scene-linear RGB vector of the color bar.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="index" /> 不在 <c>[0, <see cref="HdrColorPatchCount" /> - 1]</c> 范围内。</para>
+    ///     <para><paramref name="index" /> is outside the range <c>[0, <see cref="HdrColorPatchCount" /> - 1]</c>.</para>
+    /// </exception>
+    public static Vector3 GetHlgColorPatchSceneLinear(int index) => GetColorPatchMask(index) * HlgColorPatchAmplitude;
+
+    /// <summary>
+    ///     <para>计算带状测试帧顶区所占的像素行数：约为高度的 75% 并向下取偶，高度为 2 时整帧都是顶区。</para>
+    ///     <para>Computes the pixel row count of the top region of the banded test frames: about 75% of the height rounded down to an even number, or the whole frame when the height is 2.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         顶区高度恒为偶数，使 2x2 亮度块在垂直方向不跨越顶区与底区的边界，
+    ///         <see cref="GenerateSmpteBars" />、<c>GeneratePqStepChart</c> 与 <c>GenerateHlgTestChart</c> 共用该划分。
+    ///         高度不小于 4 时顶区与底区各至少占 1 行；高度为 2 时底区没有行可写。
+    ///     </para>
+    ///     <para>
+    ///         The top region height is always even so a 2x2 luma block never straddles the top and bottom regions;
+    ///         <see cref="GenerateSmpteBars" />, <c>GeneratePqStepChart</c>, and <c>GenerateHlgTestChart</c> share this split.
+    ///         At a height of 4 or more both regions occupy at least one row; at a height of 2 no row is left for the bottom region.
+    ///     </para>
+    /// </remarks>
+    /// <param name="height">
+    ///     <para>帧高度（像素），必须为正偶数。</para>
+    ///     <para>Frame height in pixels; must be a positive even integer.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>顶区的像素行数。</para>
+    ///     <para>The pixel row count of the top region.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="height" /> 不是正偶数。</para>
+    ///     <para><paramref name="height" /> is not a positive even integer.</para>
+    /// </exception>
+    public static int GetHdrChartTopHeight(int height)
+    {
+        if (height <= 0 || (height & 1) != 0)
+            throw new ArgumentOutOfRangeException(nameof(height), height, "Height must be a positive even integer.");
+
+        return ComputeTopRegionHeight(height);
+    }
+
+    /// <summary>
+    ///     <para>返回 PQ 阶梯图中列 <paramref name="x" /> 所属的亮度阶梯索引（0..<see cref="PqStepCount" />-1）。</para>
+    ///     <para>Returns the luminance step index (0..<see cref="PqStepCount" />-1) of the PQ step chart that contains column <paramref name="x" />.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         划分与 <c>GeneratePqStepChart</c> 写入每个像素时使用的公式一致；
+    ///         阶数不能整除宽度时各阶宽度相差不超过 1 像素，可用于定位截屏采样点。
+    ///     </para>
+    ///     <para>
+    ///         The split matches the formula <c>GeneratePqStepChart</c> applies to every pixel;
+    ///         when the step count does not divide the width, step widths differ by at most one pixel. Use it to locate screenshot sample points.
+    ///     </para>
+    /// </remarks>
+    /// <param name="x">
+    ///     <para>像素列索引，从 0 开始。</para>
+    ///     <para>Zero-based pixel column index.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>图案像素宽度，必须大于 0。</para>
+    ///     <para>Pattern width in pixels; must be positive.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该列所属的阶梯索引。</para>
+    ///     <para>The step index containing that column.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>宽度不为正，或列索引越界。</para>
+    ///     <para>The width is not positive, or the column index is out of range.</para>
+    /// </exception>
+    public static int GetPqStepIndex(int x, int width)
+    {
+        ValidateColumn(x, width);
+        return GetBandIndex(x, PqStepCount, width);
+    }
+
+    /// <summary>
+    ///     <para>返回 HLG 测试图中列 <paramref name="x" /> 所属的灰阶索引（0..<see cref="HlgStepCount" />-1）。</para>
+    ///     <para>Returns the gray step index (0..<see cref="HlgStepCount" />-1) of the HLG test chart that contains column <paramref name="x" />.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>划分与 <c>GenerateHlgTestChart</c> 写入每个像素时使用的公式一致；可用于定位截屏采样点。</para>
+    ///     <para>The split matches the formula <c>GenerateHlgTestChart</c> applies to every pixel. Use it to locate screenshot sample points.</para>
+    /// </remarks>
+    /// <param name="x">
+    ///     <para>像素列索引，从 0 开始。</para>
+    ///     <para>Zero-based pixel column index.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>图案像素宽度，必须大于 0。</para>
+    ///     <para>Pattern width in pixels; must be positive.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该列所属的灰阶索引。</para>
+    ///     <para>The step index containing that column.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>宽度不为正，或列索引越界。</para>
+    ///     <para>The width is not positive, or the column index is out of range.</para>
+    /// </exception>
+    public static int GetHlgStepIndex(int x, int width)
+    {
+        ValidateColumn(x, width);
+        return GetBandIndex(x, HlgStepCount, width);
+    }
+
+    /// <summary>
+    ///     <para>返回 PQ 阶梯图与 HLG 测试图底区中列 <paramref name="x" /> 所属的色块索引（0..<see cref="HdrColorPatchCount" />-1）。</para>
+    ///     <para>Returns the color patch index (0..<see cref="HdrColorPatchCount" />-1) of the bottom region of the PQ step chart and the HLG test chart that contains column <paramref name="x" />.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>色块数不能整除宽度时，跨越色块边界的 2x2 块的色度采样为相邻两块的平均值；验证颜色应采样与相邻列同属一个色块的偶数像素列。</para>
+    ///     <para>When the patch count does not divide the width, the chroma sample of a 2x2 block straddling a patch boundary averages the two neighboring patches; sample an even column whose neighbor lies in the same patch to verify colors.</para>
+    /// </remarks>
+    /// <param name="x">
+    ///     <para>像素列索引，从 0 开始。</para>
+    ///     <para>Zero-based pixel column index.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>图案像素宽度，必须大于 0。</para>
+    ///     <para>Pattern width in pixels; must be positive.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该列所属的色块索引。</para>
+    ///     <para>The color patch index containing that column.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>宽度不为正，或列索引越界。</para>
+    ///     <para>The width is not positive, or the column index is out of range.</para>
+    /// </exception>
+    public static int GetHdrColorPatchIndex(int x, int width)
+    {
+        ValidateColumn(x, width);
+        return GetBandIndex(x, HdrColorPatchCount, width);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         创建 PQ 阶梯图的推荐帧描述符：BT.2020 色域与矩阵、PQ 传输函数、Limited 范围，
+    ///         并携带母版峰值 10000 nits、MaxCLL 10000 nits 以及按帧尺寸布局解析计算的 MaxFALL。
+    ///     </para>
+    ///     <para>
+    ///         Creates the recommended frame descriptor for the PQ step chart: BT.2020 primaries and matrix, PQ transfer function, limited range,
+    ///         carrying HDR metadata with a 10000-nit mastering peak, a 10000-nit MaxCLL, and a MaxFALL derived analytically from the frame layout.
+    ///     </para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         方法只构造描述符不做校验；默认尺寸 1280×720，推荐传入 10-bit 格式（<see cref="PixelFormat.Yuv420P10Le" /> 或 <see cref="PixelFormat.P010" />）。
+    ///         MaxCLL 等于峰值阶梯 <c>10000</c> nits。MaxFALL 按帧内各像素线性亮度 <c>max(R,G,B)</c> 的平均值定义，
+    ///         由条带列数与顶区/底区行数直接推导，不依赖像素编码；默认 1280×720 下约为 <c>1232</c> nits。
+    ///     </para>
+    ///     <para>
+    ///         The method only builds the descriptor without validating it; the default size is 1280×720 and a 10-bit format
+    ///         (<see cref="PixelFormat.Yuv420P10Le" /> or <see cref="PixelFormat.P010" />) is recommended.
+    ///         MaxCLL equals the peak step of <c>10000</c> nits. MaxFALL is defined as the frame average of the per-pixel linear
+    ///         <c>max(R,G,B)</c> and is derived directly from the band column counts and the top/bottom row counts without decoding pixels;
+    ///         at the default 1280×720 it is about <c>1232</c> nits.
+    ///     </para>
+    /// </remarks>
+    /// <param name="pixelFormat">
+    ///     <para>帧的像素格式。</para>
+    ///     <para>Pixel format of the frame.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>帧宽度（像素），默认 1280。</para>
+    ///     <para>Frame width in pixels, 1280 by default.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>帧高度（像素），默认 720。</para>
+    ///     <para>Frame height in pixels, 720 by default.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>与 <c>GeneratePqStepChart</c> 内容自洽的帧描述符。</para>
+    ///     <para>A frame descriptor consistent with the content produced by <c>GeneratePqStepChart</c>.</para>
+    /// </returns>
+    public static VideoFrameDescriptor CreatePqStepChartDescriptor(PixelFormat pixelFormat, int width = 1280, int height = 720) =>
+        new(width, height, pixelFormat, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited,
+            new HdrMetadata(10000f, 0f, 10000f, (float)ComputePqStepChartMaxFall(width, height)));
+
+    /// <summary>
+    ///     <para>创建 HLG 测试图的推荐帧描述符：BT.2020 色域与矩阵、HLG 传输函数、Limited 范围，不携带 HDR 静态元数据。</para>
+    ///     <para>Creates the recommended frame descriptor for the HLG test chart: BT.2020 primaries and matrix, HLG transfer function, limited range, and no HDR static metadata.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         方法只构造描述符不做校验；默认尺寸 1280×720，推荐传入 10-bit 格式（<see cref="PixelFormat.Yuv420P10Le" /> 或 <see cref="PixelFormat.P010" />）。
+    ///     </para>
+    ///     <para>
+    ///         The method only builds the descriptor without validating it; the default size is 1280×720 and a 10-bit format
+    ///         (<see cref="PixelFormat.Yuv420P10Le" /> or <see cref="PixelFormat.P010" />) is recommended.
+    ///     </para>
+    /// </remarks>
+    /// <param name="pixelFormat">
+    ///     <para>帧的像素格式。</para>
+    ///     <para>Pixel format of the frame.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>帧宽度（像素），默认 1280。</para>
+    ///     <para>Frame width in pixels, 1280 by default.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>帧高度（像素），默认 720。</para>
+    ///     <para>Frame height in pixels, 720 by default.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>与 <c>GenerateHlgTestChart</c> 内容自洽的帧描述符。</para>
+    ///     <para>A frame descriptor consistent with the content produced by <c>GenerateHlgTestChart</c>.</para>
+    /// </returns>
+    public static VideoFrameDescriptor CreateHlgTestChartDescriptor(PixelFormat pixelFormat, int width = 1280, int height = 720) =>
+        new(width, height, pixelFormat, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Hlg, ColorRange.Limited);
+
+    /// <summary>
     ///     <para>在调用方提供的平面缓冲区中生成 SMPTE 彩条与底区灰阶的 YUV 测试帧（零堆分配）。</para>
     ///     <para>Generates a SMPTE color bars and bottom gray ramp YUV test frame into caller-provided plane buffers without heap allocations.</para>
     /// </summary>
@@ -689,6 +1061,62 @@ public static class SyntheticTestBench
         }
 
         FillConstantChroma(descriptor, plane1, stride1, plane2, stride2, neutralCb, neutralCr);
+    }
+
+    // 14 阶亮度真值表。以静态只读数组存放并经属性返回只读视图：集合表达式直接返回 Span 依赖 JIT 展开
+    // RuntimeHelpers.CreateSpan，Debug 构建下不会被展开，每次访问都有堆分配；数组形式在任何构建下访问都零分配。
+    private static readonly float[] PqStepLuminanceTable =
+    [
+        0f, 1f, 5f, 10f, 25f, 50f, 100f, 203f, 400f, 600f, 1000f, 2000f, 4000f, 10000f,
+    ];
+
+    // 10 阶场景线性光真值表，存放方式与 PqStepLuminanceTable 相同。
+    private static readonly float[] HlgStepSceneLinearTable =
+    [
+        0f, 0.02f, 0.05f, 0.1f, 0.2f, 0.35f, 0.5f, 0.7f, 0.85f, 1f,
+    ];
+
+    // 底区 7 个色块（白、黄、青、绿、品红、红、蓝）的 R'G'B' 0/1 掩码，顺序与 SMPTE 顶区彩条一致。
+    private static Vector3 GetColorPatchMask(int index) => index switch
+    {
+        0 => new Vector3(1f, 1f, 1f),
+        1 => new Vector3(1f, 1f, 0f),
+        2 => new Vector3(0f, 1f, 1f),
+        3 => new Vector3(0f, 1f, 0f),
+        4 => new Vector3(1f, 0f, 1f),
+        5 => new Vector3(1f, 0f, 0f),
+        6 => new Vector3(0f, 0f, 1f),
+        _ => throw new ArgumentOutOfRangeException(nameof(index), index, "Color patch index must be in the range [0, 6]."),
+    };
+
+    // 顶区行数公式：约为高度的 75% 并向下取偶，高度为 2 时整帧都是顶区。生成器写入与 MaxFALL 的解析计算共用同一公式。
+    private static int ComputeTopRegionHeight(int height) => height == 2 ? 2 : (height * 3 / 4) & ~1;
+
+    // 按 CTA-861-G 附录 P 的 MaxFALL 定义计算 PQ 阶梯图的帧平均亮度：帧内各像素线性亮度 max(R,G,B) 的平均值（图案静止，各帧相同）。
+    // 顶区每行的 max(R,G,B) 之和为各阶亮度乘其列数，底区 7 个色块的 max(R,G,B) 均为 PqColorPatchNits；只用列数与行数推导，不解码像素。
+    private static double ComputePqStepChartMaxFall(int width, int height)
+    {
+        int topHeight = ComputeTopRegionHeight(height);
+
+        double topRowSum = 0;
+        for (int i = 0; i < PqStepCount; i++)
+            topRowSum += PqStepLuminanceTable[i] * GetBandColumnCount(i, PqStepCount, width);
+
+        double bottomRowSum = PqColorPatchNits * width;
+        return (topRowSum * topHeight + bottomRowSum * (height - topHeight)) / ((double)width * height);
+    }
+
+    // 条带 index 在宽度 width 的帧中占有的像素列数，与 GetBandIndex 的归属公式互逆：列为 ceil(i·W/B)..ceil((i+1)·W/B)−1。
+    private static int GetBandColumnCount(int index, int bandCount, int width) =>
+        (int)(((long)(index + 1) * width + bandCount - 1) / bandCount - ((long)index * width + bandCount - 1) / bandCount);
+
+    // 列 x 所属等宽竖条的索引；公开查询方法与生成器写入每个像素时共用同一公式。
+    private static int GetBandIndex(int x, int bandCount, int width) => (int)((long)x * bandCount / width);
+
+    private static void ValidateColumn(int x, int width)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        if ((uint)x >= (uint)width) throw new ArgumentOutOfRangeException(nameof(x), x, "The column index is outside the image.");
     }
 
     private static void ValidatePlaneBuffers(

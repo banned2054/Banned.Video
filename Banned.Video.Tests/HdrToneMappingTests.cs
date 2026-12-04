@@ -786,6 +786,29 @@ public sealed class HdrToneMappingTests
     }
 
     /// <summary>
+    ///     <para>验证 PQ 阶梯图的 14 阶亮度经 BT.2390（10000 → 203 nits）后严格递增，且仅 10000 nits 阶到达目标峰值。</para>
+    ///     <para>Verifies the 14 PQ step-chart luminances stay strictly increasing through BT.2390 (10000 -> 203 nits) and only the 10000-nit step reaches the target peak.</para>
+    /// </summary>
+    [Test]
+    public void Bt2390_ToneMapKeepsPqStepChartStrictlyIncreasingUpToTargetPeak()
+    {
+        ReadOnlySpan<float> luminances = SyntheticTestBench.PqStepLuminances;
+        float               previous   = -1f;
+
+        for (int i = 0; i < luminances.Length; i++)
+        {
+            float mapped = ColorPipelineMath.ApplyBt2390ToneMap(luminances[i], 10000f, 203f);
+
+            Assert.That(mapped, Is.GreaterThan(previous), $"{luminances[i]} nits");
+            previous = mapped;
+        }
+
+        // 4000 nits 阶仍低于目标峰值，说明高光保留层次而非硬切；10000 nits 阶恰好到达目标峰值。
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(4000f, 10000f, 203f), Is.EqualTo(201.491945f).Within(ReferenceNitsTolerance));
+        Assert.That(previous, Is.EqualTo(203f).Within(ReferenceNitsTolerance));
+    }
+
+    /// <summary>
     ///     <para>
     ///         验证 BT.2390 色调映射在源峰值附近不递减且不超过目标峰值。
     ///         归一化 PQ 值以单精度输入，源峰值末段约 2% 会因舍入形成平台，因此只要求非递减。
@@ -1534,6 +1557,36 @@ public sealed class HdrToneMappingTests
     }
 
     /// <summary>
+    ///     <para>验证 PQ 阶梯图的推荐描述符解析出全范围设置：源峰 10000 nits、目标峰 203 nits、BT.2020 到 BT.709 的色域矩阵。</para>
+    ///     <para>Verifies the recommended PQ step-chart descriptor resolves to the full-range setup: a 10000-nit source peak, a 203-nit target peak, and the BT.2020 to BT.709 gamut matrix.</para>
+    /// </summary>
+    [Test]
+    public void ComputeHdrToneMapParameters_PqStepChartDescriptorResolvesFullRangeSetup()
+    {
+        VideoFrameDescriptor frame = SyntheticTestBench.CreatePqStepChartDescriptor(PixelFormat.P010);
+
+        Assert.That(() => frame.Validate(), Throws.Nothing);
+
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(frame, VideoRenderOptions.Default);
+
+        Assert.That(parameters.NeedsPass, Is.True);
+        Assert.That(parameters.SourceTransfer, Is.EqualTo(TransferFunction.Pq));
+        Assert.That(parameters.TargetTransfer, Is.EqualTo(TransferFunction.Srgb));
+        Assert.That(parameters.SourcePeakNits, Is.EqualTo(10000f));
+        Assert.That(parameters.TargetPeakNits, Is.EqualTo(203f));
+        Assert.That(parameters.SourceMinNits, Is.Zero);
+        Assert.That(parameters.TargetMinNits, Is.Zero);
+        Assert.That(parameters.HlgSystemGamma, Is.EqualTo(1f));
+
+        // HLG 参考显示峰值不读取 MaxCLL，这里取母版最大亮度 10000 nits；对 PQ 源只是占位，不参与计算。
+        Assert.That(parameters.HlgReferencePeakNits, Is.EqualTo(10000f));
+        Assert.That(parameters.ToneMappingEnabled, Is.True);
+        AssertVectorWithin(parameters.GamutRow0, new Vector3(1.6604910021f, -0.5876411388f, -0.0728498633f), MatrixTolerance, "gamut row 0");
+        AssertVectorWithin(parameters.GamutRow1, new Vector3(-0.1245504745f, 1.1328998971f, -0.0083494226f), MatrixTolerance, "gamut row 1");
+        AssertVectorWithin(parameters.GamutRow2, new Vector3(-0.0181507634f, -0.1005788980f, 1.1187296614f), MatrixTolerance, "gamut row 2");
+    }
+
+    /// <summary>
     ///     <para>
     ///         验证 HLG 源的系统伽马不随 MaxCLL 变化：MaxCLL 只决定 BT.2390 滚降的内容峰值，
     ///         OOTF 的参考显示峰值取母版最大亮度，系统伽马只由参考显示峰值计算。
@@ -1643,6 +1696,61 @@ public sealed class HdrToneMappingTests
         Assert.That(parameters.SourcePeakNits, Is.EqualTo(4000f), "content peak comes from the fixed MaxCLL");
         Assert.That(parameters.HlgReferencePeakNits, Is.EqualTo(expectedReferencePeak), "HLG reference display peak");
         Assert.That(parameters.HlgSystemGamma, Is.EqualTo(ReferenceHlgSystemGamma(expectedReferencePeak)).Within(HlgTolerance), "HLG system gamma");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证固定渲染选项与输入像素、只改变帧内 MaxCLL 时，色调映射前的 HLG 解码亮度逐值一致：
+    ///         关闭 BT.2390 后整条输出逐位相同，证明解码不受 MaxCLL 影响；开启 BT.2390 后高光输出随内容峰值变化，证明该断言具有区分力。
+    ///     </para>
+    ///     <para>
+    ///         Verifies that with fixed render options and input pixels, changing only the frame MaxCLL leaves the HLG decoded luminance identical value by value:
+    ///         with BT.2390 disabled the whole output is bit-identical, proving the decode is independent of MaxCLL;
+    ///         with BT.2390 enabled the highlight output changes with the content peak, proving the assertion can tell the difference.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void ComputeHdrToneMapParameters_HlgDecodedLuminanceIsIndependentOfMaxCll()
+    {
+        const float masteringMax = 1000f;
+        float[] maxContentLightLevels = [400f, 1000f, 4000f, 10000f];
+
+        // 固定的输入像素：HLG 测试图的 10 阶灰阶与 7 条彩条。
+        Vector3[] pixels = new Vector3[SyntheticTestBench.HlgStepCount + SyntheticTestBench.HdrColorPatchCount];
+        for (int i = 0; i < SyntheticTestBench.HlgStepCount; i++)
+            pixels[i] = new Vector3(ColorPipelineMath.HlgOetf(SyntheticTestBench.GetHlgStepSceneLinear(i)));
+        for (int i = 0; i < SyntheticTestBench.HdrColorPatchCount; i++)
+        {
+            Vector3 scene = SyntheticTestBench.GetHlgColorPatchSceneLinear(i);
+            pixels[SyntheticTestBench.HlgStepCount + i] = new Vector3(ColorPipelineMath.HlgOetf(scene.X), ColorPipelineMath.HlgOetf(scene.Y), ColorPipelineMath.HlgOetf(scene.Z));
+        }
+
+        HdrToneMapParameters[] toneMapped = new HdrToneMapParameters[maxContentLightLevels.Length];
+        HdrToneMapParameters[] clipped    = new HdrToneMapParameters[maxContentLightLevels.Length];
+        for (int i = 0; i < maxContentLightLevels.Length; i++)
+        {
+            VideoFrameDescriptor frame = CreateFrame(TransferFunction.Hlg, ColorPrimaries.Bt2020, new HdrMetadata(masteringMax, 0f, maxContentLightLevels[i], 0f));
+            toneMapped[i] = ColorPipelineMath.ComputeHdrToneMapParameters(frame, new VideoRenderOptions { ToneMappingEnabled = true });
+            clipped[i]    = ColorPipelineMath.ComputeHdrToneMapParameters(frame, new VideoRenderOptions { ToneMappingEnabled = false });
+
+            // 只有内容峰值随 MaxCLL 变化，参考显示峰值与系统伽马保持不变。
+            Assert.That(toneMapped[i].SourcePeakNits, Is.EqualTo(maxContentLightLevels[i]));
+            Assert.That(toneMapped[i].HlgReferencePeakNits, Is.EqualTo(masteringMax));
+            Assert.That(toneMapped[i].HlgSystemGamma, Is.EqualTo(ReferenceHlgSystemGamma(masteringMax)).Within(HlgTolerance));
+        }
+
+        foreach (Vector3 pixel in pixels)
+        {
+            Vector3 reference = ColorPipelineMath.TransformHdrToSdr(pixel, in clipped[0]);
+            for (int i = 1; i < maxContentLightLevels.Length; i++)
+            {
+                Assert.That(ColorPipelineMath.TransformHdrToSdr(pixel, in clipped[i]), Is.EqualTo(reference), $"{pixel} with MaxCLL {maxContentLightLevels[i]}");
+            }
+        }
+
+        // 对照：开启 BT.2390 后，满量程白（解码为 1000 nits）在内容峰值 400 与 10000 nits 下的输出不同。
+        Vector3 fullWhite = pixels[SyntheticTestBench.HlgStepCount - 1];
+        Assert.That(ColorPipelineMath.TransformHdrToSdr(fullWhite, in toneMapped[0]), Is.Not.EqualTo(ColorPipelineMath.TransformHdrToSdr(fullWhite, in toneMapped[^1])));
     }
 
     /// <summary>
@@ -1912,6 +2020,404 @@ public sealed class HdrToneMappingTests
     }
 
     /// <summary>
+    ///     <para>验证 PQ 灰阶经端到端参考管线（PQ EOTF → BT.2390 → 目标峰值归一化 → sRGB OETF）后与独立参考值一致。</para>
+    ///     <para>Verifies PQ gray levels through the end-to-end reference pipeline (PQ EOTF, BT.2390, target-peak normalization, sRGB OETF) match independent reference values.</para>
+    /// </summary>
+    /// <param name="nits">
+    ///     <para>输入的绝对线性亮度（nits）。</para>
+    ///     <para>Input absolute linear luminance in nits.</para>
+    /// </param>
+    /// <param name="sourcePeakNits">
+    ///     <para>有效源峰值亮度（nits）。</para>
+    ///     <para>Effective source peak luminance in nits.</para>
+    /// </param>
+    /// <param name="expectedSrgb">
+    ///     <para>参考管线输出的 sRGB 码值。</para>
+    ///     <para>Output sRGB code value of the reference pipeline.</para>
+    /// </param>
+    [TestCase(10f,    10000f, 0.24592789f)]
+    [TestCase(100f,   10000f, 0.64437260f)]
+    [TestCase(203f,   10000f, 0.76530932f)]
+    [TestCase(400f,   10000f, 0.86027581f)]
+    [TestCase(1000f,  10000f, 0.94704765f)]
+    [TestCase(2000f,  10000f, 0.98192510f)]
+    [TestCase(4000f,  10000f, 0.99672730f)]
+    [TestCase(10000f, 10000f, 1f)]
+    [TestCase(50f,    1000f, 0.53343696f)]
+    [TestCase(100f,   1000f, 0.72837419f)]
+    [TestCase(203f,   1000f, 0.89799850f)]
+    [TestCase(400f,   1000f, 0.97938324f)]
+    [TestCase(1000f,  1000f, 1f)]
+    public void TransformHdrToSdr_PqGrayMatchesReferenceValues(float nits, float sourcePeakNits, float expectedSrgb)
+    {
+        // 以 MaxCLL 携带源峰值；三通道相等的灰阶不受色域矩阵影响。
+        VideoFrameDescriptor frame = SyntheticTestBench.CreatePqStepChartDescriptor(PixelFormat.P010) with
+        {
+            HdrMetadata = new HdrMetadata(0f, 0f, sourcePeakNits, 0f),
+        };
+
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(frame, VideoRenderOptions.Default);
+        float                 pqCode     = ColorPipelineMath.PqOetf(nits);
+
+        AssertNeutralWithin(ColorPipelineMath.TransformHdrToSdr(new Vector3(pqCode), in parameters),
+                            expectedSrgb,
+                            ReferenceSdrTolerance,
+                            $"{nits} nits with peak {sourcePeakNits}");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 PQ 阶梯图在常用设置（Peak = 10000 → Target = 203 nits，sRGB，BT.2390 开启）下的 8-bit 采样值保持既定验收值：
+    ///         0 nits → 0、100 → 164、203 → 195、1000 → 241、10000 → 255。期望码值由独立双精度参考按 round(sRGB_OETF(BT.2390(L) / 203) × 255) 得出。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the 8-bit samples of the PQ step chart under the common setup (Peak = 10000 to Target = 203 nits, sRGB, BT.2390 enabled) keep
+    ///         the established acceptance values: 0 nits to 0, 100 to 164, 203 to 195, 1000 to 241, 10000 to 255.
+    ///         Expected codes come from the independent double-precision reference as round(sRGB_OETF(BT.2390(L) / 203) × 255).
+    ///     </para>
+    /// </summary>
+    /// <param name="nits">
+    ///     <para>输入的绝对线性亮度（nits）。</para>
+    ///     <para>Input absolute linear luminance in nits.</para>
+    /// </param>
+    /// <param name="expectedCode">
+    ///     <para>既定验收的 8-bit 码值。</para>
+    ///     <para>Established acceptance 8-bit code.</para>
+    /// </param>
+    [TestCase(0f, 0)]
+    [TestCase(100f, 164)]
+    [TestCase(203f, 195)]
+    [TestCase(1000f, 241)]
+    [TestCase(10000f, 255)]
+    public void TransformHdrToSdr_PqStepChartEightBitSamplesStayPinned(float nits, int expectedCode)
+    {
+        HdrToneMapParameters parameters = CreatePqStepChartParameters();
+        Vector3              sdr        = ColorPipelineMath.TransformHdrToSdr(new Vector3(ColorPipelineMath.PqOetf(nits)), in parameters);
+
+        // 独立参考先复现既定验收码值，再与被测实现比较，避免用实现输出反过来当期望。
+        double mapped       = ReferenceBt2390(nits, 10000.0, 203.0);
+        double expectedSrgb = ReferenceSrgbOetf(mapped / 203.0);
+        Assert.That(To8BitCode((float)expectedSrgb), Is.EqualTo(expectedCode), "independent reference");
+
+        AssertNeutralWithin(sdr, (float)expectedSrgb, ReferenceSdrTolerance, $"{nits} nits");
+        Assert.That(To8BitCode(sdr.X), Is.EqualTo(expectedCode), $"{nits} nits (R)");
+        Assert.That(To8BitCode(sdr.Y), Is.EqualTo(expectedCode), $"{nits} nits (G)");
+        Assert.That(To8BitCode(sdr.Z), Is.EqualTo(expectedCode), $"{nits} nits (B)");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 PQ 阶梯图 14 阶经端到端管线后严格递增、全部落在 [0, 1]：0 nits 阶纯黑，
+    ///         4000 nits 阶仍低于纯白（高光保留层次而非硬切），10000 nits 阶到达纯白。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the 14 PQ step-chart levels stay strictly increasing and within [0, 1] through the end-to-end pipeline:
+    ///         the 0-nit step is pure black, the 4000-nit step stays below pure white (highlights keep gradation instead of hard clipping),
+    ///         and the 10000-nit step reaches pure white.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void TransformHdrToSdr_PqStepChartIsStrictlyIncreasingAndStaysInUnitRange()
+    {
+        HdrToneMapParameters parameters = CreatePqStepChartParameters();
+        ReadOnlySpan<float>  luminances = SyntheticTestBench.PqStepLuminances;
+        Vector3              previous   = new(-1f);
+
+        for (int i = 0; i < luminances.Length; i++)
+        {
+            Vector3 sdr = ColorPipelineMath.TransformHdrToSdr(new Vector3(ColorPipelineMath.PqOetf(luminances[i])), in parameters);
+
+            // 三通道各自严格递增并落在 [0, 1]，且保持中性（极差不超过容差）。
+            Assert.That(sdr.X, Is.GreaterThan(previous.X), $"{luminances[i]} nits (R)");
+            Assert.That(sdr.Y, Is.GreaterThan(previous.Y), $"{luminances[i]} nits (G)");
+            Assert.That(sdr.Z, Is.GreaterThan(previous.Z), $"{luminances[i]} nits (B)");
+            Assert.That(sdr.X, Is.InRange(0f, 1f), $"{luminances[i]} nits (R)");
+            Assert.That(sdr.Y, Is.InRange(0f, 1f), $"{luminances[i]} nits (G)");
+            Assert.That(sdr.Z, Is.InRange(0f, 1f), $"{luminances[i]} nits (B)");
+            Assert.That(ChannelSpread(sdr), Is.LessThanOrEqualTo(MatrixTolerance), $"{luminances[i]} nits");
+            previous = sdr;
+        }
+
+        // 4000 nits 阶仍低于纯白（sRGB 参考值 0.99672730），说明高光保留层次而非硬切；10000 nits 阶恰为纯白。
+        Vector3 below   = ColorPipelineMath.TransformHdrToSdr(new Vector3(ColorPipelineMath.PqOetf(4000f)), in parameters);
+        Vector3 nominal = ColorPipelineMath.TransformHdrToSdr(new Vector3(ColorPipelineMath.PqOetf(10000f)), in parameters);
+
+        Assert.That(ColorPipelineMath.TransformHdrToSdr(Vector3.Zero, in parameters), Is.EqualTo(Vector3.Zero));
+        Assert.That(below.X, Is.LessThan(1f), "4000 nits (R)");
+        Assert.That(below.Y, Is.LessThan(1f), "4000 nits (G)");
+        Assert.That(below.Z, Is.LessThan(1f), "4000 nits (B)");
+        AssertNeutralWithin(below, 0.99672730f, ReferenceSdrTolerance, "4000 nits");
+        AssertNeutralWithin(nominal, 1f, ReferenceSdrTolerance, "10000 nits");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证关闭 BT.2390 只影响已进入滚降段的高光：膝点以下两路结果相同，
+    ///         滚降段内开启时保留层次、关闭时硬切到 1。
+    ///     </para>
+    ///     <para>
+    ///         Verifies disabling BT.2390 only affects highlights already inside the roll-off: below the knee both paths agree,
+    ///         while inside the roll-off the enabled path keeps gradation and the disabled path hard-clips to 1.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void TransformHdrToSdr_DisablingToneMappingOnlyHardClipsRolledOffHighlights()
+    {
+        HdrToneMapParameters toneMapped = CreatePqStepChartParameters();
+        HdrToneMapParameters clipped    = CreatePqStepChartParameters(new VideoRenderOptions { ToneMappingEnabled = false });
+
+        // 膝点（23.49 nits）以下两路一致：10 nits 均为 sRGB(10 / 203)。
+        Vector3 dark         = new(ColorPipelineMath.PqOetf(10f));
+        float   expectedDark = (float)ReferenceSrgbOetf(10.0 / 203.0);
+        AssertNeutralWithin(ColorPipelineMath.TransformHdrToSdr(dark, in toneMapped), expectedDark, MatrixTolerance, "tone mapped 10 nits");
+        AssertNeutralWithin(ColorPipelineMath.TransformHdrToSdr(dark, in clipped), expectedDark, MatrixTolerance, "clipped 10 nits");
+
+        // 400 / 1000 / 4000 nits：关闭时三个通道全部硬切到 1，开启时三通道各自仍低于 1 并等于独立参考值。
+        (float Nits, float ExpectedSrgb)[] rolledOff = [(400f, 0.86027581f), (1000f, 0.94704765f), (4000f, 0.99672730f)];
+        foreach ((float nits, float expectedSrgb) in rolledOff)
+        {
+            Vector3 pq            = new(ColorPipelineMath.PqOetf(nits));
+            Vector3 toneMappedSdr = ColorPipelineMath.TransformHdrToSdr(pq, in toneMapped);
+
+            Assert.That(ColorPipelineMath.TransformHdrToSdr(pq, in clipped), Is.EqualTo(Vector3.One), $"{nits} nits clipped");
+            AssertNeutralWithin(toneMappedSdr, expectedSrgb, ReferenceSdrTolerance, $"{nits} nits tone mapped");
+            Assert.That(toneMappedSdr.X, Is.LessThan(1f), $"{nits} nits tone mapped (R)");
+            Assert.That(toneMappedSdr.Y, Is.LessThan(1f), $"{nits} nits tone mapped (G)");
+            Assert.That(toneMappedSdr.Z, Is.LessThan(1f), $"{nits} nits tone mapped (B)");
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证中性灰经 BT.2020 到 BT.709 色域映射后仍是中性灰：R、G、B 各自等于独立参考值，且三分量极差不超过容差（无色偏）。</para>
+    ///     <para>Verifies neutral gray stays neutral across the BT.2020 to BT.709 gamut mapping: R, G, and B each equal the independent reference value and the channel spread stays within tolerance (no color shift).</para>
+    /// </summary>
+    /// <param name="nits">
+    ///     <para>输入的绝对线性亮度（nits）。</para>
+    ///     <para>Input absolute linear luminance in nits.</para>
+    /// </param>
+    /// <param name="expectedSrgb">
+    ///     <para>按 BT.2390 与 sRGB 以双精度独立算出的中性灰码值（10000 → 203 nits）。</para>
+    ///     <para>Neutral gray code value computed independently in double precision from BT.2390 and sRGB (10000 to 203 nits).</para>
+    /// </param>
+    [TestCase(0f,     0f)]
+    [TestCase(1f,     0.06029110f)]
+    [TestCase(5f,     0.17044120f)]
+    [TestCase(10f,    0.24592789f)]
+    [TestCase(25f,    0.38572980f)]
+    [TestCase(50f,    0.51473235f)]
+    [TestCase(100f,   0.64437260f)]
+    [TestCase(203f,   0.76530932f)]
+    [TestCase(400f,   0.86027581f)]
+    [TestCase(600f,   0.90475005f)]
+    [TestCase(1000f,  0.94704765f)]
+    [TestCase(2000f,  0.98192510f)]
+    [TestCase(4000f,  0.99672730f)]
+    [TestCase(10000f, 1f)]
+    public void TransformHdrToSdr_KeepsNeutralGrayNeutralAcrossBt2020ToBt709Mapping(float nits, float expectedSrgb)
+    {
+        HdrToneMapParameters parameters = CreatePqStepChartParameters();
+
+        AssertNeutralWithin(ColorPipelineMath.TransformHdrToSdr(new Vector3(ColorPipelineMath.PqOetf(nits)), in parameters),
+                            expectedSrgb,
+                            ReferenceSdrTolerance,
+                            $"{nits} nits");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 1000 nits 下的 7 个高饱和 BT.2020 色块经端到端管线（10000 → 203 nits）后与独立参考值一致，
+    ///         全部分量落在 [0, 1]，直接裁切负通道造成的色相偏移已被保亮度去饱和消除。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the seven saturated BT.2020 patches at 1000 nits match independent reference values through the end-to-end pipeline
+    ///         (10000 -> 203 nits) with every component within [0, 1]; the hue shift a naive negative-channel clip would cause is removed by
+    ///         luminance-preserving desaturation.
+    ///     </para>
+    /// </summary>
+    /// <param name="patchIndex">
+    ///     <para>色块索引，依次为白、黄、青、绿、品红、红、蓝。</para>
+    ///     <para>Patch index: white, yellow, cyan, green, magenta, red, and blue in order.</para>
+    /// </param>
+    /// <param name="expectedR">
+    ///     <para>参考 sRGB 红分量。</para>
+    ///     <para>Reference sRGB red component.</para>
+    /// </param>
+    /// <param name="expectedG">
+    ///     <para>参考 sRGB 绿分量。</para>
+    ///     <para>Reference sRGB green component.</para>
+    /// </param>
+    /// <param name="expectedB">
+    ///     <para>参考 sRGB 蓝分量。</para>
+    ///     <para>Reference sRGB blue component.</para>
+    /// </param>
+    [TestCase(0, 0.94704765f, 0.94704765f, 0.94704765f)]
+    [TestCase(1, 0.97088170f, 0.94736759f, 0f)]
+    [TestCase(2, 0f, 0.92223863f, 0.89753221f)]
+    [TestCase(3, 0f, 0.91358708f, 0.51749509f)]
+    [TestCase(4, 1f, 0.18066865f, 0.86752344f)]
+    [TestCase(5, 1f, 0.14911448f, 0.30915432f)]
+    [TestCase(6, 0f, 0.17402849f, 0.71701010f)]
+    public void TransformHdrToSdr_Bt2020ColorPatchesMatchReferenceValues(int patchIndex, float expectedR, float expectedG, float expectedB)
+    {
+        HdrToneMapParameters parameters = CreatePqStepChartParameters();
+        Vector3              nits      = SyntheticTestBench.GetPqColorPatchLinearNits(patchIndex);
+        Vector3              pq        = new(ColorPipelineMath.PqOetf(nits.X), ColorPipelineMath.PqOetf(nits.Y), ColorPipelineMath.PqOetf(nits.Z));
+
+        AssertVectorWithin(ColorPipelineMath.TransformHdrToSdr(pq, in parameters),
+                           new Vector3(expectedR, expectedG, expectedB),
+                           ReferenceSdrTolerance,
+                           $"BT.2020 patch {patchIndex}");
+    }
+
+    /// <summary>
+    ///     <para>验证 HLG 灰阶经端到端参考管线（逆 OETF → OOTF → BT.2390 → 目标峰值归一化 → sRGB OETF，L_W = 1000 nits）后与独立参考值一致。</para>
+    ///     <para>Verifies HLG gray levels through the end-to-end reference pipeline (inverse OETF, OOTF, BT.2390, target-peak normalization, sRGB OETF with L_W = 1000 nits) match independent reference values.</para>
+    /// </summary>
+    /// <param name="sceneLinear">
+    ///     <para>场景线性光 E_S。</para>
+    ///     <para>Scene-linear light E_S.</para>
+    /// </param>
+    /// <param name="expectedSrgb">
+    ///     <para>参考管线输出的 sRGB 码值。</para>
+    ///     <para>Output sRGB code value of the reference pipeline.</para>
+    /// </param>
+    [TestCase(0f,    0f)]
+    [TestCase(0.02f, 0.23494176f)]
+    [TestCase(0.05f, 0.40343818f)]
+    [TestCase(0.1f,  0.59332949f)]
+    [TestCase(0.2f,  0.82769040f)]
+    [TestCase(0.35f, 0.94779796f)]
+    [TestCase(0.5f,  0.98450386f)]
+    [TestCase(0.7f,  0.99785513f)]
+    [TestCase(0.85f, 0.99979611f)]
+    [TestCase(1f,    1f)]
+    public void TransformHdrToSdr_HlgGrayRampMatchesReferenceValues(float sceneLinear, float expectedSrgb)
+    {
+        // HLG 测试图不携带 HDR 元数据，内容峰值与 OOTF 参考显示峰值都回退到 PeakNits 的默认值 1000 nits，系统伽马为 1.2。
+        HdrToneMapParameters parameters = CreateHlgTestChartParameters();
+        float                 signal    = ColorPipelineMath.HlgOetf(sceneLinear);
+
+        AssertNeutralWithin(ColorPipelineMath.TransformHdrToSdr(new Vector3(signal), in parameters),
+                            expectedSrgb,
+                            ReferenceSdrTolerance,
+                            $"scene linear {sceneLinear}");
+    }
+
+    /// <summary>
+    ///     <para>验证 HLG 测试图的 10 阶灰阶经端到端管线后三通道各自严格递增且落在 [0, 1] 并保持中性：0.0 阶纯黑、1.0 阶到达纯白。</para>
+    ///     <para>Verifies the 10 HLG test-chart gray steps stay strictly increasing in each of R, G, and B, within [0, 1], and neutral through the end-to-end pipeline, with the 0.0 step pure black and the 1.0 step pure white.</para>
+    /// </summary>
+    [Test]
+    public void TransformHdrToSdr_HlgTestChartIsStrictlyIncreasingAndStaysInUnitRange()
+    {
+        HdrToneMapParameters parameters = CreateHlgTestChartParameters();
+        ReadOnlySpan<float>  steps      = SyntheticTestBench.HlgStepSceneLinear;
+        Vector3              previous   = new(-1f);
+        Vector3              last       = default;
+
+        for (int i = 0; i < steps.Length; i++)
+        {
+            Vector3 sdr = ColorPipelineMath.TransformHdrToSdr(new Vector3(ColorPipelineMath.HlgOetf(steps[i])), in parameters);
+
+            Assert.That(sdr.X, Is.GreaterThan(previous.X), $"scene linear {steps[i]} (R)");
+            Assert.That(sdr.Y, Is.GreaterThan(previous.Y), $"scene linear {steps[i]} (G)");
+            Assert.That(sdr.Z, Is.GreaterThan(previous.Z), $"scene linear {steps[i]} (B)");
+            Assert.That(sdr.X, Is.InRange(0f, 1f), $"scene linear {steps[i]} (R)");
+            Assert.That(sdr.Y, Is.InRange(0f, 1f), $"scene linear {steps[i]} (G)");
+            Assert.That(sdr.Z, Is.InRange(0f, 1f), $"scene linear {steps[i]} (B)");
+            Assert.That(ChannelSpread(sdr), Is.LessThanOrEqualTo(MatrixTolerance), $"scene linear {steps[i]}");
+            previous = sdr;
+            last     = sdr;
+        }
+
+        Assert.That(ColorPipelineMath.TransformHdrToSdr(Vector3.Zero, in parameters), Is.EqualTo(Vector3.Zero));
+        AssertNeutralWithin(last, 1f, ReferenceSdrTolerance, "scene linear 1.0");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证场景线性光幅度 0.75 的 7 个 BT.2020 彩条经端到端 HLG 管线（L_W = 1000 → 203 nits）后与独立参考值一致。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the seven BT.2020 color bars at 0.75 scene-linear amplitude match independent reference values through the end-to-end HLG pipeline (L_W = 1000 -> 203 nits).
+    ///     </para>
+    /// </summary>
+    /// <param name="barIndex">
+    ///     <para>彩条索引，依次为白、黄、青、绿、品红、红、蓝。</para>
+    ///     <para>Bar index: white, yellow, cyan, green, magenta, red, and blue in order.</para>
+    /// </param>
+    /// <param name="expectedR">
+    ///     <para>参考 sRGB 红分量。</para>
+    ///     <para>Reference sRGB red component.</para>
+    /// </param>
+    /// <param name="expectedG">
+    ///     <para>参考 sRGB 绿分量。</para>
+    ///     <para>Reference sRGB green component.</para>
+    /// </param>
+    /// <param name="expectedB">
+    ///     <para>参考 sRGB 蓝分量。</para>
+    ///     <para>Reference sRGB blue component.</para>
+    /// </param>
+    [TestCase(0, 0.99887229f, 0.99887229f, 0.99887229f)]
+    [TestCase(1, 1f, 0.98658209f, 0.69514759f)]
+    [TestCase(2, 0f, 0.97209132f, 0.94612454f)]
+    [TestCase(3, 0f, 0.96277052f, 0.54656556f)]
+    [TestCase(4, 1f, 0.29996717f, 0.87436875f)]
+    [TestCase(5, 1f, 0.25680765f, 0.36564891f)]
+    [TestCase(6, 0f, 0.18151007f, 0.74222904f)]
+    public void TransformHdrToSdr_HlgColorBarsMatchReferenceValues(int barIndex, float expectedR, float expectedG, float expectedB)
+    {
+        HdrToneMapParameters parameters = CreateHlgTestChartParameters();
+        Vector3              scene     = SyntheticTestBench.GetHlgColorPatchSceneLinear(barIndex);
+        Vector3              signal    = new(ColorPipelineMath.HlgOetf(scene.X), ColorPipelineMath.HlgOetf(scene.Y), ColorPipelineMath.HlgOetf(scene.Z));
+
+        AssertVectorWithin(ColorPipelineMath.TransformHdrToSdr(signal, in parameters),
+                           new Vector3(expectedR, expectedG, expectedB),
+                           ReferenceSdrTolerance,
+                           $"HLG bar {barIndex}");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证目标传输函数为 BT.1886 时按纯 2.4 幂律编码：与 sRGB 输出对应同一线性光，
+    ///         且纯幂曲线在 (0, 1) 内的线性光上恒不低于 sRGB 分段曲线。
+    ///     </para>
+    ///     <para>
+    ///         Verifies a BT.1886 target encodes with the pure 2.4 power law: it shares the linear light with the sRGB output,
+    ///         and the pure power curve never drops below the sRGB piecewise curve for linear light within (0, 1).
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void TransformHdrToSdr_TargetBt1886EncodesWithPurePowerAndNeverDropsBelowSrgb()
+    {
+        HdrToneMapParameters toSrgb   = CreatePqStepChartParameters();
+        HdrToneMapParameters toBt1886 = CreatePqStepChartParameters(new VideoRenderOptions { TargetTransfer = TransferFunction.Bt1886 });
+
+        Assert.That(toBt1886.TargetTransfer, Is.EqualTo(TransferFunction.Bt1886));
+
+        ReadOnlySpan<float> luminances = SyntheticTestBench.PqStepLuminances;
+        for (int i = 0; i < luminances.Length; i++)
+        {
+            Vector3 pq     = new(ColorPipelineMath.PqOetf(luminances[i]));
+            Vector3 srgb   = ColorPipelineMath.TransformHdrToSdr(pq, in toSrgb);
+            Vector3 bt1886 = ColorPipelineMath.TransformHdrToSdr(pq, in toBt1886);
+
+            // 两种编码下都是中性灰；每个通道上 BT.1886 码值不低于 sRGB，且恰为对应线性光的 1/2.4 次幂。
+            Assert.That(ChannelSpread(srgb), Is.LessThanOrEqualTo(MatrixTolerance), $"{luminances[i]} nits sRGB");
+            Assert.That(ChannelSpread(bt1886), Is.LessThanOrEqualTo(MatrixTolerance), $"{luminances[i]} nits BT.1886");
+            for (int channel = 0; channel < 3; channel++)
+            {
+                float sdrCode     = srgb[channel];
+                float bt1886Code  = bt1886[channel];
+                double linearLight = ReferenceSrgbEotf(sdrCode);
+
+                Assert.That(bt1886Code, Is.GreaterThanOrEqualTo(sdrCode), $"{luminances[i]} nits channel {channel}");
+                Assert.That(bt1886Code, Is.EqualTo(Math.Pow(linearLight, 1.0 / 2.4)).Within(SdrOetfTolerance), $"{luminances[i]} nits channel {channel}");
+            }
+        }
+    }
+
+    /// <summary>
     ///     <para>
     ///         验证 SDR 源的参考白与目标峰值一一对应：同色域下仅做传输函数变换，整条灰阶不经过滚降，且 <c>PeakNits</c> 对 SDR 源无影响。
     ///     </para>
@@ -1938,6 +2444,33 @@ public sealed class HdrToneMappingTests
                             ReferenceSdrTolerance,
                             "mid gray");
     }
+
+    /// <summary>
+    ///     <para>验证端到端参考管线拒绝未定义的源或目标传输函数。</para>
+    ///     <para>Verifies the end-to-end reference pipeline rejects undefined source or target transfer functions.</para>
+    /// </summary>
+    [Test]
+    public void TransformHdrToSdr_RejectsUndefinedTransferFunctions()
+    {
+        Vector3 gray = new(0.75f);
+
+        // 以合法参数为基准，只把源或目标传输函数换成未定义值或 HDR 传输函数。
+        HdrToneMapParameters undefinedSource = CreatePqStepChartParameters() with { SourceTransfer = (TransferFunction)99 };
+        HdrToneMapParameters pqTarget        = CreatePqStepChartParameters() with { TargetTransfer = TransferFunction.Pq };
+        HdrToneMapParameters hlgTarget       = CreatePqStepChartParameters() with { TargetTransfer = TransferFunction.Hlg };
+        HdrToneMapParameters undefinedTarget = CreatePqStepChartParameters() with { TargetTransfer = (TransferFunction)99 };
+
+        Assert.That(() => ColorPipelineMath.TransformHdrToSdr(gray, undefinedSource), Throws.TypeOf<ArgumentOutOfRangeException>());
+        Assert.That(() => ColorPipelineMath.TransformHdrToSdr(gray, pqTarget), Throws.TypeOf<ArgumentOutOfRangeException>());
+        Assert.That(() => ColorPipelineMath.TransformHdrToSdr(gray, hlgTarget), Throws.TypeOf<ArgumentOutOfRangeException>());
+        Assert.That(() => ColorPipelineMath.TransformHdrToSdr(gray, undefinedTarget), Throws.TypeOf<ArgumentOutOfRangeException>());
+    }
+
+    private static HdrToneMapParameters CreatePqStepChartParameters(VideoRenderOptions? options = null) =>
+        ColorPipelineMath.ComputeHdrToneMapParameters(SyntheticTestBench.CreatePqStepChartDescriptor(PixelFormat.P010), options ?? VideoRenderOptions.Default);
+
+    private static HdrToneMapParameters CreateHlgTestChartParameters(VideoRenderOptions? options = null) =>
+        ColorPipelineMath.ComputeHdrToneMapParameters(SyntheticTestBench.CreateHlgTestChartDescriptor(PixelFormat.P010), options ?? VideoRenderOptions.Default);
 
     private static HdrToneMapParameters CreateIdentityParameters(float sourcePeakNits, float targetPeakNits, bool toneMappingEnabled = true) =>
         new(true, TransferFunction.Pq, TransferFunction.Srgb, sourcePeakNits, targetPeakNits, 0f, 0f, 1f, toneMappingEnabled,

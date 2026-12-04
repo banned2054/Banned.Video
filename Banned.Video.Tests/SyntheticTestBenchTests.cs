@@ -546,6 +546,261 @@ public sealed class SyntheticTestBenchTests
         Assert.That(gridAllocated, Is.Zero, "GenerateDiagonalGrid must not allocate on the managed heap");
     }
 
+    /// <summary>
+    ///     <para>
+    ///         验证 PQ 阶梯图与 HLG 测试图公开的参考表和常量与设计文档一致：14 阶 PQ 亮度、10 阶场景线性光、
+    ///         7 个色块及其幅度，且按索引查询与只读表逐项相同。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the public reference tables and constants of the PQ step chart and the HLG test chart match the design document:
+    ///         14 PQ luminance steps, 10 scene-linear steps, and 7 color patches with their amplitudes, with index-based lookups equal to the read-only tables.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_HdrChartTablesExposeDesignReferenceValues()
+    {
+        Assert.That(SyntheticTestBench.PqStepCount, Is.EqualTo(14));
+        Assert.That(SyntheticTestBench.PqStepLuminances.Length, Is.EqualTo(SyntheticTestBench.PqStepCount));
+        Assert.That(SyntheticTestBench.PqStepLuminances.ToArray(), Is.EqualTo(new float[] { 0f, 1f, 5f, 10f, 25f, 50f, 100f, 203f, 400f, 600f, 1000f, 2000f, 4000f, 10000f }));
+
+        Assert.That(SyntheticTestBench.HlgStepCount, Is.EqualTo(10));
+        Assert.That(SyntheticTestBench.HlgStepSceneLinear.Length, Is.EqualTo(SyntheticTestBench.HlgStepCount));
+        Assert.That(SyntheticTestBench.HlgStepSceneLinear.ToArray(), Is.EqualTo(new float[] { 0f, 0.02f, 0.05f, 0.1f, 0.2f, 0.35f, 0.5f, 0.7f, 0.85f, 1f }));
+
+        Assert.That(SyntheticTestBench.HdrColorPatchCount, Is.EqualTo(7));
+        Assert.That(SyntheticTestBench.PqColorPatchNits, Is.EqualTo(1000f));
+        Assert.That(SyntheticTestBench.HlgColorPatchAmplitude, Is.EqualTo(0.75f));
+
+        for (int i = 0; i < SyntheticTestBench.PqStepCount; i++)
+            Assert.That(SyntheticTestBench.GetPqStepNits(i), Is.EqualTo(SyntheticTestBench.PqStepLuminances[i]), $"PQ step {i}");
+
+        for (int i = 0; i < SyntheticTestBench.HlgStepCount; i++)
+            Assert.That(SyntheticTestBench.GetHlgStepSceneLinear(i), Is.EqualTo(SyntheticTestBench.HlgStepSceneLinear[i]), $"HLG step {i}");
+
+        // 色块掩码依次为白、黄、青、绿、品红、红、蓝，仅含 0 与各自幅度两种分量值。
+        Vector3[] masks =
+        [
+            new Vector3(1f, 1f, 1f),
+            new Vector3(1f, 1f, 0f),
+            new Vector3(0f, 1f, 1f),
+            new Vector3(0f, 1f, 0f),
+            new Vector3(1f, 0f, 1f),
+            new Vector3(1f, 0f, 0f),
+            new Vector3(0f, 0f, 1f),
+        ];
+
+        Assert.That(masks, Has.Length.EqualTo(SyntheticTestBench.HdrColorPatchCount));
+        for (int i = 0; i < masks.Length; i++)
+        {
+            Assert.That(SyntheticTestBench.GetPqColorPatchLinearNits(i), Is.EqualTo(masks[i] * SyntheticTestBench.PqColorPatchNits), $"PQ patch {i}");
+            Assert.That(SyntheticTestBench.GetHlgColorPatchSceneLinear(i), Is.EqualTo(masks[i] * SyntheticTestBench.HlgColorPatchAmplitude), $"HLG patch {i}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证 HDR 测试图的按索引查询对越界索引（负数、等于阶数或色块数、极值）抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Verifies the index-based lookups of the HDR test charts throw <see cref="ArgumentOutOfRangeException" /> for out-of-range indices (negative, equal to the step or patch count, and extreme values).</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_HdrChartLookupsRejectOutOfRangeIndices()
+    {
+        foreach (int index in new[] { -1, SyntheticTestBench.PqStepCount, int.MinValue, int.MaxValue })
+        {
+            Assert.That(() => SyntheticTestBench.GetPqStepNits(index), Throws.TypeOf<ArgumentOutOfRangeException>(), $"PQ step {index}");
+            Assert.That(() => SyntheticTestBench.GetHlgStepSceneLinear(index), Throws.TypeOf<ArgumentOutOfRangeException>(), $"HLG step {index}");
+        }
+
+        foreach (int index in new[] { -1, SyntheticTestBench.HdrColorPatchCount, int.MinValue, int.MaxValue })
+        {
+            Assert.That(() => SyntheticTestBench.GetPqColorPatchLinearNits(index), Throws.TypeOf<ArgumentOutOfRangeException>(), $"PQ patch {index}");
+            Assert.That(() => SyntheticTestBench.GetHlgColorPatchSceneLinear(index), Throws.TypeOf<ArgumentOutOfRangeException>(), $"HLG patch {index}");
+        }
+
+        // HLG 只有 10 阶：索引 10 已越界；色块上限是色块数而不是阶梯数。
+        Assert.That(() => SyntheticTestBench.GetHlgStepSceneLinear(SyntheticTestBench.HlgStepCount), Throws.TypeOf<ArgumentOutOfRangeException>());
+        Assert.That(SyntheticTestBench.GetPqStepNits(SyntheticTestBench.PqStepCount - 1), Is.EqualTo(10000f));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 PQ 阶梯图与 HLG 测试图的推荐描述符：1280×720、BT.2020 色域与矩阵、Limited 范围；
+    ///         PQ 图携带母版峰值 10000 nits、MaxCLL 10000 nits 以及按 1280×720 布局推导的 MaxFALL 1232.4337890625 nits，HLG 图不携带元数据，两者均通过校验。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the recommended descriptors of the PQ step chart and the HLG test chart: 1280×720, BT.2020 primaries and matrix, limited range;
+    ///         the PQ chart carries a 10000-nit mastering peak, a 10000-nit MaxCLL, and a 1232.4337890625-nit MaxFALL derived from the 1280×720 layout,
+    ///         the HLG chart carries none, and both pass validation.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_HdrChartDescriptorsMatchRecommendedSetup()
+    {
+        VideoFrameDescriptor pq  = SyntheticTestBench.CreatePqStepChartDescriptor(PixelFormat.P010);
+        VideoFrameDescriptor hlg = SyntheticTestBench.CreateHlgTestChartDescriptor(PixelFormat.Yuv420P10Le);
+
+        Assert.That(() => pq.Validate(), Throws.Nothing);
+        Assert.That(() => hlg.Validate(), Throws.Nothing);
+
+        Assert.That(pq.Width, Is.EqualTo(1280));
+        Assert.That(pq.Height, Is.EqualTo(720));
+        Assert.That(pq.PixelFormat, Is.EqualTo(PixelFormat.P010));
+        Assert.That(pq.ColorMatrix, Is.EqualTo(ColorMatrix.Bt2020));
+        Assert.That(pq.ColorPrimaries, Is.EqualTo(ColorPrimaries.Bt2020));
+        Assert.That(pq.TransferFunction, Is.EqualTo(TransferFunction.Pq));
+        Assert.That(pq.ColorRange, Is.EqualTo(ColorRange.Limited));
+        Assert.That(pq.HdrMetadata, Is.EqualTo(new HdrMetadata(10000f, 0f, 10000f, 1232.4337890625f)));
+
+        Assert.That(hlg.Width, Is.EqualTo(1280));
+        Assert.That(hlg.Height, Is.EqualTo(720));
+        Assert.That(hlg.PixelFormat, Is.EqualTo(PixelFormat.Yuv420P10Le));
+        Assert.That(hlg.ColorMatrix, Is.EqualTo(ColorMatrix.Bt2020));
+        Assert.That(hlg.ColorPrimaries, Is.EqualTo(ColorPrimaries.Bt2020));
+        Assert.That(hlg.TransferFunction, Is.EqualTo(TransferFunction.Hlg));
+        Assert.That(hlg.ColorRange, Is.EqualTo(ColorRange.Limited));
+        Assert.That(hlg.HdrMetadata, Is.EqualTo(HdrMetadata.None));
+
+        // 尺寸可按需指定，并可用 with 表达式派生其他格式或范围的描述符。
+        VideoFrameDescriptor small = SyntheticTestBench.CreatePqStepChartDescriptor(PixelFormat.Yuv420P, 64, 36) with { ColorRange = ColorRange.Full };
+        Assert.That((small.Width, small.Height, small.PixelFormat, small.ColorRange), Is.EqualTo((64, 36, PixelFormat.Yuv420P, ColorRange.Full)));
+        Assert.That(() => small.Validate(), Throws.Nothing);
+    }
+
+    /// <summary>
+    ///     <para>验证带状测试帧的顶区高度：约为高度的 75% 并向下取偶，高度为 2 时整帧都是顶区。</para>
+    ///     <para>Verifies the top-region height of the banded test frames: about 75% of the height rounded down to an even number, or the whole frame when the height is 2.</para>
+    /// </summary>
+    /// <param name="height">
+    ///     <para>帧高度（像素）。</para>
+    ///     <para>Frame height in pixels.</para>
+    /// </param>
+    /// <param name="expectedTopHeight">
+    ///     <para>预期的顶区行数。</para>
+    ///     <para>Expected top-region row count.</para>
+    /// </param>
+    [TestCase(2, 2)]
+    [TestCase(4, 2)]
+    [TestCase(6, 4)]
+    [TestCase(8, 6)]
+    [TestCase(10, 6)]
+    [TestCase(12, 8)]
+    [TestCase(720, 540)]
+    [TestCase(1080, 810)]
+    public void SyntheticTestBench_GetHdrChartTopHeightRoundsThreeQuartersDownToEven(int height, int expectedTopHeight)
+    {
+        Assert.That(SyntheticTestBench.GetHdrChartTopHeight(height), Is.EqualTo(expectedTopHeight));
+    }
+
+    /// <summary>
+    ///     <para>验证顶区高度查询拒绝非正或奇数的高度。</para>
+    ///     <para>Verifies the top-region height query rejects non-positive or odd heights.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_GetHdrChartTopHeightRejectsNonPositiveOrOddHeights()
+    {
+        foreach (int height in new[] { 0, -2, 1, 3, 715 })
+        {
+            Assert.That(() => SyntheticTestBench.GetHdrChartTopHeight(height), Throws.TypeOf<ArgumentOutOfRangeException>(), $"height {height}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证条带索引查询在任意宽度下都落在有效范围内、单调不减；宽度不小于条带数时每个条带至少占一列，
+    ///         首列属于第 0 条、末列属于最后一条，且越界列与非正宽度被拒绝。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the band-index lookups stay in range and never decrease at any width; when the width is at least the band count every band
+    ///         occupies at least one column, the first column belongs to band 0 and the last to the final band, and out-of-range columns or non-positive widths are rejected.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_HdrChartBandIndicesCoverFullWidthAndRejectInvalidColumns()
+    {
+        (int BandCount, Func<int, int, int> Resolve)[] lookups =
+        [
+            (SyntheticTestBench.PqStepCount, SyntheticTestBench.GetPqStepIndex),
+            (SyntheticTestBench.HlgStepCount, SyntheticTestBench.GetHlgStepIndex),
+            (SyntheticTestBench.HdrColorPatchCount, SyntheticTestBench.GetHdrColorPatchIndex),
+        ];
+
+        foreach ((int bandCount, Func<int, int, int> resolve) in lookups)
+        {
+            // 1280 不能被 14、10 或 7 整除：条带宽度相差不超过 1 像素时上述性质仍须成立。
+            foreach (int width in new[] { 1, 7, 28, 1279, 1280 })
+            {
+                bool[] seen     = new bool[bandCount];
+                int    previous = -1;
+
+                for (int x = 0; x < width; x++)
+                {
+                    int index = resolve(x, width);
+
+                    Assert.That(index, Is.InRange(0, bandCount - 1), $"band index at column {x} of width {width}");
+                    Assert.That(index, Is.GreaterThanOrEqualTo(previous), $"band index at column {x} of width {width}");
+                    seen[index] = true;
+                    previous     = index;
+                }
+
+                if (width >= bandCount)
+                {
+                    Assert.That(seen, Has.All.True, $"every band is represented at width {width}");
+                    Assert.That(resolve(0, width), Is.Zero, $"first column at width {width}");
+                    Assert.That(resolve(width - 1, width), Is.EqualTo(bandCount - 1), $"last column at width {width}");
+                }
+            }
+
+            Assert.That(() => resolve(-1, 1280), Throws.TypeOf<ArgumentOutOfRangeException>());
+            Assert.That(() => resolve(1280, 1280), Throws.TypeOf<ArgumentOutOfRangeException>());
+            Assert.That(() => resolve(0, 0), Throws.TypeOf<ArgumentOutOfRangeException>());
+            Assert.That(() => resolve(0, -4), Throws.TypeOf<ArgumentOutOfRangeException>());
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 PQ 阶梯图推荐描述符的光照级别元数据与按布局独立推导的值一致：
+    ///         母版峰值为 10000 nits、最小亮度为 0，MaxCLL 等于峰值阶梯 10000 nits，
+    ///         MaxFALL 等于帧内各像素线性亮度 max(R,G,B) 的平均值，对默认尺寸与两个非默认尺寸都成立。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the light-level metadata of the recommended PQ step chart descriptor matches values derived independently from the layout:
+    ///         a 10000-nit mastering peak with a 0-nit minimum, a MaxCLL equal to the 10000-nit peak step,
+    ///         and a MaxFALL equal to the frame average of the per-pixel linear max(R,G,B), at the default size and at two non-default sizes.
+    ///     </para>
+    /// </summary>
+    /// <param name="width">
+    ///     <para>帧宽度（像素）。</para>
+    ///     <para>Frame width in pixels.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>帧高度（像素）。</para>
+    ///     <para>Frame height in pixels.</para>
+    /// </param>
+    /// <param name="expectedMaxFall">
+    ///     <para>按布局手算的 MaxFALL（nits）。</para>
+    ///     <para>The hand-derived MaxFALL in nits.</para>
+    /// </param>
+    [TestCase(1280, 720, 1232.4337890625f)]
+    [TestCase(100, 100, 1214.3114f)]
+    [TestCase(14, 8, 1235.3928571428571f)]
+    public void SyntheticTestBench_PqStepChartDescriptorLightLevelsMatchLayoutDerivedValues(int width, int height, float expectedMaxFall)
+    {
+        // MaxFALL 为帧内各像素线性亮度 max(R,G,B) 的平均值（图案静止，各帧相同）。阶梯亮度依次为
+        // 0, 1, 5, 10, 25, 50, 100, 203, 400, 600, 1000, 2000, 4000, 10000 nits，底区 7 个色块的 max(R,G,B) 均为 1000 nits。
+        // 1280×720：顶区 540 行、底区 180 行，14 阶宽度依次为 92, 91, 92, 91, 92, 91, 91, 92, 91, 92, 91, 92, 91, 91 列，
+        //           顶区每行求和 = 1676687 nits·列；MaxFALL = (1676687×540 + 1280×1000×180) / (1280×720) = 1135810980 / 921600 = 1232.4337890625。
+        // 100×100：顶区 74 行、底区 26 行，阶梯宽度依次为 8, 7, 7, 7, 7, 7, 7, 8, 7, 7, 7, 7, 7, 7 列，顶区每行求和 = 128961；
+        //          MaxFALL = (128961×74 + 100×1000×26) / 10000 = 1214.3114。
+        // 14×8：顶区 6 行、底区 2 行，每阶 1 列，顶区每行求和 = 18394；MaxFALL = (18394×6 + 14×1000×2) / 112 = 1235.392857…。
+        VideoFrameDescriptor pq = SyntheticTestBench.CreatePqStepChartDescriptor(PixelFormat.P010, width, height);
+
+        Assert.That(pq.HdrMetadata.MasteringDisplayMaxLuminance, Is.EqualTo(10000f));
+        Assert.That(pq.HdrMetadata.MasteringDisplayMinLuminance, Is.Zero);
+        Assert.That(pq.HdrMetadata.MaxContentLightLevel, Is.EqualTo(10000f));
+        Assert.That(pq.HdrMetadata.MaxFrameAverageLightLevel, Is.EqualTo(expectedMaxFall).Within(0.001f));
+        Assert.That(pq.HdrMetadata.MaxFrameAverageLightLevel, Is.LessThanOrEqualTo(pq.HdrMetadata.MaxContentLightLevel));
+    }
+
     private static void AssertColorNear(ColorRgbLinear actual, ColorRgbLinear expected, string because)
     {
         Assert.That(actual.R, Is.EqualTo(expected.R).Within(Tolerance), $"{because} (red)");
