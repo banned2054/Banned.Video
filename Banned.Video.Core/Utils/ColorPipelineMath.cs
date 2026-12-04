@@ -4,21 +4,39 @@ using System.Numerics;
 namespace Banned.Video.Core.Utils;
 
 /// <summary>
-///     <para>视频色彩空间变换、位深归一化、缩放核函数与平面拷贝的无状态数学工具。</para>
-///     <para>Stateless math utilities for video color space transforms, bit-depth normalization, scaling kernels, and plane copies.</para>
+///     <para>视频色彩空间变换、HDR 传输函数与色调映射、色域映射、位深归一化、缩放核函数与平面拷贝的无状态数学工具。</para>
+///     <para>Stateless math utilities for video color space transforms, HDR transfer functions and tone mapping, gamut mapping, bit-depth normalization, scaling kernels, and plane copies.</para>
 /// </summary>
 /// <remarks>
 ///     <para>
-///         所有色彩公式与立方卷积核均依据 ITU-R BT.601 / BT.709 / BT.2020 及 Keys (1981) Catmull-Rom 公开标准独立实现，
+///         所有色彩公式与立方卷积核均依据 ITU-R BT.601 / BT.709 / BT.2020、SMPTE ST.2084、ITU-R BT.2100、
+///         ITU-R BT.2390、ITU-R BT.1886、IEC 61966-2-1、CIE 1931 色度坐标及 Keys (1981) Catmull-Rom 公开标准独立实现，
 ///         供 CPU 侧合成帧生成、单元测试与 GPU 管线共享同一套数值定义。
 ///     </para>
 ///     <para>
-///         All color formulas and cubic convolution kernels are independently implemented from public ITU-R BT.601 / BT.709 / BT.2020
-///         and Keys (1981) Catmull-Rom specifications, providing a single numeric definition shared by CPU synthesis, unit tests, and GPU pipelines.
+///         All color formulas and cubic convolution kernels are independently implemented from the public ITU-R BT.601 / BT.709 / BT.2020,
+///         SMPTE ST.2084, ITU-R BT.2100, ITU-R BT.2390, ITU-R BT.1886, IEC 61966-2-1, CIE 1931 chromaticity specifications,
+///         and Keys (1981) Catmull-Rom standards, providing a single numeric definition shared by CPU synthesis, unit tests, and GPU pipelines.
 ///     </para>
 /// </remarks>
 public static class ColorPipelineMath
 {
+    // SMPTE ST.2084 PQ 标准常数，以分数形式书写以保持二进制精确可表示。
+    private const double PqM1 = 2610.0 / 16384.0;
+    private const double PqM2 = 2523.0 / 4096.0 * 128.0;
+    private const double PqC1 = 3424.0 / 4096.0;
+    private const double PqC2 = 2413.0 / 4096.0 * 32.0;
+    private const double PqC3 = 2392.0 / 4096.0 * 32.0;
+
+    // ITU-R BT.2100 HLG OETF 常数：a、c 取标准给定值，b = 1 − 4a。
+    private const double HlgA = 0.17883277;
+    private const double HlgB = 1.0 - 4.0 * HlgA;
+    private const double HlgC = 0.55991073;
+
+    // CIE 1931 D65 白点色度坐标。
+    private const double D65X = 0.3127;
+    private const double D65Y = 0.3290;
+
     /// <summary>
     ///     <para>获取指定 ITU-R 色彩矩阵标准对应的亮度权重系数 <c>(Kr, Kg, Kb)</c>。</para>
     ///     <para>Gets the luma weighting coefficients <c>(Kr, Kg, Kb)</c> defined by the specified ITU-R color matrix standard.</para>
@@ -283,6 +301,248 @@ public static class ColorPipelineMath
             CatmullRomWeight(2f - fraction));
 
     /// <summary>
+    ///     <para>按 SMPTE ST.2084 PQ EOTF 将非线性码值转换为绝对线性亮度。</para>
+    ///     <para>Converts a non-linear code value into absolute linear luminance using the SMPTE ST.2084 PQ EOTF.</para>
+    /// </summary>
+    /// <param name="pqCode">
+    ///     <para>非线性 PQ 码值，超界值将裁切至 <c>[0, 1]</c>。</para>
+    ///     <para>Non-linear PQ code value; out-of-range values are clamped to <c>[0, 1]</c>.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>绝对线性亮度（nits），<c>0</c> 对应 <c>0</c> nits，<c>1</c> 对应 <c>10000</c> nits。</para>
+    ///     <para>Absolute linear luminance in nits; <c>0</c> maps to <c>0</c> nits and <c>1</c> maps to <c>10000</c> nits.</para>
+    /// </returns>
+    public static float PqEotf(float pqCode) => (float)PqEotfCore(pqCode);
+
+    /// <summary>
+    ///     <para>按 SMPTE ST.2084 PQ 逆 EOTF（OETF）将绝对线性亮度转换为非线性码值。</para>
+    ///     <para>Converts absolute linear luminance into a non-linear code value using the SMPTE ST.2084 PQ inverse EOTF (OETF).</para>
+    /// </summary>
+    /// <param name="nits">
+    ///     <para>绝对线性亮度（nits），超出 <c>[0, 10000]</c> 的值将裁切后再编码。</para>
+    ///     <para>Absolute linear luminance in nits; values outside <c>[0, 10000]</c> are clamped before encoding.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>非线性 PQ 码值，位于 <c>[0, 1]</c>；受标准常数决定，<c>0</c> nits 编码为约 <c>7.31e-7</c> 而非精确的 <c>0</c>。</para>
+    ///     <para>Non-linear PQ code value within <c>[0, 1]</c>; by the standard constants, <c>0</c> nits encodes to about <c>7.31e-7</c> rather than exactly <c>0</c>.</para>
+    /// </returns>
+    public static float PqOetf(float nits) => (float)PqOetfCore(nits);
+
+    /// <summary>
+    ///     <para>按 ITU-R BT.2100 HLG 逆 OETF 将信号值转换为场景线性光。</para>
+    ///     <para>Converts an HLG signal value into scene linear light using the ITU-R BT.2100 inverse OETF.</para>
+    /// </summary>
+    /// <param name="hlgSignal">
+    ///     <para>HLG 信号值；负值按 <c>0</c> 处理，大于 <c>1</c> 的值沿指数段外推。</para>
+    ///     <para>HLG signal value; negative values are treated as <c>0</c> and values above <c>1</c> extrapolate along the exponential segment.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>场景线性光分量：输入不超过 <c>0.5</c> 时为 <c>E'² / 3</c>，否则为 <c>(exp((E' − c) / a) + b) / 12</c>。</para>
+    ///     <para>Scene linear-light component: <c>E'² / 3</c> when the input does not exceed <c>0.5</c>, otherwise <c>(exp((E' − c) / a) + b) / 12</c>.</para>
+    /// </returns>
+    public static float HlgInverseOetf(float hlgSignal)
+    {
+        double signal = Math.Max(hlgSignal, 0.0);
+        return (float)(signal <= 0.5 ? signal * signal / 3.0 : (Math.Exp((signal - HlgC) / HlgA) + HlgB) / 12.0);
+    }
+
+    /// <summary>
+    ///     <para>按 ITU-R BT.2100 HLG OETF 将场景线性光转换为信号值。</para>
+    ///     <para>Converts scene linear light into an HLG signal value using the ITU-R BT.2100 HLG OETF.</para>
+    /// </summary>
+    /// <param name="sceneLinear">
+    ///     <para>场景线性光分量；负值按 <c>0</c> 处理，大于 <c>1</c> 的值沿对数段外推。</para>
+    ///     <para>Scene linear-light component; negative values are treated as <c>0</c> and values above <c>1</c> extrapolate along the logarithmic segment.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>HLG 信号值：输入不超过 <c>1/12</c> 时为 <c>sqrt(3·E_S)</c>，否则为 <c>a·ln(12·E_S − b) + c</c>。</para>
+    ///     <para>HLG signal value: <c>sqrt(3·E_S)</c> when the input does not exceed <c>1/12</c>, otherwise <c>a·ln(12·E_S − b) + c</c>.</para>
+    /// </returns>
+    public static float HlgOetf(float sceneLinear)
+    {
+        double linear = Math.Max(sceneLinear, 0.0);
+        return (float)(linear <= 1.0 / 12.0 ? Math.Sqrt(3.0 * linear) : HlgA * Math.Log(12.0 * linear - HlgB) + HlgC);
+    }
+
+    /// <summary>
+    ///     <para>计算 ITU-R BT.2100 HLG OOTF 的系统伽马，按表 5 注 5f 的分段定义取值。</para>
+    ///     <para>Computes the ITU-R BT.2100 HLG OOTF system gamma by the piecewise definition of Table 5 Note 5f.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         常规制作监看范围 <c>400 ≤ L_W ≤ 2000</c>（含端点）内为 <c>γ = 1.2 + 0.42·log10(L_W / 1000)</c>；
+    ///         范围之外（<c>L_W &lt; 400</c> 或 <c>L_W &gt; 2000</c>）使用扩展式 <c>γ = 1.2·κ^log2(L_W / 1000)</c>，<c>κ = 1.111</c>。
+    ///         两式在边界处并不精确连续，这是标准自身的定义，不做连续化处理；标准允许舍入到三位有效数字，这里保持全精度不舍入。
+    ///         两式对任意有限正的 L_W 都有定义，不存在定义域外的区间；L_W ≤ 0 或非有限值属于非法参数。
+    ///     </para>
+    ///     <para>
+    ///         Within the usual production monitoring range <c>400 ≤ L_W ≤ 2000</c> (endpoints included) the value is
+    ///         <c>γ = 1.2 + 0.42·log10(L_W / 1000)</c>; outside that range (<c>L_W &lt; 400</c> or <c>L_W &gt; 2000</c>) the extended
+    ///         formula <c>γ = 1.2·κ^log2(L_W / 1000)</c> with <c>κ = 1.111</c> applies. The two formulas are not exactly continuous
+    ///         at the boundaries; this is the standard's own definition and is not smoothed. The standard permits rounding to three
+    ///         significant digits; full precision is kept without rounding. Both formulas are defined for every finite positive L_W,
+    ///         so there is no out-of-domain interval; L_W ≤ 0 or non-finite values are invalid arguments.
+    ///     </para>
+    /// </remarks>
+    /// <param name="peakNits">
+    ///     <para>HLG 显示峰值亮度 L_W（nits），必须为有限正数；<c>1000</c> nits 时 γ 恰为 <c>1.2</c>。</para>
+    ///     <para>HLG display peak luminance L_W in nits; must be finite and positive, yielding exactly γ = <c>1.2</c> at <c>1000</c> nits.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>系统伽马 γ。</para>
+    ///     <para>The system gamma γ.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="peakNits" /> 不是有限正数。</para>
+    ///     <para><paramref name="peakNits" /> is not a finite positive value.</para>
+    /// </exception>
+    public static float HlgSystemGamma(float peakNits)
+    {
+        ValidatePositive(nameof(peakNits), peakNits);
+        return (float)HlgSystemGammaCore(peakNits);
+    }
+
+    /// <summary>
+    ///     <para>按 ITU-R BT.2100 HLG OOTF 将场景线性 RGB 转换为绝对显示亮度。</para>
+    ///     <para>Converts scene linear RGB into absolute display luminance using the ITU-R BT.2100 HLG OOTF.</para>
+    /// </summary>
+    /// <param name="sceneLinearRgb">
+    ///     <para>HLG 逆 OETF 之后的场景线性 RGB 分量。</para>
+    ///     <para>Scene linear RGB components produced by the HLG inverse OETF.</para>
+    /// </param>
+    /// <param name="peakNits">
+    ///     <para>HLG 显示峰值亮度 L_W（nits），必须为有限正数；系统伽马由其计算。</para>
+    ///     <para>HLG display peak luminance L_W in nits; must be finite and positive, and determines the system gamma.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>绝对线性亮度 RGB（nits）：BT.2020 亮度 Y_S 不大于 <c>0</c> 时为黑，否则为 <c>L_W · Y_S^(γ−1) · (R_S, G_S, B_S)</c>。</para>
+    ///     <para>Absolute linear RGB luminance in nits: black when the BT.2020 luminance Y_S is not above <c>0</c>, otherwise <c>L_W · Y_S^(γ−1) · (R_S, G_S, B_S)</c>.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="peakNits" /> 不是有限正数。</para>
+    ///     <para><paramref name="peakNits" /> is not a finite positive value.</para>
+    /// </exception>
+    public static Vector3 HlgOotf(Vector3 sceneLinearRgb, float peakNits)
+    {
+        ValidatePositive(nameof(peakNits), peakNits);
+
+        double r = sceneLinearRgb.X;
+        double g = sceneLinearRgb.Y;
+        double b = sceneLinearRgb.Z;
+        double y = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+        if (y <= 0.0) return Vector3.Zero;
+
+        double gain = peakNits * Math.Pow(y, HlgSystemGammaCore(peakNits) - 1.0);
+        return new Vector3((float)(gain * r), (float)(gain * g), (float)(gain * b));
+    }
+
+    /// <summary>
+    ///     <para>依据 CIE 1931 色度坐标与 D65 白点 <c>(0.3127, 0.3290)</c> 推导源色域线性 RGB 到目标色域线性 RGB 的 3×3 矩阵。</para>
+    ///     <para>Derives the 3x3 matrix from source-primaries linear RGB to target-primaries linear RGB from CIE 1931 chromaticities and the D65 white point <c>(0.3127, 0.3290)</c>.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         矩阵在 <see cref="double" /> 精度下由 <c>M_XYZ→目标 · M_源→XYZ</c> 求得后转为 <see cref="float" />；
+    ///         源与目标色域相同时直接返回精确单位矩阵，D65 白点 <c>(1, 1, 1)</c> 映射为 <c>(1, 1, 1)</c>。
+    ///     </para>
+    ///     <para>
+    ///         The matrix is derived as <c>M_XYZ→target · M_source→XYZ</c> in <see cref="double" /> precision and narrowed to <see cref="float" />;
+    ///         identical source and target primaries yield an exact identity matrix, and the D65 white point <c>(1, 1, 1)</c> maps to <c>(1, 1, 1)</c>.
+    ///     </para>
+    /// </remarks>
+    /// <param name="sourcePrimaries">
+    ///     <para>源三原色色域标准。</para>
+    ///     <para>Source color primaries standard.</para>
+    /// </param>
+    /// <param name="targetPrimaries">
+    ///     <para>目标三原色色域标准。</para>
+    ///     <para>Target color primaries standard.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>矩阵的三个行向量，依次与 <c>(R, G, B)</c> 列向量点乘得到目标线性 RGB。</para>
+    ///     <para>The three matrix rows; each is dotted with the <c>(R, G, B)</c> column vector to produce the target linear RGB.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="sourcePrimaries" /> 或 <paramref name="targetPrimaries" /> 不是已定义的有效枚举值。</para>
+    ///     <para><paramref name="sourcePrimaries" /> or <paramref name="targetPrimaries" /> is not a defined valid enumeration value.</para>
+    /// </exception>
+    public static (Vector3 Row0, Vector3 Row1, Vector3 Row2) ComputeGamutMatrix(
+        ColorPrimaries sourcePrimaries, ColorPrimaries targetPrimaries)
+    {
+        (double sourceRx, double sourceRy, double sourceGx, double sourceGy, double sourceBx, double sourceBy) =
+            GetPrimariesChromaticities(sourcePrimaries, nameof(sourcePrimaries));
+        if (sourcePrimaries == targetPrimaries) return (Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ);
+
+        (double targetRx, double targetRy, double targetGx, double targetGy, double targetBx, double targetBy) =
+            GetPrimariesChromaticities(targetPrimaries, nameof(targetPrimaries));
+
+        Span<double> sourceToXyz = stackalloc double[9];
+        Span<double> targetToXyz = stackalloc double[9];
+        Span<double> xyzToTarget = stackalloc double[9];
+        Span<double> result      = stackalloc double[9];
+
+        ComputeRgbToXyzMatrix(sourceRx, sourceRy, sourceGx, sourceGy, sourceBx, sourceBy, sourceToXyz);
+        ComputeRgbToXyzMatrix(targetRx, targetRy, targetGx, targetGy, targetBx, targetBy, targetToXyz);
+        Invert3x3(targetToXyz, xyzToTarget);
+        Multiply3x3(xyzToTarget, sourceToXyz, result);
+
+        return (new Vector3((float)result[0], (float)result[1], (float)result[2]),
+                new Vector3((float)result[3], (float)result[4], (float)result[5]),
+                new Vector3((float)result[6], (float)result[7], (float)result[8]));
+    }
+
+    /// <summary>
+    ///     <para>对 BT.709 线性 RGB 执行保亮度去饱和：向灰轴插值消除负分量并压回超 <c>1</c> 分量，全程保持 BT.709 亮度不变。</para>
+    ///     <para>Applies luminance-preserving desaturation to BT.709 linear RGB: interpolates toward the gray axis to remove negative components and pull back components above <c>1</c> while keeping the BT.709 luminance constant.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         亮度不大于 <c>0</c> 时输出黑色；亮度本身已达到或超过 <c>1</c>、无法在保持亮度的前提下压回时，退化为钳制。
+    ///         相比直接裁切负通道，该方式避免高饱和原色出现色相偏移。
+    ///     </para>
+    ///     <para>
+    ///         Black is returned when the luminance is not above <c>0</c>; when the luminance itself reaches or exceeds <c>1</c> and cannot be preserved,
+    ///         the operation degrades to clamping. Compared with hard-clipping negative channels, this avoids hue shifts for saturated primaries.
+    ///     </para>
+    /// </remarks>
+    /// <param name="linearRgb">
+    ///     <para>BT.709 线性 RGB 分量，允许含负分量或超过 <c>1</c> 的分量。</para>
+    ///     <para>BT.709 linear RGB components; negative components and components above <c>1</c> are permitted.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>全部分量位于 <c>[0, 1]</c> 的去饱和结果，其 BT.709 亮度与输入一致（退化情形除外）。</para>
+    ///     <para>The desaturated result with every component in <c>[0, 1]</c>, keeping the BT.709 luminance of the input except in the degraded case.</para>
+    /// </returns>
+    public static Vector3 ApplyLuminancePreservingDesaturation(Vector3 linearRgb)
+    {
+        const float Kr = 0.2126f, Kg = 0.7152f, Kb = 0.0722f;
+
+        float luma = Kr * linearRgb.X + Kg * linearRgb.Y + Kb * linearRgb.Z;
+        if (luma <= 0f) return Vector3.Zero;
+
+        Vector3 rgb = linearRgb;
+        float min = MathF.Min(rgb.X, MathF.Min(rgb.Y, rgb.Z));
+        if (min < 0f)
+        {
+            // 向灰轴 (Y, Y, Y) 插值到最小分量恰好为 0；亮度是分量的线性组合，插值前后保持不变。
+            float t = luma / (luma - min);
+            rgb = new Vector3(luma + t * (rgb.X - luma), luma + t * (rgb.Y - luma), luma + t * (rgb.Z - luma));
+        }
+
+        float max = MathF.Max(rgb.X, MathF.Max(rgb.Y, rgb.Z));
+        if (max > 1f)
+        {
+            if (luma >= 1f || max <= luma) return Vector3.Clamp(rgb, Vector3.Zero, Vector3.One);
+
+            // 消除负分量后最大分量可能被抬过 1，以同样方式把最大分量恰好压到 1。
+            float scale = (1f - luma) / (max - luma);
+            rgb = new Vector3(luma + scale * (rgb.X - luma), luma + scale * (rgb.Y - luma), luma + scale * (rgb.Z - luma));
+        }
+
+        return Vector3.Clamp(rgb, Vector3.Zero, Vector3.One);
+    }
+
+    /// <summary>
     ///     <para>按帧内 HDR 元数据与渲染选项解析 PQ / HLG 源参与色调映射的内容峰值亮度（nits）。</para>
     ///     <para>Resolves the content peak luminance in nits feeding tone mapping for a PQ / HLG source from the frame HDR metadata and the render options.</para>
     /// </summary>
@@ -476,4 +736,109 @@ public static class ColorPipelineMath
         int rounded = (int)Math.Round(value, MidpointRounding.AwayFromZero);
         return (ushort)Math.Clamp(rounded, 0, maxCode);
     }
+
+    // 传输函数内部以 double 求值，仅在公开边界收窄为 float，避免低亮度端幂运算放大舍入误差。
+    private static double PqEotfCore(double pqCode)
+    {
+        double p = Math.Pow(Math.Clamp(pqCode, 0.0, 1.0), 1.0 / PqM2);
+        double numerator = Math.Max(p - PqC1, 0.0);
+        double denominator = Math.Max(PqC2 - PqC3 * p, 1e-12);
+        return 10000.0 * Math.Pow(numerator / denominator, 1.0 / PqM1);
+    }
+
+    private static double PqOetfCore(double nits)
+    {
+        double y = Math.Pow(Math.Clamp(nits / 10000.0, 0.0, 1.0), PqM1);
+        return Math.Pow((PqC1 + PqC2 * y) / (1.0 + PqC3 * y), PqM2);
+    }
+
+    // ITU-R BT.2100 表 5 注 5f 的分段系统伽马：400–2000 nits（含端点）为常规制作监看范围，范围之外用扩展式；两式在边界处按标准定义并不连续。
+    private static double HlgSystemGammaCore(double peakNits) =>
+        peakNits is >= 400.0 and <= 2000.0
+            ? 1.2 + 0.42 * Math.Log10(peakNits / 1000.0)
+            : 1.2 * Math.Pow(1.111, Math.Log2(peakNits / 1000.0));
+
+
+    // CIE 1931 三原色色度坐标 (Rx, Ry, Gx, Gy, Bx, By)；paramName 取公开方法的参数名以保持异常一致。
+    private static (double Rx, double Ry, double Gx, double Gy, double Bx, double By) GetPrimariesChromaticities(
+        ColorPrimaries primaries, string paramName) => primaries switch
+    {
+        ColorPrimaries.Bt601  => (0.640, 0.330, 0.290, 0.600, 0.150, 0.060),
+        ColorPrimaries.Bt709  => (0.640, 0.330, 0.300, 0.600, 0.150, 0.060),
+        ColorPrimaries.Bt2020 => (0.708, 0.292, 0.170, 0.797, 0.131, 0.046),
+        _                     => throw new ArgumentOutOfRangeException(paramName, primaries, "Undefined color primaries."),
+    };
+
+    // 由色度坐标推导 RGB→XYZ：先按 D65 白点解出各原色的缩放配比，再以配比缩放各原色的 XYZ 色度向量；矩阵按行主序写入。
+    private static void ComputeRgbToXyzMatrix(
+        double rx, double ry, double gx, double gy, double bx, double by, Span<double> matrix)
+    {
+        double rX = rx / ry, rZ = (1.0 - rx - ry) / ry;
+        double gX = gx / gy, gZ = (1.0 - gx - gy) / gy;
+        double bX = bx / by, bZ = (1.0 - bx - by) / by;
+
+        Span<double> primaries = stackalloc double[9];
+        primaries[0] = rX; primaries[1] = gX; primaries[2] = bX;
+        primaries[3] = 1.0; primaries[4] = 1.0; primaries[5] = 1.0;
+        primaries[6] = rZ; primaries[7] = gZ; primaries[8] = bZ;
+
+        Span<double> inverse = stackalloc double[9];
+        Invert3x3(primaries, inverse);
+
+        double whiteX = D65X / D65Y;
+        double whiteZ = (1.0 - D65X - D65Y) / D65Y;
+
+        // [Sr Sg Sb]^T 为逆矩阵与白点 XYZ 列向量的乘积。
+        double scaleR = inverse[0] * whiteX + inverse[1] + inverse[2] * whiteZ;
+        double scaleG = inverse[3] * whiteX + inverse[4] + inverse[5] * whiteZ;
+        double scaleB = inverse[6] * whiteX + inverse[7] + inverse[8] * whiteZ;
+
+        matrix[0] = scaleR * rX; matrix[1] = scaleG * gX; matrix[2] = scaleB * bX;
+        matrix[3] = scaleR;       matrix[4] = scaleG;       matrix[5] = scaleB;
+        matrix[6] = scaleR * rZ; matrix[7] = scaleG * gZ; matrix[8] = scaleB * bZ;
+    }
+
+    // 3×3 矩阵按伴随矩阵除以行列式求逆，输入与输出均为行主序。
+    private static void Invert3x3(ReadOnlySpan<double> matrix, Span<double> inverse)
+    {
+        double a = matrix[0], b = matrix[1], c = matrix[2];
+        double d = matrix[3], e = matrix[4], f = matrix[5];
+        double g = matrix[6], h = matrix[7], i = matrix[8];
+
+        double cofactorA = e * i - f * h;
+        double cofactorB = -(d * i - f * g);
+        double cofactorC = d * h - e * g;
+        double determinant = a * cofactorA + b * cofactorB + c * cofactorC;
+        if (determinant == 0.0 || !double.IsFinite(determinant))
+            throw new InvalidOperationException("A singular matrix cannot be inverted.");
+
+        double scale = 1.0 / determinant;
+        inverse[0] = cofactorA * scale;
+        inverse[1] = -(b * i - c * h) * scale;
+        inverse[2] = (b * f - c * e) * scale;
+        inverse[3] = cofactorB * scale;
+        inverse[4] = (a * i - c * g) * scale;
+        inverse[5] = -(a * f - c * d) * scale;
+        inverse[6] = cofactorC * scale;
+        inverse[7] = -(a * h - b * g) * scale;
+        inverse[8] = (a * e - b * d) * scale;
+    }
+
+    private static void Multiply3x3(ReadOnlySpan<double> left, ReadOnlySpan<double> right, Span<double> result)
+    {
+        for (int row = 0; row < 3; row++)
+        {
+            int offset = row * 3;
+            for (int column = 0; column < 3; column++)
+                result[offset + column] = left[offset] * right[column] + left[offset + 1] * right[3 + column] + left[offset + 2] * right[6 + column];
+        }
+    }
+
+    // NaN 不满足比较运算，须先用 IsFinite 拦截。
+    private static void ValidatePositive(string paramName, float value)
+    {
+        if (!float.IsFinite(value) || value <= 0f)
+            throw new ArgumentOutOfRangeException(paramName, value, "Value must be a finite positive number.");
+    }
+
 }
