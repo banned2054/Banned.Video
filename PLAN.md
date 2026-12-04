@@ -146,15 +146,17 @@ Banned.Video.slnx
 
 **验收状态**：Windows 必验项已通过——Debug/Release 冷构建零警告零错误；NUnit 45/45 通过；4 个内置着色器 SPIR-V 经 `spirv-val --target-env vulkan1.1` 全部通过；真窗口自检 24/24 PASS（Debug 验证层 0 Error / 0 Warning，Release 复核一致），连续多轮复测通过，稳态 0 B/frame；4 格式 SMPTE 彩条误差 8-bit ≤ 1/255、10-bit 0/255，10-bit 原生与强制 `R8G8_UNORM` 回退内部差 0（全帧 RMSE 0.018 `YUV420P10LE` / 0.000 `P010`），Catmull-Rom 锐度 51.53 高于 Bilinear 39.32，Letterbox/Pillarbox 黑边纯黑。受环境限制尚未执行的取证项见 §5。评审修复轮复核（2026-12-03）：Debug/Release 冷构建零警告零错误，NUnit 45/45（Debug / Release）；自检以 `--selftest-screen` 在 150% 缩放副屏运行 24/24 PASS（Debug 验证层 0 Error / 0 Warning，稳态 0 B/frame）。
 
-### Milestone 3：HDR 转 SDR 核心管线（PQ/HLG + BT.2390）`[ ]`
+### Milestone 3：HDR 转 SDR 核心管线（PQ/HLG + BT.2390）`[x]`
 
-- [ ] ST.2084 PQ EOTF / OETF 与 HLG EOTF。
-- [ ] BT.2020 → BT.709 色域映射。
-- [ ] BT.2390 PQ 域 Hermite 样条高光滚降（真实 EETF 实现）。
-- [ ] BT.1886 / sRGB OETF。
-- [ ] 沙盒实时调节 `PeakNits` / `TargetNits`。
+- [x] ST.2084 PQ EOTF / OETF 与 HLG EOTF。
+- [x] BT.2020 → BT.709 色域映射。
+- [x] BT.2390 PQ 域 Hermite 样条高光滚降（真实 EETF 实现）。
+- [x] BT.1886 / sRGB OETF。
+- [x] 沙盒实时调节 `PeakNits` / `TargetNits`。
 
 **验收标准**：0–10000 nits PQ 阶梯图高光保留层次不过曝；暗部不发灰、无硬切。
+
+**验收状态**：Windows 必验项已通过——Debug/Release 冷构建 0 Error、0 Warning；5 个内置着色器（`fullscreen.vert.spv`、`yuv_to_rgb.frag.spv`、`hdr_tonemap.frag.spv`、`scale.frag.spv`、`present_video.frag.spv`）全部通过 `spirv-val --target-env vulkan1.1`；NUnit 409/409 PASS（Debug / Release，原 45 + M3 新增 364）；Sandbox 自动化自检 72/72 PASS（Debug / Release，保留全部 24 条 M2 回归项、新增 16 条 M3 HDR 自检项，并补充场景守卫、同色域裁切与 Letterbox 宽度约束等 32 条检查）；PQ 14 阶采样（Peak=10000 → Target=203 nits，sRGB，BT.2390 开启）`maxDiff=0`（`0 nits -> 0/0`、`100 nits -> 164/164`、`203 nits -> 195/195`、`1000 nits -> 241/241`、`10000 nits -> 255/255`，`P010` 路径完全一致）；Letterbox 宽度约束实测 `widthConstrained=True`，视频区由 2070 px 收窄至预期 652 px 并保持水平居中，上下黑边最大通道值为 0，清除约束后恢复 2070 px；Debug 模式下 `ValidationLayer` 与 `HdrValidationLayer` 均为 0 Error / 0 Warning；稳态渲染热路径 HDR（PQ 10000→203）与 SDR 均为 0 B/frame（80 帧稳态统计）；`HdrToneMapPushConstants` 为 80 字节（5 × `vec4` / `ivec4`）。受环境限制尚未执行的取证项见 §5。
 
 ### Milestone 4：动漫画质核心（Deband + 蓝噪声 Dithering）`[ ]`
 
@@ -202,7 +204,7 @@ Banned.Video.slnx
 - 应用级 GPU 对象计数（当前以外部显存采样代替）。
 - iOS / MoltenVK 合成帧上屏、签名安装与前后台恢复（可选并行项）。
 
-以下 M2 受限与未测项待环境或工具就绪后补做，不改变 M2 的 Windows 必验结论：
+以下 M2/M3 受限与未测项待环境或工具就绪后补做，不改变 M2/M3 的 Windows 必验结论：
 
 - Linux / Android / macOS(MoltenVK) 平台未实测（当前仅 Windows + Vulkan 1.1）。
 - 未接入 FFmpeg 真实解码帧；验收帧全部由 `SyntheticTestBench` 合成。
@@ -210,4 +212,4 @@ Banned.Video.slnx
 - 跨显示器 DPI 运行中切换未验证（已完成 150% 缩放副屏上的静态运行自检；窗口在 100% / 150% 显示器之间移动时的 DPI 切换仍未验证）。
 - 自检以屏幕截屏取证，受外部置顶浮层遮挡影响（可用 `--selftest-screen=<WxH>` 把自检窗口放到空闲显示器上规避）；截屏失败现场落盘、自动重试加固与 GPU 离屏回读替代方案延后。
 
-M3–M6 尚未启动，其工作内容保留在 §4，不在此重复。
+M4–M6 尚未启动，其工作内容保留在 §4，不在此重复。

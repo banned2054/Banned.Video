@@ -10,20 +10,21 @@
 
 ## 项目状态
 
-Milestone 1 与 Milestone 2 **已在 Windows 完成并通过验收**。M1 交付 Vulkan 1.1 底座与 Avalonia 直出宿主；M2 新增 `YUV420P` / `NV12` / `YUV420P10LE` / `P010` Staging 帧上传与 Stride 对齐、按像素格式探测 16-bit 能力（`YUV420P10LE` 需 `R16_UNORM`，`P010` 另需 `R16G16_UNORM`）并在缺失时自动回退 `R8G8_UNORM`、BT.601 / BT.709 / BT.2020 矩阵与 Limited/Full Range 展宽，以及保持宽高比的 Catmull-Rom Bicubic 缩放（Letterbox/Pillarbox 黑边）。Milestone 3–6（HDR、去色带、`.hook` 着色器、共享纹理合成）尚未启动；当前 Vulkan 后端只接受 Win32 表面，其他平台在后续里程碑补齐。公开 API 与内部结构可能调整。完整路线图见 [PLAN.md](../PLAN.md)。
+Milestone 1、Milestone 2 与 Milestone 3 **已在 Windows 完成并通过验收**。M1 交付 Vulkan 1.1 底座与 Avalonia 直出宿主；M2 新增 `YUV420P` / `NV12` / `YUV420P10LE` / `P010` Staging 帧上传与 Stride 对齐、按像素格式探测 16-bit 能力（`YUV420P10LE` 需 `R16_UNORM`，`P010` 另需 `R16G16_UNORM`）并在缺失时自动回退 `R8G8_UNORM`、BT.601 / BT.709 / BT.2020 矩阵与 Limited/Full Range 展宽，以及保持宽高比的 Catmull-Rom Bicubic 缩放（Letterbox/Pillarbox 黑边）；M3 落地 Stage 4 HDR 转 SDR 核心管线：SMPTE ST.2084 PQ EOTF/OETF 与 ITU-R BT.2100 HLG EOTF/OETF/OOTF、ITU-R BT.2390 PQ 域 Hermite 样条高光滚降、CIE 1931 BT.2020/BT.601 → BT.709 线性色域映射（含保亮度去饱和），以及 sRGB / BT.1886 OETF（同域 SDR 帧直通跳过 Stage 4，零额外开销）。Milestone 4–6（去色带与抖动、`.hook` 着色器、共享纹理合成）尚未启动；当前 Vulkan 后端只接受 Win32 表面，其他平台在后续里程碑补齐。公开 API 与内部结构可能调整。完整路线图见 [PLAN.md](../PLAN.md)。
 
 **Windows 已验证项：**
 
-- Vulkan 1.1 Instance 与设备创建及能力探测；Debug 构建启用 Khronos 验证层，实测零 Error、零 Warning（并用故意构造的非法 `sType` 做阴性对照，证明日志通路确实有效）。
+- Vulkan 1.1 Instance 与设备创建及能力探测；Debug 构建启用 Khronos 验证层，在 SDR 与 HDR 路径下（`ValidationLayer` 与 `HdrValidationLayer`）均实测零 Error、零 Warning（并用故意构造的非法 `sType` 做阴性对照，证明日志通路确实有效）。
 - 由 `NativeSurfaceHandle` 创建 Win32 呈现表面；Swapchain 创建与重建经受住 30 次快速连续缩放、最小化/恢复（客户区为 0×0 时不会创建零尺寸 Swapchain）与表面分离/重新附着，其间按需复用已有设备。
 - Swapchain 选中 `B8G8R8A8_UNORM` / `SRGB_NONLINEAR` 与 `FIFO` 呈现模式，两个帧槽，呈现 Semaphore 按图像索引分配；实例 API 版本为 1.1.0，设备按实际表面的呈现能力筛选。
-- 帧上传将 `YUV420P` / `NV12` / `YUV420P10LE` / `P010` 平面经 YUV→RGB Pass 转为 `RGBA16F`，再以 Catmull-Rom 或 Bilinear 缩放到目标尺寸的 `RGBA16F` 中间纹理，呈现时不做二次 sRGB OETF；真实 Win32 窗口渲染合成 SMPTE 彩条与斜线网格帧。
-- 4 个内置 GLSL 450 着色器（`fullscreen.vert`、`yuv_to_rgb.frag`、`scale.frag`、`present_video.frag`）在构建期由 `glslc --target-env=vulkan1.1` 编译并嵌入程序集，运行时无需着色器编译器；生成的 SPIR-V 另经 `spirv-val --target-env=vulkan1.1` 校验。
-- SMPTE 彩条误差：8-bit 格式 ≤ 1/255，10-bit 格式 0/255；10-bit 原生上传与强制 `R8G8_UNORM` 回退内部差 0，全帧 RMSE 0.018（`YUV420P10LE`）/ 0.000（`P010`）。
-- Catmull-Rom 锐度实测 51.53，高于 Bilinear 的 39.32；Letterbox/Pillarbox 黑边为纯黑。
-- 真窗口自检 Debug 下 24/24 通过（验证层零 Error / 零 Warning），含经 `--selftest-screen` 在 150% 缩放副屏上的一轮运行；Release 复核一致且连续多轮复测通过。
-- 稳定态渲染热路径零托管分配（预热后用 `GC.GetAllocatedBytesForCurrentThread()` 实测 0 B/frame，已排除重建帧）。
-- Debug 与 Release 冷构建均零警告零错误；NUnit 测试 45/45 通过。
+- 帧上传将 `YUV420P` / `NV12` / `YUV420P10LE` / `P010` 平面经 YUV→RGB Pass 转为源分辨率域 Ping-Pong `RGBA16F` 中间纹理，按需执行 Stage 4 HDR 色调映射/色域映射/OETF（同域 SDR 直通跳过），再以 Catmull-Rom 或 Bilinear 缩放到目标尺寸的 `RGBA16F` 中间纹理，呈现时不做二次 sRGB OETF；真实 Win32 窗口渲染合成 SMPTE 彩条、10-bit PQ 0–10000 nits 阶梯图、HLG 测试图与斜线网格帧。
+- 5 个内置 GLSL 450 着色器（`fullscreen.vert`、`yuv_to_rgb.frag`、`hdr_tonemap.frag`、`scale.frag`、`present_video.frag`）在构建期由 `glslc --target-env=vulkan1.1` 编译并嵌入程序集，运行时无需着色器编译器；全部 5 个 SPIR-V 模块均通过 `spirv-val --target-env=vulkan1.1` 校验，`HdrToneMapPushConstants` 为 80 字节（5 × `vec4`/`ivec4`）。
+- SMPTE 彩条误差：8-bit 格式 ≤ 1/255，10-bit 格式 0/255（`MatrixRange_Bt601_Limited` / `MatrixRange_Bt2020_Limited` 经色域映射参考比对 `maxBarDiff=1`）；10-bit 原生上传与强制 `R8G8_UNORM` 回退内部差 0，全帧 RMSE 0.018（`YUV420P10LE`）/ 0.000（`P010`）。
+- PQ 14 阶采样（`Peak=10000 -> Target=203 nits`，sRGB，BT.2390 开启）与 CPU 参考值 `maxDiff=0`（`0 nits -> 0/0`、`100 nits -> 164/164`、`203 nits -> 195/195`、`1000 nits -> 241/241`、`10000 nits -> 255/255`），`P010` 路径完全一致。
+- Catmull-Rom 锐度实测 51.53，高于 Bilinear 的 39.32；Letterbox/Pillarbox 黑边为纯黑。在 2560×1600、150% 缩放下强制宽度约束，视频区由 2070 px 收窄至计算得到的 652 px 并保持水平居中，上下黑边最大通道值均为 0，清除约束后恢复 2070 px。
+- 真窗口自检在 Debug 与 Release 下均 72/72 通过（保留全部 24 条 M2 回归项 + 新增 16 条 M3 HDR 自检项 + 32 条场景守卫、同色域裁切与 Letterbox 约束检查；Debug 下 `ValidationLayer` 与 `HdrValidationLayer` 均为零 Error / 零 Warning）。
+- 稳定态渲染热路径零托管分配：HDR（`PQ 10000 -> 203`）与 SDR 在 80 帧稳态统计中均为 0 B/frame（预热后用 `GC.GetAllocatedBytesForCurrentThread()` 实测，已排除重建帧）。
+- Debug 与 Release 冷构建均零警告零错误；NUnit 单元测试在 Debug 与 Release 下均 409/409 通过（原 45 + M3 新增 364）。
 
 **待环境验证（尚未执行，不计为已通过）：**
 
@@ -39,7 +40,6 @@ Milestone 1 与 Milestone 2 **已在 Windows 完成并通过验收**。M1 交付
 
 - FFmpeg 解复用与解码；渲染器通过 `SubmitFrame` 接收帧，当前只绘制合成帧。
 - mpv `.hook` 解析与编译。
-- HDR EOTF、BT.2390 色调映射、色域映射与 OETF。
 - 去色带与蓝噪声抖动。
 - 用于无 Airspace 叠加的共享纹理合成。
 
@@ -89,7 +89,7 @@ dotnet test Banned.Video.slnx -c Debug --no-build
 dotnet run --project Banned.Video.Sandbox -c Debug --no-build
 ```
 
-运行沙盒会通过 Avalonia `NativeControlHost` 打开 Win32 窗口，渲染合成视频帧：YUV→RGB Pass、Catmull-Rom 缩放 Pass 与最终呈现 Pass 依次执行。沙盒可切换测试图案、像素格式、色彩矩阵、色彩范围与缩放滤镜。Debug 构建启用 Vulkan 验证层，界面上的诊断面板实时显示选用的设备、Instance 与设备 API 版本、Swapchain 格式、验证层 Error/Warning 计数以及稳定态单帧分配量。
+运行沙盒会通过 Avalonia `NativeControlHost` 打开 Win32 窗口，渲染合成视频帧：YUV→RGB Pass、按需执行的 Stage 4 HDR 色调映射/色域映射 Pass（同域 SDR 直通跳过）、Catmull-Rom 缩放 Pass 与最终呈现 Pass 依次执行。沙盒支持实时切换测试图案（SMPTE 彩条、PQ 0–10000 nits 阶梯图、HLG 测试图、斜线网格）、像素格式、色彩矩阵、色彩范围、缩放滤镜、`PeakNits` / `TargetNits`、`Output OETF`（`sRGB` / `BT.1886`）与 BT.2390 色调映射开关。Debug 构建启用 Vulkan 验证层，界面上的诊断面板实时显示选用的设备、Instance 与设备 API 版本、Swapchain 格式、当前 HDR/色调映射状态、验证层 Error/Warning 计数以及稳定态单帧分配量。
 
 如需改为无人值守自检，在 `--` 之后传入报告路径（必填）：`dotnet run --project Banned.Video.Sandbox -c Debug --no-build -- --selftest=selftest-report.txt`。追加 `--selftest-screen=<WxH>`（例如 `2560x1600`）可把窗口开到指定显示器而非主屏。每轮耗时数十秒，逐步向报告写入 `[PASS]`/`[FAIL]` 行并以 `OVERALL: PASS` 或 `FAIL` 收尾，仅 `OVERALL: PASS` 时退出码为 0。
 
@@ -98,6 +98,7 @@ dotnet run --project Banned.Video.Sandbox -c Debug --no-build
 - [PLAN.md](../PLAN.md) — 全局架构边界、渲染管线与里程碑总表
 - [Docs/Archive/M1-VulkanBase.md](Archive/M1-VulkanBase.md) — 已归档的 Milestone 1 设计与验收记录（已完成）
 - [Docs/Archive/M2-FrameUploadAndScaling.md](Archive/M2-FrameUploadAndScaling.md) — 已归档的 Milestone 2 设计与验收记录：Staging 帧上传、色彩矩阵与 Bicubic 缩放（已完成）
+- [Docs/Archive/M3-HdrToneMapping.md](Archive/M3-HdrToneMapping.md) — 已归档的 Milestone 3 设计与验收记录：HDR 转 SDR 核心管线（PQ/HLG + BT.2390）（已完成）
 - [AGENTS.md](../AGENTS.md) — 工程规范、洁净室约束与双语注释规范
 
 ## 许可证
