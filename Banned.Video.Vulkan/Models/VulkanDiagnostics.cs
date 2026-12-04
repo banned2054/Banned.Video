@@ -77,4 +77,10 @@ public readonly record struct VulkanDiagnostics(
     ///     <para>Gets or initializes whether the <c>R16G16_UNORM</c> format features of the selected physical device include hardware linear filtering (<c>SampledImageFilterLinear</c>).</para>
     /// </summary>
     public bool NativeR16G16UnormLinearFilterSupported { get; init; }
+
+    /// <summary>
+    ///     <para>获取或初始化引擎已呈交给呈现引擎的累计帧数：仅在 <c>vkQueuePresentKHR</c> 返回 <c>Success</c> 或 <c>SuboptimalKHR</c> 时递增，未呈现即返回的帧与失败不计数，且永不清零。</para>
+    ///     <para>Gets or initializes the cumulative number of frames the engine has queued to the presentation engine: it increments only when <c>vkQueuePresentKHR</c> returns <c>Success</c> or <c>SuboptimalKHR</c>, skips frames that return without presenting and failures, and is never reset.</para>
+    /// </summary>
+    public long PresentedFrameCount { get; init; }
 }

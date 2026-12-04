@@ -101,6 +101,24 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
     }
 
     /// <summary>
+    ///     <para>获取已呈交给呈现引擎的累计帧数：仅当 <see cref="RenderFrame" /> 内 <c>vkQueuePresentKHR</c> 返回 <c>Success</c> 或 <c>SuboptimalKHR</c> 时递增。</para>
+    ///     <para>Gets the cumulative number of frames queued to the presentation engine: it increments only when <c>vkQueuePresentKHR</c> returns <c>Success</c> or <c>SuboptimalKHR</c> inside <see cref="RenderFrame" />.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         未呈现就返回的帧（引擎未就绪、Swapchain 重建、获取图像失败）、提交失败与呈现失败都不计数；计数永不清零，
+    ///         呈现表面分离与重建后继续累计，宿主因此可以用任意两个时刻读数之差作为“其间确有帧被呈交”的证据。计数不做跨线程同步。
+    ///     </para>
+    ///     <para>
+    ///         Frames that return without presenting (engine not ready, swapchain rebuild, image acquisition failure) as well as submit and present
+    ///         failures are not counted; the counter is never reset and keeps accumulating across presentation-surface detach and rebuild,
+    ///         so a host may take the difference between any two readings as evidence that frames were actually queued in between.
+    ///         The counter is not synchronized across threads.
+    ///     </para>
+    /// </remarks>
+    public long PresentedFrameCount { get; private set; }
+
+    /// <summary>
     ///     <para>获取当前 Vulkan 运行状态快照，用于宿主诊断展示；设备字段反映最终选用的物理设备。</para>
     ///     <para>Gets a snapshot of the current Vulkan runtime state for host diagnostics; the device fields reflect the physical device finally selected.</para>
     /// </summary>
@@ -121,6 +139,7 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
         NativeR16UnormLinearFilterSupported    = _context.NativeR16UnormLinearFilterSupported,
         NativeR16G16UnormTextureSupported      = _context.NativeR16G16UnormTextureSupported,
         NativeR16G16UnormLinearFilterSupported = _context.NativeR16G16UnormLinearFilterSupported,
+        PresentedFrameCount                    = PresentedFrameCount,
     };
 
     /// <summary>
@@ -445,6 +464,7 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
         if (presentResult == VkResult.Success || presentResult == VkResult.SuboptimalKHR)
         {
             // 两种结果都表示图像已提交给呈现引擎，下一次获取该图像时源布局为 PRESENT_SRC_KHR。
+            PresentedFrameCount++;
             swapchain.MarkImagePresented(imageIndex);
             if (presentResult == VkResult.SuboptimalKHR) _recreateRequested = true;
 
