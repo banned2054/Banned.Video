@@ -43,11 +43,11 @@ Banned.Video.slnx
 | --- | --- |
 | `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放。Core 中唯一定义的 GPU 抽象。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着表面后建立。 |
 | `NativeSurfaceHandle` | 纯值类型跨平台原生表面句柄（Win32 `HWND`/`HINSTANCE`、Xlib `Display`/`Window`、Wayland `Display`/`Surface`、Android `ANativeWindow`、Apple `CAMetalLayer`），用于解耦 UI 框架与渲染后端。 |
-| `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、10-bit 归一化与 `R8G8_UNORM` 解包、Catmull-Rom 权重、PQ/HLG EOTF、BT.2390 滚降、OETF 预计算（SIMD 友好）。 |
+| `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、10-bit 归一化与 `R8G8_UNORM` 解包、Catmull-Rom 权重、SMPTE ST.2084 PQ EOTF/OETF、BT.2100 HLG OETF/逆 OETF/OOTF、BT.2390 PQ 域 Hermite 滚降、CIE 1931 色域矩阵推导（BT.2020/BT.601 → BT.709）与保亮度去饱和、sRGB/BT.1886 EOTF/OETF，以及 `ComputeHdrToneMapParameters` 与内容峰值、HLG OOTF 参考显示峰值的独立解析（SIMD 友好）。 |
 | `MpvHookParser` | mpv `.hook` 文件解析（`//!DESC`、`//!HOOK`、`//!BIND`、`//!SAVE`、`//!WIDTH`、`//!WHEN` 等指令）。`[GeneratedRegex]` + `ReadOnlySpan<char>`。 |
 | `RpnEvaluator` | `.hook` 指令参数与 `//!WHEN` 条件的逆波兰表达式求值器。 |
 | `SyntheticTestBench` | 合成测试帧生成（SMPTE 彩条、PQ 阶梯、暗场渐变、细线文字、斜线网格）。 |
-| 帧与色彩元数据模型 | `VideoFrameDescriptor`（含可选 `HdrMetadata`）、`VideoFramePlane`、`VideoFrameData`、`VideoRenderOptions`（`ScalingFilter`、`PeakNits`、`TargetNits`、`TargetTransfer`、`ToneMappingEnabled`、`OverrideContentPeakNits`）、`HdrMetadata`（MasteringDisplayMax/MinLuminance、MaxCLL、MaxFALL）、`PixelFormat`（YUV420P/NV12/YUV420P10LE/P010）、`ScalingFilter`、`ColorPrimaries`、`TransferFunction`、`ColorRange`。 |
+| 帧与色彩元数据模型 | `VideoFrameDescriptor`（含可选 `HdrMetadata`）、`VideoFramePlane`、`VideoFrameData`、`VideoRenderOptions`（`ScalingFilter`、`PeakNits`、`TargetNits`、`TargetTransfer`、`ToneMappingEnabled`、`OverrideContentPeakNits`）、`HdrMetadata`（MasteringDisplayMax/MinLuminance、MaxCLL、MaxFALL）、`HdrToneMapParameters`（Stage 4 预计算参数与直通判定，含与内容峰值独立的 `HlgReferencePeakNits`）、`PixelFormat`（YUV420P/NV12/YUV420P10LE/P010）、`ScalingFilter`、`ColorPrimaries`、`TransferFunction`、`ColorRange`。 |
 
 **约束**：不得引用 `Vortice.Vulkan`、Avalonia 或任何图形/UI API 程序集；必须可在纯控制台与单元测试环境中运行。
 

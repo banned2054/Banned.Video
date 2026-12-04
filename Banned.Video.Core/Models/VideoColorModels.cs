@@ -257,3 +257,74 @@ public readonly record struct YuvToRgbTransform(
                            Vector3.Dot(Row2, shifted));
     }
 }
+
+/// <summary>
+///     <para>CPU 侧预计算的 HDR 转 SDR 色调映射阶段参数，供单元测试参考实现与 GPU Push Constant 共享同一组数值。</para>
+///     <para>CPU-precomputed parameters of the HDR-to-SDR tone mapping stage, shared by the unit-test reference implementation and GPU push constants.</para>
+/// </summary>
+/// <param name="NeedsPass">
+///     <para>是否需要执行色调映射阶段；源与目标的色域及传输函数完全一致时为 <see langword="false" />，可直接跳过。</para>
+///     <para>Whether the tone mapping stage must run; <see langword="false" /> when source and target share the same primaries and transfer function, allowing the stage to be skipped.</para>
+/// </param>
+/// <param name="SourceTransfer">
+///     <para>帧内容采用的传输函数。</para>
+///     <para>Transfer function of the frame content.</para>
+/// </param>
+/// <param name="TargetTransfer">
+///     <para>目标输出传输函数，仅允许 <see cref="TransferFunction.Srgb" /> 或 <see cref="TransferFunction.Bt1886" />。</para>
+///     <para>Target output transfer function; only <see cref="TransferFunction.Srgb" /> or <see cref="TransferFunction.Bt1886" /> is permitted.</para>
+/// </param>
+/// <param name="SourcePeakNits">
+///     <para>参与 BT.2390 滚降的内容峰值亮度（nits）。PQ / HLG 源取自帧内 <see cref="HdrMetadata" /> 或 <c>PeakNits</c> 回退并钳制到 <c>[100, 10000]</c>；SDR 源等于 <paramref name="TargetPeakNits" />，使参考白一一对应而不触发滚降。HLG 的 OOTF 不使用该值，其显示峰值见 <paramref name="HlgReferencePeakNits" />。</para>
+///     <para>Content peak luminance in nits feeding the BT.2390 roll-off. For PQ / HLG sources it comes from the frame <see cref="HdrMetadata" /> or the <c>PeakNits</c> fallback clamped to <c>[100, 10000]</c>; for SDR sources it equals <paramref name="TargetPeakNits" />, mapping reference white one-to-one without roll-off. The HLG OOTF does not use this value; its display peak is <paramref name="HlgReferencePeakNits" />.</para>
+/// </param>
+/// <param name="TargetPeakNits">
+///     <para>目标 SDR 显示峰值亮度（nits），线性亮度按其归一化。</para>
+///     <para>Target SDR display peak luminance in nits; linear luminance is normalized by it.</para>
+/// </param>
+/// <param name="SourceMinNits">
+///     <para>源黑电平（nits），当前恒为 <c>0</c>。</para>
+///     <para>Source black level in nits; currently always <c>0</c>.</para>
+/// </param>
+/// <param name="TargetMinNits">
+///     <para>目标黑电平（nits），当前恒为 <c>0</c>。</para>
+///     <para>Target black level in nits; currently always <c>0</c>.</para>
+/// </param>
+/// <param name="HlgSystemGamma">
+///     <para>HLG OOTF 系统伽马，只由 <paramref name="HlgReferencePeakNits" /> 按 ITU-R BT.2100 表 5 注 5f 的分段定义计算；非 HLG 源为 <c>1</c>。</para>
+///     <para>HLG OOTF system gamma, derived only from <paramref name="HlgReferencePeakNits" /> by the piecewise definition of ITU-R BT.2100 Table 5 Note 5f; <c>1</c> for non-HLG sources.</para>
+/// </param>
+/// <param name="ToneMappingEnabled">
+///     <para>是否启用 BT.2390 高光滚降；为 <see langword="false" /> 时直接按目标峰值归一化并裁切。</para>
+///     <para>Whether the BT.2390 highlight roll-off is enabled; when <see langword="false" />, luminance is normalized by the target peak and clipped directly.</para>
+/// </param>
+/// <param name="GamutRow0">
+///     <para>源色域线性 RGB 到 BT.709 线性 RGB 的 3×3 矩阵第 0 行。</para>
+///     <para>Row 0 of the 3x3 matrix from source-primaries linear RGB to BT.709 linear RGB.</para>
+/// </param>
+/// <param name="GamutRow1">
+///     <para>源色域线性 RGB 到 BT.709 线性 RGB 的 3×3 矩阵第 1 行。</para>
+///     <para>Row 1 of the 3x3 matrix from source-primaries linear RGB to BT.709 linear RGB.</para>
+/// </param>
+/// <param name="GamutRow2">
+///     <para>源色域线性 RGB 到 BT.709 线性 RGB 的 3×3 矩阵第 2 行。</para>
+///     <para>Row 2 of the 3x3 matrix from source-primaries linear RGB to BT.709 linear RGB.</para>
+/// </param>
+/// <param name="HlgReferencePeakNits">
+///     <para>HLG OOTF 的参考显示峰值亮度 L_W（nits），与内容峰值 <paramref name="SourcePeakNits" /> 相互独立：覆盖开关开启时取 <c>PeakNits</c>，否则取帧内大于 <c>0</c> 的母版最大亮度，均缺失时回退 <c>PeakNits</c>，最终钳制到 <c>[100, 10000]</c>；不读取 MaxCLL，仅 HLG 源使用。省略时为 <c>1000</c>。</para>
+///     <para>HLG OOTF reference display peak luminance L_W in nits, independent of the content peak <paramref name="SourcePeakNits" />: <c>PeakNits</c> when the override switch is on, otherwise the positive mastering maximum luminance from the frame, falling back to <c>PeakNits</c>, clamped to <c>[100, 10000]</c>; MaxCLL is never read, and only HLG sources use it. Defaults to <c>1000</c> when omitted.</para>
+/// </param>
+public readonly record struct HdrToneMapParameters(
+    bool             NeedsPass,
+    TransferFunction SourceTransfer,
+    TransferFunction TargetTransfer,
+    float            SourcePeakNits,
+    float            TargetPeakNits,
+    float            SourceMinNits,
+    float            TargetMinNits,
+    float            HlgSystemGamma,
+    bool             ToneMappingEnabled,
+    Vector3          GamutRow0,
+    Vector3          GamutRow1,
+    Vector3          GamutRow2,
+    float            HlgReferencePeakNits = 1000f);

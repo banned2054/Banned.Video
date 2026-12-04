@@ -49,8 +49,13 @@ public sealed class HdrToneMappingTests
     // 白点映射需对三个已收窄的矩阵元素求和，误差约为单精度的三倍。
     private const float WhitePointTolerance = 1e-5f;
 
+    // 设计文档要求的 sRGB / BT.1886 关键点与往返误差上限。
+    private const float SdrOetfTolerance = 1e-5f;
+
     // 端到端参考值的比较容差：nits 域与 sRGB 码值域。
     private const float ReferenceNitsTolerance = 1e-4f;
+    private const float ReferenceSdrTolerance  = 1e-5f;
+
     /// <summary>
     ///     <para>验证 PQ EOTF/OETF 在区间两端的精确值，以及超界输入的裁切行为。</para>
     ///     <para>Verifies the exact PQ EOTF/OETF values at both ends of the range and the clamping of out-of-range inputs.</para>
@@ -1357,6 +1362,86 @@ public sealed class HdrToneMappingTests
     }
 
     /// <summary>
+    ///     <para>验证 sRGB EOTF/OETF 的关键点取值与 IEC 61966-2-1 一致，线性段与幂段各自采样。</para>
+    ///     <para>Verifies sRGB EOTF/OETF key points against IEC 61966-2-1, sampling the linear segment and the power segment separately.</para>
+    /// </summary>
+    [Test]
+    public void Srgb_KeyPointsMatchIec61966()
+    {
+        Assert.That(ColorPipelineMath.SrgbEotf(0f), Is.EqualTo(0f));
+        Assert.That(ColorPipelineMath.SrgbEotf(1f), Is.EqualTo(1f));
+        Assert.That(ColorPipelineMath.SrgbOetf(0f), Is.EqualTo(0f));
+        Assert.That(ColorPipelineMath.SrgbOetf(1f), Is.EqualTo(1f));
+
+        // 线性段（E' ≤ 0.04045，L ≤ 0.0031308）。
+        Assert.That(ColorPipelineMath.SrgbEotf(0.01f), Is.EqualTo(0.0007739938f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.SrgbEotf(0.02f), Is.EqualTo(0.0015479876f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.SrgbOetf(0.01f), Is.EqualTo(0.0998528227f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.SrgbOetf(0.02f), Is.EqualTo(0.1517037193f).Within(SdrOetfTolerance));
+
+        // 幂段。
+        Assert.That(ColorPipelineMath.SrgbEotf(0.25f), Is.EqualTo(0.0508760882f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.SrgbEotf(0.5f), Is.EqualTo(0.2140411405f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.SrgbEotf(0.75f), Is.EqualTo(0.5225215540f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.SrgbOetf(0.25f), Is.EqualTo(0.5370987305f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.SrgbOetf(0.5f), Is.EqualTo(0.7353569831f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.SrgbOetf(0.75f), Is.EqualTo(0.8808250211f).Within(SdrOetfTolerance));
+
+        // 分段衔接点：两段在 0.04045 / 0.0031308 处的取值差约 3e-5，单精度字面值的舍入方向决定实际走哪一段，故用 1e-4 容差。
+        Assert.That(ColorPipelineMath.SrgbEotf(0.04045f), Is.EqualTo(0.0031308049f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.SrgbOetf(0.0031308f), Is.EqualTo(0.04045f).Within(1e-4f));
+    }
+
+    /// <summary>
+    ///     <para>验证 BT.1886（参考黑电平 0）EOTF/OETF 的关键点取值与纯 2.4 幂律一致。</para>
+    ///     <para>Verifies the key points of the BT.1886 (reference black 0) EOTF/OETF against the pure 2.4 power law.</para>
+    /// </summary>
+    [Test]
+    public void Bt1886_KeyPointsMatchPurePowerLaw()
+    {
+        Assert.That(ColorPipelineMath.Bt1886Eotf(0f), Is.EqualTo(0f));
+        Assert.That(ColorPipelineMath.Bt1886Eotf(1f), Is.EqualTo(1f));
+        Assert.That(ColorPipelineMath.Bt1886Oetf(0f), Is.EqualTo(0f));
+        Assert.That(ColorPipelineMath.Bt1886Oetf(1f), Is.EqualTo(1f));
+
+        Assert.That(ColorPipelineMath.Bt1886Eotf(0.1f), Is.EqualTo(0.0039810717f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.Bt1886Eotf(0.25f), Is.EqualTo(0.0358968236f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.Bt1886Eotf(0.5f), Is.EqualTo(0.1894645708f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.Bt1886Eotf(0.75f), Is.EqualTo(0.5013569413f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.Bt1886Oetf(0.1f), Is.EqualTo(0.3831186850f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.Bt1886Oetf(0.25f), Is.EqualTo(0.5612310242f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.Bt1886Oetf(0.5f), Is.EqualTo(0.7491535384f).Within(SdrOetfTolerance));
+        Assert.That(ColorPipelineMath.Bt1886Oetf(0.75f), Is.EqualTo(0.8870379347f).Within(SdrOetfTolerance));
+
+        // 负输入按 0 处理。
+        Assert.That(ColorPipelineMath.Bt1886Eotf(-0.5f), Is.EqualTo(0f));
+        Assert.That(ColorPipelineMath.Bt1886Oetf(-0.5f), Is.EqualTo(0f));
+    }
+
+    /// <summary>
+    ///     <para>验证 sRGB 与 BT.1886 的 EOTF/OETF 在全区间双向往返的误差不超过 1e-5。</para>
+    ///     <para>Verifies the sRGB and BT.1886 EOTF/OETF round-trip error stays within 1e-5 in both directions over the whole range.</para>
+    /// </summary>
+    /// <param name="transfer">
+    ///     <para>待测的 SDR 传输函数。</para>
+    ///     <para>SDR transfer function under test.</para>
+    /// </param>
+    [TestCase(TransferFunction.Srgb)]
+    [TestCase(TransferFunction.Bt1886)]
+    public void SdrTransfer_RoundTripStaysWithinOneTimesTenToTheMinusFive(TransferFunction transfer)
+    {
+        for (int i = 0; i <= 1000; i++)
+        {
+            float value     = i / 1000f;
+            float recovered = SdrOetf(SdrEotf(value, transfer), transfer);
+            Assert.That(MathF.Abs(recovered - value), Is.LessThanOrEqualTo(SdrOetfTolerance), $"{transfer} code {value}");
+
+            recovered = SdrEotf(SdrOetf(value, transfer), transfer);
+            Assert.That(MathF.Abs(recovered - value), Is.LessThanOrEqualTo(SdrOetfTolerance), $"{transfer} linear {value}");
+        }
+    }
+
+    /// <summary>
     ///     <para>验证有效源峰值亮度的解析优先级：MaxCLL、母版最大亮度、最后回退到 <c>PeakNits</c>。</para>
     ///     <para>Verifies the resolution priority of the effective source peak: MaxCLL, then mastering maximum luminance, finally falling back to <c>PeakNits</c>.</para>
     /// </summary>
@@ -1408,6 +1493,456 @@ public sealed class HdrToneMappingTests
         Assert.That(() => ColorPipelineMath.ResolveSourcePeakNits(invalidMetadata, new()), Throws.TypeOf<ArgumentOutOfRangeException>());
     }
 
+    /// <summary>
+    ///     <para>验证仅当传输函数或色域与目标不同时才需要执行色调映射阶段。</para>
+    ///     <para>Verifies the tone mapping stage is needed only when the transfer function or the primaries differ from the target.</para>
+    /// </summary>
+    /// <param name="sourceTransfer">
+    ///     <para>帧的传输函数。</para>
+    ///     <para>Transfer function of the frame.</para>
+    /// </param>
+    /// <param name="sourcePrimaries">
+    ///     <para>帧的三原色色域。</para>
+    ///     <para>Primaries of the frame.</para>
+    /// </param>
+    /// <param name="targetTransfer">
+    ///     <para>目标输出传输函数。</para>
+    ///     <para>Target output transfer function.</para>
+    /// </param>
+    /// <param name="expectedNeedsPass">
+    ///     <para>预期是否需要执行该阶段。</para>
+    ///     <para>Whether the stage is expected to run.</para>
+    /// </param>
+    [TestCase(TransferFunction.Srgb, ColorPrimaries.Bt709, TransferFunction.Srgb, false)]
+    [TestCase(TransferFunction.Bt1886, ColorPrimaries.Bt709, TransferFunction.Bt1886, false)]
+    [TestCase(TransferFunction.Bt1886, ColorPrimaries.Bt709, TransferFunction.Srgb, true)]
+    [TestCase(TransferFunction.Srgb, ColorPrimaries.Bt709, TransferFunction.Bt1886, true)]
+    [TestCase(TransferFunction.Srgb, ColorPrimaries.Bt2020, TransferFunction.Srgb, true)]
+    [TestCase(TransferFunction.Srgb, ColorPrimaries.Bt601, TransferFunction.Bt1886, true)]
+    [TestCase(TransferFunction.Pq, ColorPrimaries.Bt2020, TransferFunction.Srgb, true)]
+    [TestCase(TransferFunction.Hlg, ColorPrimaries.Bt709, TransferFunction.Srgb, true)]
+    public void ComputeHdrToneMapParameters_RunsPassOnlyWhenTransferOrPrimariesDiffer(
+        TransferFunction sourceTransfer, ColorPrimaries sourcePrimaries, TransferFunction targetTransfer, bool expectedNeedsPass)
+    {
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(
+            CreateFrame(sourceTransfer, sourcePrimaries),
+            new VideoRenderOptions { TargetTransfer = targetTransfer });
+
+        Assert.That(parameters.NeedsPass, Is.EqualTo(expectedNeedsPass));
+        Assert.That(parameters.SourceTransfer, Is.EqualTo(sourceTransfer));
+        Assert.That(parameters.TargetTransfer, Is.EqualTo(targetTransfer));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 HLG 源的系统伽马不随 MaxCLL 变化：MaxCLL 只决定 BT.2390 滚降的内容峰值，
+    ///         OOTF 的参考显示峰值取母版最大亮度，系统伽马只由参考显示峰值计算。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the HLG system gamma does not vary with MaxCLL: MaxCLL only sets the content peak of the BT.2390 roll-off,
+    ///         the OOTF reference display peak comes from the mastering maximum luminance, and the system gamma is derived from that reference peak alone.
+    ///     </para>
+    /// </summary>
+    /// <param name="maxContentLightLevel">
+    ///     <para>帧内 MaxCLL（nits）。</para>
+    ///     <para>Frame MaxCLL in nits.</para>
+    /// </param>
+    [TestCase(1000f)]
+    [TestCase(400f)]
+    [TestCase(4000f)]
+    public void ComputeHdrToneMapParameters_HlgGammaIgnoresMaxCllAndFollowsMasteringPeak(float maxContentLightLevel)
+    {
+        // 母版最大亮度固定为 1000 nits，按 BT.2100 表 5 注 5f 有 γ(1000) = 1.2。
+        VideoFrameDescriptor frame      = CreateFrame(TransferFunction.Hlg, ColorPrimaries.Bt2020, new HdrMetadata(1000f, 0f, maxContentLightLevel, 0f));
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(frame, VideoRenderOptions.Default);
+
+        Assert.That(parameters.SourcePeakNits, Is.EqualTo(maxContentLightLevel));
+        Assert.That(parameters.HlgReferencePeakNits, Is.EqualTo(1000f));
+        Assert.That(parameters.HlgSystemGamma, Is.EqualTo(ReferenceHlgSystemGamma(1000.0)).Within(HlgTolerance));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 HLG OOTF 参考显示峰值的解析规则与数值走向（覆盖开关有 / 无 × 母版最大亮度有 / 无）：
+    ///         覆盖开关开启时取 <c>PeakNits</c>，否则取大于 0 的母版最大亮度，均缺失时回退 <c>PeakNits</c>，最终钳制到 [100, 10000]；
+    ///         该解析不读取 MaxCLL，而内容峰值仍按 MaxCLL → 母版最大亮度 → <c>PeakNits</c> 解析。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the resolution rule and numeric outcome of the HLG OOTF reference display peak for the four branches (override on / off × mastering peak present / absent):
+    ///         <c>PeakNits</c> when the override switch is on, otherwise the positive mastering maximum luminance, falling back to <c>PeakNits</c>, clamped to [100, 10000];
+    ///         MaxCLL is never read for it, while the content peak still resolves by MaxCLL, then mastering maximum luminance, then <c>PeakNits</c>.
+    ///     </para>
+    /// </summary>
+    /// <param name="overrideContentPeakNits">
+    ///     <para>是否强制使用 <c>PeakNits</c>。</para>
+    ///     <para>Whether <c>PeakNits</c> is forced.</para>
+    /// </param>
+    /// <param name="masteringMax">
+    ///     <para>母版最大亮度（nits），<c>0</c> 表示未提供。</para>
+    ///     <para>Mastering maximum luminance in nits; <c>0</c> when absent.</para>
+    /// </param>
+    /// <param name="maxContentLightLevel">
+    ///     <para>MaxCLL（nits），<c>0</c> 表示未提供。</para>
+    ///     <para>MaxCLL in nits; <c>0</c> when absent.</para>
+    /// </param>
+    /// <param name="optionPeak">
+    ///     <para>渲染选项的 <c>PeakNits</c>。</para>
+    ///     <para>Render option <c>PeakNits</c>.</para>
+    /// </param>
+    /// <param name="expectedReferencePeak">
+    ///     <para>按解析规则独立推出的参考显示峰值（nits）。</para>
+    ///     <para>Reference display peak in nits derived independently from the resolution rule.</para>
+    /// </param>
+    /// <param name="expectedContentPeak">
+    ///     <para>按解析规则独立推出的内容峰值（nits）。</para>
+    ///     <para>Content peak in nits derived independently from the resolution rule.</para>
+    /// </param>
+    [TestCase(false, 0f,     4000f,  600f,  600f,  4000f)]
+    [TestCase(false, 1000f,  4000f,  600f,  1000f, 4000f)]
+    [TestCase(false, 4000f,  0f,     600f,  4000f, 4000f)]
+    [TestCase(false, 50000f, 0f,     600f,  10000f, 10000f)]
+    [TestCase(false, 0f,     0f,     600f,  600f,  600f)]
+    [TestCase(true,  0f,     4000f,  600f,  600f,  600f)]
+    [TestCase(true,  1000f,  4000f,  600f,  600f,  600f)]
+    public void ComputeHdrToneMapParameters_HlgReferencePeakFollowsOverrideThenMasteringPeakThenOptionPeak(
+        bool overrideContentPeak, float masteringMax, float maxContentLightLevel, float optionPeak,
+        float expectedReferencePeak, float expectedContentPeak)
+    {
+        VideoFrameDescriptor frame      = CreateFrame(TransferFunction.Hlg, ColorPrimaries.Bt2020, new HdrMetadata(masteringMax, 0f, maxContentLightLevel, 0f));
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(
+            frame,
+            new VideoRenderOptions { PeakNits = optionPeak, OverrideContentPeakNits = overrideContentPeak });
+
+        Assert.That(parameters.SourcePeakNits, Is.EqualTo(expectedContentPeak), "content peak");
+        Assert.That(parameters.HlgReferencePeakNits, Is.EqualTo(expectedReferencePeak), "HLG reference display peak");
+        Assert.That(parameters.HlgSystemGamma, Is.EqualTo(ReferenceHlgSystemGamma(expectedReferencePeak)).Within(HlgTolerance), "HLG system gamma");
+    }
+
+    /// <summary>
+    ///     <para>验证固定 MaxCLL、只改母版最大亮度时，HLG 参考显示峰值与系统伽马随母版最大亮度（或其缺失时的 <c>PeakNits</c>）变化，而内容峰值保持不变。</para>
+    ///     <para>Verifies that with MaxCLL fixed and only the mastering maximum luminance varying, the HLG reference display peak and system gamma follow the mastering peak (or <c>PeakNits</c> when it is absent) while the content peak stays unchanged.</para>
+    /// </summary>
+    /// <param name="masteringMax">
+    ///     <para>母版最大亮度（nits），<c>0</c> 表示未提供。</para>
+    ///     <para>Mastering maximum luminance in nits; <c>0</c> when absent.</para>
+    /// </param>
+    /// <param name="expectedReferencePeak">
+    ///     <para>按解析规则独立推出的参考显示峰值（nits）。</para>
+    ///     <para>Reference display peak in nits derived independently from the resolution rule.</para>
+    /// </param>
+    [TestCase(0f, 600f)]
+    [TestCase(400f, 400f)]
+    [TestCase(1000f, 1000f)]
+    [TestCase(4000f, 4000f)]
+    [TestCase(10000f, 10000f)]
+    public void ComputeHdrToneMapParameters_HlgReferencePeakIsPinnedByMasteringPeakOrOptionPeak(float masteringMax, float expectedReferencePeak)
+    {
+        VideoFrameDescriptor frame      = CreateFrame(TransferFunction.Hlg, ColorPrimaries.Bt2020, new HdrMetadata(masteringMax, 0f, 4000f, 0f));
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(frame, new VideoRenderOptions { PeakNits = 600f });
+
+        Assert.That(parameters.SourcePeakNits, Is.EqualTo(4000f), "content peak comes from the fixed MaxCLL");
+        Assert.That(parameters.HlgReferencePeakNits, Is.EqualTo(expectedReferencePeak), "HLG reference display peak");
+        Assert.That(parameters.HlgSystemGamma, Is.EqualTo(ReferenceHlgSystemGamma(expectedReferencePeak)).Within(HlgTolerance), "HLG system gamma");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <c>default(VideoRenderOptions)</c> 的全零字段在使用期一律取推荐默认值：PQ / HLG 源启用 BT.2390 滚降并解析为 1000 → 203 nits、sRGB 目标，
+    ///         不出现除零或 NaN；BT.709 + sRGB 源与目标一致，不需要执行该阶段。
+    ///     </para>
+    ///     <para>
+    ///         Verifies that the zero fields of <c>default(VideoRenderOptions)</c> resolve to the recommended defaults at use time:
+    ///         PQ / HLG sources get the BT.2390 roll-off at 1000 to 203 nits with an sRGB target and no division by zero or NaN,
+    ///         while a BT.709 + sRGB source matches the target and needs no pass.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void ComputeHdrToneMapParameters_DefaultOptionsResolveToRecommendedSetup()
+    {
+        VideoRenderOptions options = default;
+
+        // BT.709 + sRGB 源：源与目标的色域及传输函数一致，直通。
+        HdrToneMapParameters sdr = ColorPipelineMath.ComputeHdrToneMapParameters(CreateFrame(TransferFunction.Srgb, ColorPrimaries.Bt709), options);
+        Assert.That(sdr.NeedsPass, Is.False);
+        Assert.That(sdr.TargetTransfer, Is.EqualTo(TransferFunction.Srgb));
+        Assert.That(sdr.TargetPeakNits, Is.EqualTo(203f));
+        Assert.That(sdr.SourcePeakNits, Is.EqualTo(203f));
+        AssertAllFieldsFinite(sdr);
+
+        // 无元数据的 PQ 源：内容峰值回退 1000 nits，目标峰值回退 203 nits，并按推荐默认启用 BT.2390。
+        HdrToneMapParameters pq = ColorPipelineMath.ComputeHdrToneMapParameters(CreateFrame(TransferFunction.Pq, ColorPrimaries.Bt2020), options);
+        Assert.That(pq.NeedsPass, Is.True);
+        Assert.That(pq.ToneMappingEnabled, Is.True);
+        Assert.That(pq.TargetTransfer, Is.EqualTo(TransferFunction.Srgb));
+        Assert.That(pq.SourcePeakNits, Is.EqualTo(1000f));
+        Assert.That(pq.TargetPeakNits, Is.EqualTo(203f));
+        AssertAllFieldsFinite(pq);
+
+        // 参考管线在 default 选项下走滚降：1000 → 203 nits 时 100 nits 由 BT.2390 压到约 179.4 nits，明显区别于裁切路径的 100 / 203。
+        double mapped = ReferenceBt2390(100.0, 1000.0, 203.0);
+        AssertNeutralWithin(ColorPipelineMath.TransformHdrToSdr(new Vector3(ColorPipelineMath.PqOetf(100f)), in pq),
+                            (float)ReferenceSrgbOetf(mapped / 203.0), ReferenceSdrTolerance, "100 nits with default options");
+        Assert.That(ColorPipelineMath.TransformHdrToSdr(new Vector3(ColorPipelineMath.PqOetf(1000f)), in pq), Is.EqualTo(Vector3.One));
+
+        // 无元数据的 HLG 源：参考显示峰值同样回退 1000 nits，γ(1000) = 1.2。
+        HdrToneMapParameters hlg = ColorPipelineMath.ComputeHdrToneMapParameters(CreateFrame(TransferFunction.Hlg, ColorPrimaries.Bt2020), options);
+        Assert.That(hlg.ToneMappingEnabled, Is.True);
+        Assert.That(hlg.SourcePeakNits, Is.EqualTo(1000f));
+        Assert.That(hlg.TargetPeakNits, Is.EqualTo(203f));
+        Assert.That(hlg.HlgReferencePeakNits, Is.EqualTo(1000f));
+        Assert.That(hlg.HlgSystemGamma, Is.EqualTo(1.2f));
+        AssertAllFieldsFinite(hlg);
+
+        // 帧内元数据仍按优先级解析；公开的内容峰值解析对 default 选项同样回退 1000 nits。
+        VideoFrameDescriptor withMetadata = CreateFrame(TransferFunction.Pq, ColorPrimaries.Bt2020, new HdrMetadata(4000f, 0f, 0f, 0f));
+        Assert.That(ColorPipelineMath.ComputeHdrToneMapParameters(withMetadata, options).SourcePeakNits, Is.EqualTo(4000f));
+        Assert.That(ColorPipelineMath.ResolveSourcePeakNits(withMetadata, options), Is.EqualTo(4000f));
+        Assert.That(ColorPipelineMath.ResolveSourcePeakNits(CreateFrame(TransferFunction.Pq, ColorPrimaries.Bt2020), options), Is.EqualTo(1000f));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <c>default(VideoRenderOptions)</c> 在参数解析上与推荐默认值等价，唯一的差别是缩放滤镜保持 <c>Bilinear</c>：
+    ///         对 HDR 与 SDR、BT.709 与 BT.2020、带与不带元数据的帧，解析出的全部参数逐位相同。
+    ///     </para>
+    ///     <para>
+    ///         Verifies that <c>default(VideoRenderOptions)</c> resolves to the recommended defaults except for the Bilinear scaling filter:
+    ///         for HDR and SDR, BT.709 and BT.2020, frames with and without metadata, every resolved parameter is bit-identical.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void ComputeHdrToneMapParameters_DefaultOptionsEqualRecommendedOptionsExceptScalingFilter()
+    {
+        VideoRenderOptions recommended = new() { ScalingFilter = ScalingFilter.Bilinear };
+
+        // 推荐默认值只差缩放滤镜：换回 Catmull-Rom 后就是 VideoRenderOptions.Default。
+        Assert.That(default(VideoRenderOptions).ScalingFilter, Is.EqualTo(ScalingFilter.Bilinear));
+        Assert.That(recommended with { ScalingFilter = ScalingFilter.CatmullRom }, Is.EqualTo(VideoRenderOptions.Default));
+
+        (TransferFunction Transfer, ColorPrimaries Primaries, HdrMetadata Metadata)[] frames =
+        [
+            (TransferFunction.Pq,     ColorPrimaries.Bt2020, default),
+            (TransferFunction.Pq,     ColorPrimaries.Bt2020, new HdrMetadata(1000f, 0f, 4000f, 0f)),
+            (TransferFunction.Hlg,    ColorPrimaries.Bt2020, new HdrMetadata(1000f, 0f, 4000f, 0f)),
+            (TransferFunction.Pq,     ColorPrimaries.Bt709,  default),
+            (TransferFunction.Srgb,   ColorPrimaries.Bt709,  default),
+            (TransferFunction.Bt1886, ColorPrimaries.Bt709,  default),
+            (TransferFunction.Srgb,   ColorPrimaries.Bt2020, default),
+        ];
+
+        foreach ((TransferFunction transfer, ColorPrimaries primaries, HdrMetadata metadata) in frames)
+        {
+            VideoFrameDescriptor frame = CreateFrame(transfer, primaries, metadata);
+            Assert.That(ColorPipelineMath.ComputeHdrToneMapParameters(frame, default),
+                        Is.EqualTo(ColorPipelineMath.ComputeHdrToneMapParameters(frame, recommended)),
+                        $"{transfer} {primaries} with default options");
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证色调映射参数计算拒绝非法的帧描述符或渲染选项。</para>
+    ///     <para>Verifies the tone mapping parameter computation rejects invalid frame descriptors or render options.</para>
+    /// </summary>
+    [Test]
+    public void ComputeHdrToneMapParameters_RejectsInvalidFrameOrOptions()
+    {
+        // 母版最小亮度不小于最大亮度，元数据非法。
+        VideoFrameDescriptor valid           = CreateFrame(TransferFunction.Pq, ColorPrimaries.Bt2020);
+        VideoFrameDescriptor invalidMetadata = CreateFrame(TransferFunction.Pq, ColorPrimaries.Bt2020, new HdrMetadata(1000f, 1000f, 0f, 0f));
+        VideoFrameDescriptor oddWidth        = new(15, 8, PixelFormat.P010, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited);
+        VideoRenderOptions   invalidPeak     = new() { PeakNits = 10f };
+        VideoRenderOptions   invalidTarget   = new() { TargetTransfer = TransferFunction.Pq };
+
+        Assert.That(() => ColorPipelineMath.ComputeHdrToneMapParameters(valid, invalidPeak), Throws.TypeOf<ArgumentOutOfRangeException>());
+        Assert.That(() => ColorPipelineMath.ComputeHdrToneMapParameters(valid, invalidTarget), Throws.TypeOf<ArgumentOutOfRangeException>());
+        Assert.That(() => ColorPipelineMath.ComputeHdrToneMapParameters(invalidMetadata, new()), Throws.TypeOf<ArgumentOutOfRangeException>());
+        Assert.That(() => ColorPipelineMath.ComputeHdrToneMapParameters(oddWidth, new()), Throws.TypeOf<ArgumentOutOfRangeException>());
+    }
+
+    /// <summary>
+    ///     <para>验证 maxRGB 色调映射在三通道最大值不大于 1e-6（含全部分量非正）时输出黑色。</para>
+    ///     <para>Verifies maxRGB tone mapping returns black when no channel exceeds 1e-6, including all-non-positive inputs.</para>
+    /// </summary>
+    [Test]
+    public void ApplyHdrToneMap_ReturnsBlackWhenNoChannelExceedsBlackThreshold()
+    {
+        HdrToneMapParameters parameters = CreateIdentityParameters(1000f, 203f);
+
+        Assert.That(ColorPipelineMath.ApplyHdrToneMap(Vector3.Zero, in parameters), Is.EqualTo(Vector3.Zero));
+        Assert.That(ColorPipelineMath.ApplyHdrToneMap(new Vector3(-1000f, -1f, -0.5f), in parameters), Is.EqualTo(Vector3.Zero));
+        Assert.That(ColorPipelineMath.ApplyHdrToneMap(new Vector3(1e-7f, 1e-7f, 1e-7f), in parameters), Is.EqualTo(Vector3.Zero));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 maxRGB 色调映射按映射后的峰值与输入峰值的比例同比例缩放三个通道并除以目标峰值，
+    ///         负分量按 0 处理，输出最大分量不超过 1。
+    ///     </para>
+    ///     <para>
+    ///         Verifies maxRGB tone mapping scales all three channels by the ratio of the mapped peak to the input peak and divides by the target peak,
+    ///         treats negative components as zero, and keeps the largest output component at or below 1.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void ApplyHdrToneMap_ScalesAllChannelsByMappedPeakRatio()
+    {
+        // 源峰 1000 nits：maxRGB = 1000 nits 恰为源峰值，映射到 203 nits 后三通道同比例缩放。
+        HdrToneMapParameters parameters = CreateIdentityParameters(1000f, 203f);
+        AssertVectorWithin(ColorPipelineMath.ApplyHdrToneMap(new Vector3(1000f, 500f, 250f), in parameters),
+                           new Vector3(1f, 0.5f, 0.25f),
+                           MatrixTolerance,
+                           "peak 1000");
+        AssertVectorWithin(ColorPipelineMath.ApplyHdrToneMap(new Vector3(1000f, -500f, 250f), in parameters),
+                           new Vector3(1f, 0f, 0.25f),
+                           MatrixTolerance,
+                           "negative component");
+
+        // 源峰 4000 nits：1000 nits 的映射亮度参考值为 193.696264 nits，三通道仍按 1000 : 500 : 250 的比例。
+        HdrToneMapParameters wide = CreateIdentityParameters(4000f, 203f);
+        AssertVectorWithin(ColorPipelineMath.ApplyHdrToneMap(new Vector3(1000f, 500f, 250f), in wide),
+                           new Vector3(0.95416879f, 0.47708440f, 0.23854220f),
+                           MatrixTolerance,
+                           "peak 4000");
+
+        // 关闭色调映射后直接按目标峰值归一化并裁切。
+        HdrToneMapParameters clipped = CreateIdentityParameters(1000f, 203f, toneMappingEnabled: false);
+        Assert.That(ColorPipelineMath.ApplyHdrToneMap(new Vector3(1000f, 500f, 250f), in clipped), Is.EqualTo(Vector3.One));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证"同色域 / 跨色域 × 开 / 关滚降"四象限的真值表：源与目标原色相同时不做任何色域类去饱和
+    ///         （关闭滚降即按目标峰值归一化后逐通道硬裁切，开启滚降按 maxRGB 等比缩放）；
+    ///         跨色域时负分量的保亮度去饱和与超 1 分量的压缩保持不变。源峰 10000 → 目标峰 203 nits。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the truth table of the four quadrants "same primaries / across primaries × roll-off on / off":
+    ///         with identical source and target primaries no gamut-style desaturation is applied (with roll-off off each channel is hard-clipped
+    ///         after normalization by the target peak; with roll-off on channels scale proportionally to maxRGB); across primaries the
+    ///         luminance-preserving desaturation of negative components and the compression of components above 1 are unchanged. Source peak 10000 to target peak 203 nits.
+    ///     </para>
+    /// </summary>
+    /// <param name="r">
+    ///     <para>源色域的绝对线性红分量（nits）。</para>
+    ///     <para>Absolute linear red component in nits in the source primaries.</para>
+    /// </param>
+    /// <param name="g">
+    ///     <para>源色域的绝对线性绿分量（nits）。</para>
+    ///     <para>Absolute linear green component in nits in the source primaries.</para>
+    /// </param>
+    /// <param name="b">
+    ///     <para>源色域的绝对线性蓝分量（nits）。</para>
+    ///     <para>Absolute linear blue component in nits in the source primaries.</para>
+    /// </param>
+    /// <param name="crossGamut">
+    ///     <para>是否为跨色域（源为 BT.2020）；为 <see langword="false" /> 时源为 BT.709，与目标原色相同。</para>
+    ///     <para>Whether the gamut is crossed (BT.2020 source); <see langword="false" /> means a BT.709 source sharing the target primaries.</para>
+    /// </param>
+    /// <param name="toneMappingEnabled">
+    ///     <para>是否开启 BT.2390 滚降。</para>
+    ///     <para>Whether the BT.2390 roll-off is enabled.</para>
+    /// </param>
+    /// <param name="expectedR">
+    ///     <para>按标准公式以双精度独立推导的 BT.709 归一化线性红分量。</para>
+    ///     <para>Normalized BT.709 linear red component derived independently in double precision from the standard formulas.</para>
+    /// </param>
+    /// <param name="expectedG">
+    ///     <para>按标准公式以双精度独立推导的 BT.709 归一化线性绿分量。</para>
+    ///     <para>Normalized BT.709 linear green component derived independently in double precision from the standard formulas.</para>
+    /// </param>
+    /// <param name="expectedB">
+    ///     <para>按标准公式以双精度独立推导的 BT.709 归一化线性蓝分量。</para>
+    ///     <para>Normalized BT.709 linear blue component derived independently in double precision from the standard formulas.</para>
+    /// </param>
+    [TestCase(400f, 0f, 0f, false, false, 1f, 0f, 0f)]
+    [TestCase(400f, 0f, 0f, false, true, 0.71108066f, 0f, 0f)]
+    [TestCase(5f, 2.5f, 1.25f, false, false, 0.02463054f, 0.01231527f, 0.00615764f)]
+    [TestCase(5f, 2.5f, 1.25f, false, true, 0.02463054f, 0.01231527f, 0.00615764f)]
+    [TestCase(1000f, 1000f, 1000f, false, false, 1f, 1f, 1f)]
+    [TestCase(1000f, 1000f, 1000f, false, true, 0.88374343f, 0.88374343f, 0.88374343f)]
+    [TestCase(1000f, 0f, 0f, true, false, 1f, 0f, 0.35552983f)]
+    [TestCase(1000f, 0f, 0f, true, true, 1f, 0.01940400f, 0.07785369f)]
+    [TestCase(5f, 2.5f, 1.25f, true, false, 0.03321325f, 0.01083281f, 0.00520301f)]
+    [TestCase(5f, 2.5f, 1.25f, true, true, 0.03321325f, 0.01083281f, 0.00520301f)]
+    [TestCase(1000f, 1000f, 1000f, true, false, 1f, 1f, 1f)]
+    [TestCase(1000f, 1000f, 1000f, true, true, 0.88374343f, 0.88374343f, 0.88374343f)]
+    public void ApplyHdrToneMap_MatchesGamutByRollOffQuadrantTruthTable(
+        float r, float g, float b, bool crossGamut, bool toneMappingEnabled,
+        float expectedR, float expectedG, float expectedB)
+    {
+        ColorPrimaries primaries = crossGamut ? ColorPrimaries.Bt2020 : ColorPrimaries.Bt709;
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(
+            CreateFrame(TransferFunction.Pq, primaries),
+            new VideoRenderOptions { PeakNits = 10000f, TargetNits = 203f, ToneMappingEnabled = toneMappingEnabled });
+
+        string quadrant = $"{(crossGamut ? "BT.2020" : "BT.709")} source, roll-off {(toneMappingEnabled ? "on" : "off")}, ({r}, {g}, {b}) nits";
+        AssertVectorWithin(ColorPipelineMath.ApplyHdrToneMap(new Vector3(r, g, b), in parameters),
+                           new Vector3(expectedR, expectedG, expectedB),
+                           MatrixTolerance,
+                           quadrant);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证同色域关闭滚降的裁切路径：BT.709 原色 PQ 源的纯红 400 nits 经目标峰值 203 nits 归一化后逐通道硬裁切，
+    ///         sRGB 8-bit 输出恰为 (255, 0, 0)，不再被保亮度去饱和冲淡成 (255, 140, 140)。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the same-primaries clipped path with roll-off disabled: pure red at 400 nits from a BT.709-primaries PQ source is normalized
+    ///         by the 203-nit target peak and hard-clipped per channel, yielding exactly the sRGB 8-bit output (255, 0, 0) instead of being washed out
+    ///         to (255, 140, 140) by luminance-preserving desaturation.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void TransformHdrToSdr_SamePrimariesClippedPathHardClipsEachChannel()
+    {
+        VideoFrameDescriptor frame = CreateFrame(TransferFunction.Pq, ColorPrimaries.Bt709);
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(
+            frame,
+            new VideoRenderOptions { TargetNits = 203f, TargetTransfer = TransferFunction.Srgb, ToneMappingEnabled = false });
+
+        Vector3 pureRed400Nits = new(ColorPipelineMath.PqOetf(400f), 0f, 0f);
+        Vector3 sdr            = ColorPipelineMath.TransformHdrToSdr(pureRed400Nits, in parameters);
+
+        // 线性 (400 / 203, 0, 0) 裁切为 (1, 0, 0)，sRGB OETF 保持 (1, 0, 0)；项目的 8-bit 量化规则为 round(码值 × 255)。
+        Assert.That(sdr, Is.EqualTo(new Vector3(1f, 0f, 0f)));
+        Assert.That(To8BitCode(sdr.X), Is.EqualTo(255));
+        Assert.That(To8BitCode(sdr.Y), Is.EqualTo(0));
+        Assert.That(To8BitCode(sdr.Z), Is.EqualTo(0));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 SDR 源的参考白与目标峰值一一对应：同色域下仅做传输函数变换，整条灰阶不经过滚降，且 <c>PeakNits</c> 对 SDR 源无影响。
+    ///     </para>
+    ///     <para>
+    ///         Verifies reference white of an SDR source maps one-to-one onto the target peak: within the same primaries only the transfer function changes,
+    ///         the whole gray ramp skips roll-off, and <c>PeakNits</c> has no effect on SDR sources.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void TransformHdrToSdr_SdrSourceMapsReferenceWhiteToTargetPeakWithoutRollOff()
+    {
+        VideoFrameDescriptor frame = CreateFrame(TransferFunction.Bt1886, ColorPrimaries.Bt709);
+
+        // PeakNits 对 SDR 源无影响，这里故意取 10000 以确认源峰值仍取目标峰值。
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(frame, new VideoRenderOptions { PeakNits = 10000f });
+
+        Assert.That(parameters.SourcePeakNits, Is.EqualTo(203f));
+        AssertNeutralWithin(ColorPipelineMath.TransformHdrToSdr(Vector3.One, in parameters), 1f, MatrixTolerance, "white");
+        AssertNeutralWithin(ColorPipelineMath.TransformHdrToSdr(Vector3.Zero, in parameters), 0f, MatrixTolerance, "black");
+
+        // 50% BT.1886 码值的线性光为 0.5^2.4 = 0.1894645708，对应 sRGB 码值 0.4725。
+        AssertNeutralWithin(ColorPipelineMath.TransformHdrToSdr(new Vector3(0.5f), in parameters),
+                            (float)ReferenceSrgbOetf(Math.Pow(0.5, 2.4)),
+                            ReferenceSdrTolerance,
+                            "mid gray");
+    }
+
+    private static HdrToneMapParameters CreateIdentityParameters(float sourcePeakNits, float targetPeakNits, bool toneMappingEnabled = true) =>
+        new(true, TransferFunction.Pq, TransferFunction.Srgb, sourcePeakNits, targetPeakNits, 0f, 0f, 1f, toneMappingEnabled,
+            Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ);
+
     private static VideoFrameDescriptor CreateFrame(TransferFunction transfer, ColorPrimaries primaries, HdrMetadata metadata = default)
     {
         ColorMatrix matrix = primaries switch
@@ -1430,6 +1965,20 @@ public sealed class HdrToneMappingTests
         return (above - below) / (2f * epsilon);
     }
 
+    private static float SdrEotf(float value, TransferFunction transfer) => transfer switch
+    {
+        TransferFunction.Srgb   => ColorPipelineMath.SrgbEotf(value),
+        TransferFunction.Bt1886 => ColorPipelineMath.Bt1886Eotf(value),
+        _                       => throw new ArgumentOutOfRangeException(nameof(transfer), transfer, "Only sRGB and BT.1886 are SDR transfer functions."),
+    };
+
+    private static float SdrOetf(float value, TransferFunction transfer) => transfer switch
+    {
+        TransferFunction.Srgb   => ColorPipelineMath.SrgbOetf(value),
+        TransferFunction.Bt1886 => ColorPipelineMath.Bt1886Oetf(value),
+        _                       => throw new ArgumentOutOfRangeException(nameof(transfer), transfer, "Only sRGB and BT.1886 are SDR transfer functions."),
+    };
+
     private static float Bt709Luminance(Vector3 linearRgb) => 0.2126f * linearRgb.X + 0.7152f * linearRgb.Y + 0.0722f * linearRgb.Z;
 
     private static void AssertVectorWithin(Vector3 actual, Vector3 expected, float tolerance, string because)
@@ -1437,6 +1986,32 @@ public sealed class HdrToneMappingTests
         Assert.That(MathF.Abs(actual.X - expected.X), Is.LessThanOrEqualTo(tolerance), $"{because} (R)");
         Assert.That(MathF.Abs(actual.Y - expected.Y), Is.LessThanOrEqualTo(tolerance), $"{because} (G)");
         Assert.That(MathF.Abs(actual.Z - expected.Z), Is.LessThanOrEqualTo(tolerance), $"{because} (B)");
+    }
+
+    // 中性灰断言：三个通道各自落在期望值附近，且通道间极差不超过同一容差，避免只比较亮度或均值而漏掉色偏。
+    private static void AssertNeutralWithin(Vector3 actual, float expected, float tolerance, string because)
+    {
+        AssertVectorWithin(actual, new Vector3(expected), tolerance, because);
+        Assert.That(ChannelSpread(actual), Is.LessThanOrEqualTo(tolerance), $"{because} (channel spread)");
+    }
+
+    private static float ChannelSpread(Vector3 rgb) =>
+        MathF.Max(rgb.X, MathF.Max(rgb.Y, rgb.Z)) - MathF.Min(rgb.X, MathF.Min(rgb.Y, rgb.Z));
+
+    // 与 Sandbox 自检一致的 8-bit 量化：归一化线性值乘 255 后四舍五入到最近整数。
+    private static int To8BitCode(float normalized) => (int)MathF.Round(normalized * 255f);
+
+    private static void AssertAllFieldsFinite(HdrToneMapParameters parameters)
+    {
+        Assert.That(float.IsFinite(parameters.SourcePeakNits),      Is.True, "source peak");
+        Assert.That(float.IsFinite(parameters.TargetPeakNits),      Is.True, "target peak");
+        Assert.That(float.IsFinite(parameters.SourceMinNits),       Is.True, "source black");
+        Assert.That(float.IsFinite(parameters.TargetMinNits),       Is.True, "target black");
+        Assert.That(float.IsFinite(parameters.HlgSystemGamma),      Is.True, "HLG system gamma");
+        Assert.That(float.IsFinite(parameters.HlgReferencePeakNits), Is.True, "HLG reference display peak");
+        Assert.That(float.IsFinite(parameters.GamutRow0.X) && float.IsFinite(parameters.GamutRow0.Y) && float.IsFinite(parameters.GamutRow0.Z), Is.True, "gamut row 0");
+        Assert.That(float.IsFinite(parameters.GamutRow1.X) && float.IsFinite(parameters.GamutRow1.Y) && float.IsFinite(parameters.GamutRow1.Z), Is.True, "gamut row 1");
+        Assert.That(float.IsFinite(parameters.GamutRow2.X) && float.IsFinite(parameters.GamutRow2.Y) && float.IsFinite(parameters.GamutRow2.Z), Is.True, "gamut row 2");
     }
 
     // SMPTE ST.2084 逆 EOTF：Y = (L / 10000)^m1，PQ = ((c1 + c2·Y) / (1 + c3·Y))^m2；负亮度按 0 处理。
@@ -1464,6 +2039,11 @@ public sealed class HdrToneMappingTests
         double p = Math.Pow(pqCode, 1.0 / m2);
         return 10000.0 * Math.Pow(Math.Max(p - c1, 0.0) / Math.Max(c2 - c3 * p, double.Epsilon), 1.0 / m1);
     }
+
+    // IEC 61966-2-1 sRGB EOTF / OETF，分段定义，阈值分别为 0.04045 与 0.0031308。
+    private static double ReferenceSrgbEotf(double code) => code <= 0.04045 ? code / 12.92 : Math.Pow((code + 0.055) / 1.055, 2.4);
+
+    private static double ReferenceSrgbOetf(double linear) => linear <= 0.0031308 ? 12.92 * linear : 1.055 * Math.Pow(linear, 1.0 / 2.4) - 0.055;
 
     // ITU-R BT.2100 表 5 注 5f 的分段系统伽马：400 ≤ L_W ≤ 2000（含端点）取 γ = 1.2 + 0.42·log10(L_W / 1000)，
     // 区间之外取扩展式 γ = 1.2·κ^log2(L_W / 1000)，κ = 1.111；两式在边界处按标准定义并不连续，不做舍入。

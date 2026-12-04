@@ -1,6 +1,8 @@
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Services;
+using Banned.Video.Core.Utils;
 using NUnit.Framework.Constraints;
+using System.Numerics;
 using System.Reflection;
 
 namespace Banned.Video.Tests;
@@ -435,6 +437,52 @@ public sealed class CoreContractTests
 
     /// <summary>
     ///     <para>
+    ///         验证 <c>default(VideoRenderOptions)</c> 配合 BT.709 + sRGB 帧时保持 SDR 直通：
+    ///         源与目标的色域及传输函数一致，色调映射阶段不需要执行（<see cref="HdrToneMapParameters.NeedsPass" /> 为 <see langword="false" />）。
+    ///     </para>
+    ///     <para>
+    ///         Verifies <c>default(VideoRenderOptions)</c> keeps SDR pass-through for a BT.709 + sRGB frame:
+    ///         source and target share the same primaries and transfer function, so the tone mapping stage does not need to run
+    ///         (<see cref="HdrToneMapParameters.NeedsPass" /> is <see langword="false" />).
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoRenderOptions_DefaultInstancePassesBt709SrgbFramesStraightThrough()
+    {
+        VideoFrameDescriptor sdr = new(16, 8, PixelFormat.Yuv420P, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Srgb, ColorRange.Limited);
+
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(sdr, default);
+
+        Assert.That(parameters.NeedsPass, Is.False);
+        Assert.That(parameters.SourceTransfer, Is.EqualTo(TransferFunction.Srgb));
+        Assert.That(parameters.TargetTransfer, Is.EqualTo(TransferFunction.Srgb));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <c>default(VideoRenderOptions)</c> 配合不带 HDR 元数据的 PQ 帧时，未设置的零峰值在使用期解析为推荐值：
+    ///         源峰值 1000 nits、目标峰值 203 nits（ITU-R BT.2408 参考白），且全部数值参数有限。
+    ///     </para>
+    ///     <para>
+    ///         Verifies that, for a PQ frame without HDR metadata, the unset zero peaks of <c>default(VideoRenderOptions)</c> resolve to the recommended
+    ///         values at use time: a 1000-nit source peak and a 203-nit target peak (the ITU-R BT.2408 reference white), with every numeric parameter finite.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoRenderOptions_DefaultInstanceResolvesToRecommendedPeaksForHdrFrames()
+    {
+        VideoFrameDescriptor pqWithoutMetadata = new(16, 8, PixelFormat.P010, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited);
+
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(pqWithoutMetadata, default);
+
+        Assert.That(parameters.SourcePeakNits, Is.EqualTo(1000f));
+        Assert.That(parameters.TargetPeakNits, Is.EqualTo(203f));
+        Assert.That(float.IsFinite(parameters.SourceMinNits) && float.IsFinite(parameters.TargetMinNits) && float.IsFinite(parameters.HlgSystemGamma), Is.True);
+        Assert.That(IsFinite(parameters.GamutRow0) && IsFinite(parameters.GamutRow1) && IsFinite(parameters.GamutRow2), Is.True);
+    }
+
+    /// <summary>
+    ///     <para>
     ///         验证 <see cref="VideoFrameDescriptor" /> 的七参数构造函数与七字段 <c>Deconstruct</c> 保持原有契约：
     ///         位置实参与命名实参两种写法均可编译，解构按原顺序输出七个基础字段且不含 HDR 元数据。
     ///     </para>
@@ -814,6 +862,34 @@ public sealed class CoreContractTests
     }
 
     /// <summary>
+    ///     <para>
+    ///         验证 <see cref="HdrToneMapParameters" /> 是不可变的值类型：相同参数的实例相等，
+    ///         <c>with</c> 表达式生成互不影响的新实例，原实例保持不变。
+    ///     </para>
+    ///     <para>
+    ///         Verifies <see cref="HdrToneMapParameters" /> is an immutable value type: instances built from equal arguments compare equal,
+    ///         and a <c>with</c> expression yields an independent new instance while the original stays unchanged.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void HdrToneMapParameters_IsAnImmutableValueWithRecordSemantics()
+    {
+        HdrToneMapParameters original = new(true, TransferFunction.Pq, TransferFunction.Srgb, 10000f, 203f, 0f, 0f, 1f, true,
+                                            Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ);
+        HdrToneMapParameters rebuilt   = new(true, TransferFunction.Pq, TransferFunction.Srgb, 10000f, 203f, 0f, 0f, 1f, true,
+                                             Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ);
+        HdrToneMapParameters disabled  = original with { ToneMappingEnabled = false, NeedsPass = false };
+
+        Assert.That(rebuilt, Is.EqualTo(original));
+        Assert.That(original with { }, Is.EqualTo(original));
+        Assert.That(disabled, Is.Not.EqualTo(original));
+        Assert.That(original.NeedsPass, Is.True);
+        Assert.That(original.ToneMappingEnabled, Is.True);
+        Assert.That(disabled.SourcePeakNits, Is.EqualTo(original.SourcePeakNits));
+        Assert.That(disabled.GamutRow0, Is.EqualTo(original.GamutRow0));
+    }
+
+    /// <summary>
     ///     <para>验证 <see cref="IVideoRenderEngine" /> 公开了 <see cref="IVideoRenderEngine.RenderOptions" /> 与 <see cref="IVideoRenderEngine.SubmitFrame" /> 契约成员。</para>
     ///     <para>Verifies <see cref="IVideoRenderEngine" /> exposes the <see cref="IVideoRenderEngine.RenderOptions" /> and <see cref="IVideoRenderEngine.SubmitFrame" /> contract members.</para>
     /// </summary>
@@ -839,6 +915,10 @@ public sealed class CoreContractTests
 
     private static VideoFrameDescriptor CreateDescriptor(int width, int height, PixelFormat format) =>
         new(width, height, format, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Bt1886, ColorRange.Limited);
+
+    // 逐分量判断向量是否有限：NaN 与自身的相等比较恒为假，不能把含 NaN 的向量交给 Is.EqualTo 之类的相等约束。
+    private static bool IsFinite(Vector3 value) =>
+        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 
     private static VideoFrameDescriptor[] CreateAllFormatDescriptors(int width, int height) =>
     [

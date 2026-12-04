@@ -637,13 +637,14 @@ public readonly record struct VideoRenderOptions
     ///     <para>
     ///         豁免只针对整体等于 <c>default</c> 的值：只改动其中部分字段的实例（例如仅把 <see cref="ToneMappingEnabled" /> 置为
     ///         <see langword="true" />）不再等于 <c>default</c>，仍按区间校验，并因 <see cref="PeakNits" /> 为 <c>0</c> 被拒绝。
-    ///         全零实例的零值字段在使用期回退为推荐峰值。
+    ///         全零实例的零值字段在使用期回退，见 <see cref="Banned.Video.Core.Utils.ColorPipelineMath.ComputeHdrToneMapParameters" />。
     ///     </para>
     ///     <para>
     ///         The exemption applies only to a value equal to <c>default</c> as a whole: an instance that changes only some of its fields
     ///         (for example, only <see cref="ToneMappingEnabled" /> set to <see langword="true" />) is no longer <c>default</c>, is still
     ///         validated against the ranges, and is rejected because <see cref="PeakNits" /> is <c>0</c>.
-    ///         The zero fields of the all-zero instance are resolved to recommended peaks at use time.
+    ///         The zero fields of the all-zero instance are resolved at use time; see
+    ///         <see cref="Banned.Video.Core.Utils.ColorPipelineMath.ComputeHdrToneMapParameters" />.
     ///     </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">

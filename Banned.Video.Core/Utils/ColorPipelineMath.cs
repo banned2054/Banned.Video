@@ -583,6 +583,70 @@ public static class ColorPipelineMath
     }
 
     /// <summary>
+    ///     <para>按 IEC 61966-2-1 sRGB EOTF 将非线性码值转换为线性光。</para>
+    ///     <para>Converts a non-linear code value into linear light using the IEC 61966-2-1 sRGB EOTF.</para>
+    /// </summary>
+    /// <param name="code">
+    ///     <para>非线性 sRGB 码值；不高于 <c>0.04045</c> 时走线性段（负值沿线性段外推为负），不设上界。</para>
+    ///     <para>Non-linear sRGB code value; values not above <c>0.04045</c> use the linear segment (negatives extrapolate negative) with no upper clamp.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>线性光分量：码值不高于 <c>0.04045</c> 时为 <c>E' / 12.92</c>，否则为 <c>((E' + 0.055) / 1.055)^2.4</c>。</para>
+    ///     <para>Linear-light component: <c>E' / 12.92</c> when the code does not exceed <c>0.04045</c>, otherwise <c>((E' + 0.055) / 1.055)^2.4</c>.</para>
+    /// </returns>
+    public static float SrgbEotf(float code)
+    {
+        double value = code;
+        return (float)(value <= 0.04045 ? value / 12.92 : Math.Pow((value + 0.055) / 1.055, 2.4));
+    }
+
+    /// <summary>
+    ///     <para>按 IEC 61966-2-1 sRGB OETF 将线性光转换为非线性码值。</para>
+    ///     <para>Converts linear light into a non-linear code value using the IEC 61966-2-1 sRGB OETF.</para>
+    /// </summary>
+    /// <param name="linear">
+    ///     <para>线性光分量；不高于 <c>0.0031308</c> 时走线性段（负值沿线性段外推为负），不设上界。</para>
+    ///     <para>Linear-light component; values not above <c>0.0031308</c> use the linear segment (negatives extrapolate negative) with no upper clamp.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>非线性 sRGB 码值：线性光不高于 <c>0.0031308</c> 时为 <c>12.92·L</c>，否则为 <c>1.055·L^(1/2.4) − 0.055</c>。</para>
+    ///     <para>Non-linear sRGB code value: <c>12.92·L</c> when the linear light does not exceed <c>0.0031308</c>, otherwise <c>1.055·L^(1/2.4) − 0.055</c>.</para>
+    /// </returns>
+    public static float SrgbOetf(float linear)
+    {
+        double value = linear;
+        return (float)(value <= 0.0031308 ? 12.92 * value : 1.055 * Math.Pow(value, 1.0 / 2.4) - 0.055);
+    }
+
+    /// <summary>
+    ///     <para>按 ITU-R BT.1886（参考黑电平 <c>0</c>）EOTF 将非线性码值转换为线性光。</para>
+    ///     <para>Converts a non-linear code value into linear light using the ITU-R BT.1886 EOTF with reference black level <c>0</c>.</para>
+    /// </summary>
+    /// <param name="code">
+    ///     <para>非线性码值；负值按 <c>0</c> 处理，不设上界。</para>
+    ///     <para>Non-linear code value; negative values are treated as <c>0</c> with no upper clamp.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>线性光分量 <c>max(E', 0)^2.4</c>。</para>
+    ///     <para>The linear-light component <c>max(E', 0)^2.4</c>.</para>
+    /// </returns>
+    public static float Bt1886Eotf(float code) => (float)Math.Pow(Math.Max(code, 0.0), 2.4);
+
+    /// <summary>
+    ///     <para>按 ITU-R BT.1886（参考黑电平 <c>0</c>）OETF 将线性光转换为非线性码值。</para>
+    ///     <para>Converts linear light into a non-linear code value using the ITU-R BT.1886 OETF with reference black level <c>0</c>.</para>
+    /// </summary>
+    /// <param name="linear">
+    ///     <para>线性光分量；负值按 <c>0</c> 处理，不设上界。</para>
+    ///     <para>Linear-light component; negative values are treated as <c>0</c> with no upper clamp.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>非线性码值 <c>max(L, 0)^(1/2.4)</c>。</para>
+    ///     <para>The non-linear code value <c>max(L, 0)^(1/2.4)</c>.</para>
+    /// </returns>
+    public static float Bt1886Oetf(float linear) => (float)Math.Pow(Math.Max(linear, 0.0), 1.0 / 2.4);
+
+    /// <summary>
     ///     <para>依据 CIE 1931 色度坐标与 D65 白点 <c>(0.3127, 0.3290)</c> 推导源色域线性 RGB 到目标色域线性 RGB 的 3×3 矩阵。</para>
     ///     <para>Derives the 3x3 matrix from source-primaries linear RGB to target-primaries linear RGB from CIE 1931 chromaticities and the D65 white point <c>(0.3127, 0.3290)</c>.</para>
     /// </summary>
@@ -735,6 +799,197 @@ public static class ColorPipelineMath
         else peak = optionPeak;
 
         return Math.Clamp(peak, 100f, 10000f);
+    }
+
+    /// <summary>
+    ///     <para>根据帧描述符与渲染选项预计算 HDR 转 SDR 色调映射阶段参数。</para>
+    ///     <para>Precomputes the HDR-to-SDR tone mapping stage parameters from a frame descriptor and render options.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         PQ / HLG 源的内容峰值取 <see cref="ResolveSourcePeakNits" />；SDR 源的参考白与目标峰值一一对应，
+    ///         取 <see cref="VideoRenderOptions.TargetNits" />，仅跨色域或传输函数时灰阶不会被滚降改变。
+    ///         HLG OOTF 的参考显示峰值与内容峰值独立解析：覆盖开关开启时取 <see cref="VideoRenderOptions.PeakNits" />，
+    ///         否则取帧内大于 <c>0</c> 的母版最大亮度，均缺失时回退到 <see cref="VideoRenderOptions.PeakNits" />，不读取 MaxCLL；系统伽马只由它计算。
+    ///         全零实例 <c>default</c> 的各字段均表示未设置，在使用期等价于
+    ///         <c>new VideoRenderOptions { ScalingFilter = ScalingFilter.Bilinear }</c>：PQ / HLG 源启用 BT.2390 滚降并按 <c>1000 -> 203</c> nits、sRGB 目标处理，
+    ///         BT.709 + sRGB 源仍为直通。绕过校验的非法输入若峰值为非正，同样按未设置分别回退到 <c>1000</c> 与 <c>203</c> nits。
+    ///         源与目标的色域及传输函数完全一致时 <see cref="HdrToneMapParameters.NeedsPass" /> 为 <see langword="false" />。
+    ///         计算为纯值类型且零堆分配，可在每帧渲染热路径调用。
+    ///     </para>
+    ///     <para>
+    ///         PQ / HLG sources take their content peak from <see cref="ResolveSourcePeakNits" />; SDR sources map reference white one-to-one onto
+    ///         <see cref="VideoRenderOptions.TargetNits" />, so a primaries- or transfer-only conversion never alters the gray ramp through roll-off.
+    ///         The HLG OOTF reference display peak is resolved independently of the content peak: <see cref="VideoRenderOptions.PeakNits" /> when the override switch is on,
+    ///         otherwise the positive mastering maximum luminance from the frame, falling back to <see cref="VideoRenderOptions.PeakNits" />; MaxCLL is never read,
+    ///         and the system gamma is derived from it alone. Every field of the all-zero <c>default</c> instance means unset, which at use time is equivalent to
+    ///         <c>new VideoRenderOptions { ScalingFilter = ScalingFilter.Bilinear }</c>: PQ / HLG sources get the BT.2390 roll-off at <c>1000 -> 203</c> nits
+    ///         with an sRGB target, while BT.709 + sRGB sources stay pass-through. An invalid input that bypasses validation and carries a non-positive
+    ///         peak likewise counts as unset and falls back to <c>1000</c> and <c>203</c> nits respectively.
+    ///         <see cref="HdrToneMapParameters.NeedsPass" /> is <see langword="false" /> when source and target share the same primaries and transfer function.
+    ///         The computation is pure value-type arithmetic with zero heap allocation and is safe to call on the per-frame rendering hot path.
+    ///     </para>
+    /// </remarks>
+    /// <param name="frame">
+    ///     <para>提供传输函数、色域与 HDR 元数据的帧描述符。</para>
+    ///     <para>Frame descriptor supplying the transfer function, primaries, and HDR metadata.</para>
+    /// </param>
+    /// <param name="options">
+    ///     <para>提供峰值亮度、目标传输函数与色调映射开关的渲染选项。</para>
+    ///     <para>Render options supplying the peak luminance, target transfer function, and tone mapping switch.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>色调映射阶段参数；源与目标黑电平均为 <c>0</c>，色域矩阵把源色域线性 RGB 映射到 BT.709。</para>
+    ///     <para>The tone mapping stage parameters; both black levels are <c>0</c> and the gamut matrix maps source-primaries linear RGB to BT.709.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>帧描述符或渲染选项未通过各自的 <c>Validate</c> 校验。</para>
+    ///     <para>The frame descriptor or the render options fail their respective <c>Validate</c> checks.</para>
+    /// </exception>
+    public static HdrToneMapParameters ComputeHdrToneMapParameters(VideoFrameDescriptor frame, VideoRenderOptions options)
+    {
+        frame.Validate();
+        options.Validate();
+
+        // 全零实例的各字段一律表示"未设置"，使用期取推荐默认值：等价于只保留 Bilinear 缩放的推荐选项，
+        // 因此 PQ / HLG 源启用 BT.2390 且为 1000 -> 203 nits，BT.709 + sRGB 源仍为直通。
+        if (options == default)
+            options = new VideoRenderOptions { ScalingFilter = ScalingFilter.Bilinear };
+
+        // 绕过 Validate 的非法输入以非正峰值表示未设置：回退到推荐值，避免后续按目标峰值归一化时除零。
+        float targetPeakNits = options.TargetNits > 0f ? options.TargetNits : VideoRenderOptions.Default.TargetNits;
+
+        // SDR 源的参考白与目标峰值一一对应，仅跨色域或传输函数时灰阶不因 PeakNits 被滚降改变。
+        bool isHdrSource = frame.TransferFunction is TransferFunction.Pq or TransferFunction.Hlg;
+        float sourcePeakNits = isHdrSource ? ResolveSourcePeakNits(frame, options) : targetPeakNits;
+        float hlgReferencePeakNits = ResolveHlgReferencePeakNits(frame.HdrMetadata, options);
+        float hlgSystemGamma = frame.TransferFunction == TransferFunction.Hlg ? HlgSystemGamma(hlgReferencePeakNits) : 1f;
+
+        bool needsPass = frame.TransferFunction != options.TargetTransfer ||
+                         frame.ColorPrimaries != ColorPrimaries.Bt709;
+
+        (Vector3 row0, Vector3 row1, Vector3 row2) = ComputeGamutMatrix(frame.ColorPrimaries, ColorPrimaries.Bt709);
+
+        return new HdrToneMapParameters(needsPass,
+                                        frame.TransferFunction,
+                                        options.TargetTransfer,
+                                        sourcePeakNits,
+                                        targetPeakNits,
+                                        0f,
+                                        0f,
+                                        hlgSystemGamma,
+                                        options.ToneMappingEnabled,
+                                        row0,
+                                        row1,
+                                        row2,
+                                        hlgReferencePeakNits);
+    }
+
+    // HLG OOTF 的参考显示峰值与内容峰值相互独立：覆盖开关优先，其次取母版最大亮度，均缺失时回退 PeakNits；不读取 MaxCLL。
+    private static float ResolveHlgReferencePeakNits(HdrMetadata metadata, VideoRenderOptions options)
+    {
+        float optionPeak = options.PeakNits > 0f ? options.PeakNits : VideoRenderOptions.Default.PeakNits;
+        float peak = !options.OverrideContentPeakNits && metadata.MasteringDisplayMaxLuminance > 0f
+            ? metadata.MasteringDisplayMaxLuminance
+            : optionPeak;
+
+        return Math.Clamp(peak, 100f, 10000f);
+    }
+
+    /// <summary>
+    ///     <para>对源色域的绝对线性 RGB 亮度（nits）应用保色相 maxRGB 色调映射，跨色域时再做色域矩阵与保亮度去饱和，得到 BT.709 归一化线性 RGB。</para>
+    ///     <para>Applies hue-preserving maxRGB tone mapping to source-primaries absolute linear RGB in nits, followed by the gamut matrix and luminance-preserving desaturation only when crossing gamuts, yielding normalized BT.709 linear RGB.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         取三通道最大值 M 经 BT.2390 EETF（<see cref="HdrToneMapParameters.ToneMappingEnabled" /> 为 <see langword="false" /> 时保持 M 不变）
+    ///         得到输出亮度后，按同一比例缩放三个通道并除以目标峰值。源与目标原色相同（色域矩阵为精确单位矩阵）时不做任何色域类去饱和：
+    ///         关闭滚降即按目标峰值归一化后逐通道硬裁切到 <c>[0, 1]</c>，开启滚降时 maxRGB 等比缩放的结果本身已落在 <c>[0, 1]</c>。
+    ///         跨色域时随后乘色域矩阵并做保亮度去饱和。输入负分量按 <c>0</c> 处理，三通道最大值不大于 <c>1e-6</c> 时输出黑色。
+    ///     </para>
+    ///     <para>
+    ///         The maximum channel M is mapped through the BT.2390 EETF (kept unchanged when <see cref="HdrToneMapParameters.ToneMappingEnabled" /> is <see langword="false" />);
+    ///         all three channels are scaled by the same ratio and divided by the target peak. When source and target share the same primaries
+    ///         (the gamut matrix is an exact identity) no gamut-style desaturation is applied: with roll-off disabled each channel is hard-clipped
+    ///         into <c>[0, 1]</c> after normalization by the target peak, and with roll-off enabled the maxRGB-proportional result already lies within <c>[0, 1]</c>.
+    ///         Across gamuts the gamut matrix and luminance-preserving desaturation follow. Negative inputs are treated as <c>0</c>,
+    ///         and black is returned when the maximum channel does not exceed <c>1e-6</c>.
+    ///     </para>
+    /// </remarks>
+    /// <param name="linearRgbNits">
+    ///     <para>源色域的绝对线性 RGB 亮度（nits）。</para>
+    ///     <para>Absolute linear RGB luminance in nits in the source primaries.</para>
+    /// </param>
+    /// <param name="parameters">
+    ///     <para>由 <see cref="ComputeHdrToneMapParameters" /> 预计算的阶段参数。</para>
+    ///     <para>Stage parameters precomputed by <see cref="ComputeHdrToneMapParameters" />.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>BT.709 归一化线性 RGB，全部分量位于 <c>[0, 1]</c>。</para>
+    ///     <para>Normalized BT.709 linear RGB with every component in <c>[0, 1]</c>.</para>
+    /// </returns>
+    public static Vector3 ApplyHdrToneMap(Vector3 linearRgbNits, in HdrToneMapParameters parameters)
+    {
+        Vector3 clamped = Vector3.Max(linearRgbNits, Vector3.Zero);
+        float peak = MathF.Max(clamped.X, MathF.Max(clamped.Y, clamped.Z));
+        if (peak <= 1e-6f) return Vector3.Zero;
+
+        float mappedPeak = parameters.ToneMappingEnabled
+            ? ApplyBt2390ToneMap(peak, parameters.SourcePeakNits, parameters.TargetPeakNits, parameters.SourceMinNits, parameters.TargetMinNits)
+            : peak;
+
+        // 三通道按同一比例缩放后再除以目标峰值归一化，缩放系数对暗部与高光一致。
+        Vector3 normalized = clamped * (mappedPeak / (peak * parameters.TargetPeakNits));
+
+        // 源与目标原色相同（色域矩阵为精确单位矩阵）时不做色域类去饱和：关闭滚降即逐通道硬裁切，开启滚降时 maxRGB 等比缩放的结果已落在 [0, 1]。
+        if (parameters.GamutRow0 == Vector3.UnitX && parameters.GamutRow1 == Vector3.UnitY && parameters.GamutRow2 == Vector3.UnitZ)
+            return Vector3.Clamp(normalized, Vector3.Zero, Vector3.One);
+
+        Vector3 inTargetGamut = new(Vector3.Dot(parameters.GamutRow0, normalized),
+                                    Vector3.Dot(parameters.GamutRow1, normalized),
+                                    Vector3.Dot(parameters.GamutRow2, normalized));
+
+        return ApplyLuminancePreservingDesaturation(inTargetGamut);
+    }
+
+    /// <summary>
+    ///     <para>对源色域的非线性 R'G'B' 执行完整的 HDR 转 SDR 参考管线：逆传输函数、色调映射、色域映射与目标 OETF。</para>
+    ///     <para>Runs the complete HDR-to-SDR reference pipeline on source-primaries non-linear R'G'B': inverse transfer function, tone mapping, gamut mapping, and target OETF.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         PQ 源经 PQ EOTF、HLG 源经逆 OETF 与 OOTF（显示峰值取 <see cref="HdrToneMapParameters.HlgReferencePeakNits" />）、
+    ///         SDR 源按目标峰值缩放后得到绝对线性亮度，随后交给 <see cref="ApplyHdrToneMap" />，最后按目标传输函数编码；
+    ///         该函数是 GPU 色调映射着色器的逐项 CPU 参考实现。
+    ///     </para>
+    ///     <para>
+    ///         PQ sources are decoded by the PQ EOTF, HLG sources by the inverse OETF followed by the OOTF (display peak taken from
+    ///         <see cref="HdrToneMapParameters.HlgReferencePeakNits" />), and SDR sources by scaling with the target peak into absolute linear luminance;
+    ///         <see cref="ApplyHdrToneMap" /> follows and the result is encoded with the target transfer function.
+    ///         This function is the per-step CPU reference for the GPU tone mapping shader.
+    ///     </para>
+    /// </remarks>
+    /// <param name="sourceNonLinearRgb">
+    ///     <para>按源传输函数与源色域编码的非线性 R'G'B'，允许略超 <c>[0, 1]</c>。</para>
+    ///     <para>Non-linear R'G'B' encoded with the source transfer function in the source primaries; slightly exceeding <c>[0, 1]</c> is permitted.</para>
+    /// </param>
+    /// <param name="parameters">
+    ///     <para>由 <see cref="ComputeHdrToneMapParameters" /> 预计算的阶段参数。</para>
+    ///     <para>Stage parameters precomputed by <see cref="ComputeHdrToneMapParameters" />.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>按目标传输函数编码的 BT.709 非线性 RGB，全部分量位于 <c>[0, 1]</c>。</para>
+    ///     <para>BT.709 non-linear RGB encoded with the target transfer function, with every component in <c>[0, 1]</c>.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><see cref="HdrToneMapParameters.SourceTransfer" /> 或 <see cref="HdrToneMapParameters.TargetTransfer" /> 不是已定义的有效枚举值。</para>
+    ///     <para><see cref="HdrToneMapParameters.SourceTransfer" /> or <see cref="HdrToneMapParameters.TargetTransfer" /> is not a defined valid enumeration value.</para>
+    /// </exception>
+    public static Vector3 TransformHdrToSdr(Vector3 sourceNonLinearRgb, in HdrToneMapParameters parameters)
+    {
+        Vector3 linearNits = DecodeToLinearNits(sourceNonLinearRgb, in parameters);
+        Vector3 linear709 = ApplyHdrToneMap(linearNits, in parameters);
+        return EncodeTargetTransfer(linear709, parameters.TargetTransfer);
     }
 
     /// <summary>
@@ -1010,4 +1265,39 @@ public static class ColorPipelineMath
             throw new ArgumentOutOfRangeException(paramName, value, "Value must be finite and non-negative.");
     }
 
+    private static Vector3 DecodeToLinearNits(Vector3 sourceNonLinearRgb, in HdrToneMapParameters parameters)
+    {
+        float r = sourceNonLinearRgb.X;
+        float g = sourceNonLinearRgb.Y;
+        float b = sourceNonLinearRgb.Z;
+
+        switch (parameters.SourceTransfer)
+        {
+            // SDR 参考白（线性 1.0）与目标峰值一一对应，只做色域与传输函数转换而不改变灰阶。
+            case TransferFunction.Srgb:
+                return new Vector3(SrgbEotf(r), SrgbEotf(g), SrgbEotf(b)) * parameters.TargetPeakNits;
+            case TransferFunction.Bt1886:
+                return new Vector3(Bt1886Eotf(r), Bt1886Eotf(g), Bt1886Eotf(b)) * parameters.TargetPeakNits;
+            case TransferFunction.Pq:
+                return new Vector3(PqEotf(r), PqEotf(g), PqEotf(b));
+            case TransferFunction.Hlg:
+                return HlgOotf(new Vector3(HlgInverseOetf(r), HlgInverseOetf(g), HlgInverseOetf(b)), parameters.HlgReferencePeakNits);
+            default:
+                throw new ArgumentOutOfRangeException(nameof(parameters), parameters.SourceTransfer, "Undefined source transfer function.");
+        }
+    }
+
+    private static Vector3 EncodeTargetTransfer(Vector3 linearRgb, TransferFunction targetTransfer)
+    {
+        float r = linearRgb.X;
+        float g = linearRgb.Y;
+        float b = linearRgb.Z;
+
+        return targetTransfer switch
+        {
+            TransferFunction.Srgb   => new Vector3(SrgbOetf(r), SrgbOetf(g), SrgbOetf(b)),
+            TransferFunction.Bt1886 => new Vector3(Bt1886Oetf(r), Bt1886Oetf(g), Bt1886Oetf(b)),
+            _                       => throw new ArgumentOutOfRangeException(nameof(targetTransfer), targetTransfer, "Target transfer must be sRGB or BT.1886."),
+        };
+    }
 }
