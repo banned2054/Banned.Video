@@ -21,6 +21,18 @@ namespace Banned.Video.Core.Utils;
 ///         Every method writes only into the caller-provided <see cref="Span{T}" />, allocates nothing,
 ///         and never participates in the GPU hot path.
 ///     </para>
+///     <para>
+///         YUV 测试帧生成器（<see cref="GenerateSmpteBars" />、<see cref="GeneratePqStepChart" /> 与 <see cref="GenerateHlgTestChart" />）
+///         采用同一分区布局：顶区占 75% 高度、底区占 25% 高度，各自再从左到右等分为若干竖条；行尾对齐填充字节保持不变。
+///         两个 HDR 测试图要求帧尺寸足以让每个阶梯/灰阶与色块至少占 1 列、底区至少占 1 行，否则拒绝生成而不丢弃任何条带。
+///     </para>
+///     <para>
+///         The YUV test-frame generators (<see cref="GenerateSmpteBars" />, <see cref="GeneratePqStepChart" />, and
+///         <see cref="GenerateHlgTestChart" />) share one banded layout: the top region occupies 75% of the height and
+///         the bottom region the remaining 25%, each split left to right into equal vertical bands; trailing row padding bytes are left untouched.
+///         The two HDR test charts require a frame large enough for every step and color patch to occupy at least one column and for the bottom
+///         region to occupy at least one row; smaller frames are rejected instead of dropping any band.
+///     </para>
 /// </remarks>
 public static class SyntheticTestBench
 {
@@ -585,12 +597,12 @@ public static class SyntheticTestBench
     /// <remarks>
     ///     <para>
     ///         顶区高度恒为偶数，使 2x2 亮度块在垂直方向不跨越顶区与底区的边界，
-    ///         <see cref="GenerateSmpteBars" />、<c>GeneratePqStepChart</c> 与 <c>GenerateHlgTestChart</c> 共用该划分。
+    ///         <see cref="GenerateSmpteBars" />、<see cref="GeneratePqStepChart" /> 与 <see cref="GenerateHlgTestChart" /> 共用该划分。
     ///         高度不小于 4 时顶区与底区各至少占 1 行；高度为 2 时底区没有行可写。
     ///     </para>
     ///     <para>
     ///         The top region height is always even so a 2x2 luma block never straddles the top and bottom regions;
-    ///         <see cref="GenerateSmpteBars" />, <c>GeneratePqStepChart</c>, and <c>GenerateHlgTestChart</c> share this split.
+    ///         <see cref="GenerateSmpteBars" />, <see cref="GeneratePqStepChart" />, and <see cref="GenerateHlgTestChart" /> share this split.
     ///         At a height of 4 or more both regions occupy at least one row; at a height of 2 no row is left for the bottom region.
     ///     </para>
     /// </remarks>
@@ -620,11 +632,11 @@ public static class SyntheticTestBench
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         划分与 <c>GeneratePqStepChart</c> 写入每个像素时使用的公式一致；
+    ///         划分与 <see cref="GeneratePqStepChart" /> 写入每个像素时使用的公式一致；
     ///         阶数不能整除宽度时各阶宽度相差不超过 1 像素，可用于定位截屏采样点。
     ///     </para>
     ///     <para>
-    ///         The split matches the formula <c>GeneratePqStepChart</c> applies to every pixel;
+    ///         The split matches the formula <see cref="GeneratePqStepChart" /> applies to every pixel;
     ///         when the step count does not divide the width, step widths differ by at most one pixel. Use it to locate screenshot sample points.
     ///     </para>
     /// </remarks>
@@ -655,8 +667,8 @@ public static class SyntheticTestBench
     ///     <para>Returns the gray step index (0..<see cref="HlgStepCount" />-1) of the HLG test chart that contains column <paramref name="x" />.</para>
     /// </summary>
     /// <remarks>
-    ///     <para>划分与 <c>GenerateHlgTestChart</c> 写入每个像素时使用的公式一致；可用于定位截屏采样点。</para>
-    ///     <para>The split matches the formula <c>GenerateHlgTestChart</c> applies to every pixel. Use it to locate screenshot sample points.</para>
+    ///     <para>划分与 <see cref="GenerateHlgTestChart" /> 写入每个像素时使用的公式一致；可用于定位截屏采样点。</para>
+    ///     <para>The split matches the formula <see cref="GenerateHlgTestChart" /> applies to every pixel. Use it to locate screenshot sample points.</para>
     /// </remarks>
     /// <param name="x">
     ///     <para>像素列索引，从 0 开始。</para>
@@ -747,8 +759,8 @@ public static class SyntheticTestBench
     ///     <para>Frame height in pixels, 720 by default.</para>
     /// </param>
     /// <returns>
-    ///     <para>与 <c>GeneratePqStepChart</c> 内容自洽的帧描述符。</para>
-    ///     <para>A frame descriptor consistent with the content produced by <c>GeneratePqStepChart</c>.</para>
+    ///     <para>与 <see cref="GeneratePqStepChart" /> 内容自洽的帧描述符。</para>
+    ///     <para>A frame descriptor consistent with the content produced by <see cref="GeneratePqStepChart" />.</para>
     /// </returns>
     public static VideoFrameDescriptor CreatePqStepChartDescriptor(PixelFormat pixelFormat, int width = 1280, int height = 720) =>
         new(width, height, pixelFormat, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited,
@@ -780,8 +792,8 @@ public static class SyntheticTestBench
     ///     <para>Frame height in pixels, 720 by default.</para>
     /// </param>
     /// <returns>
-    ///     <para>与 <c>GenerateHlgTestChart</c> 内容自洽的帧描述符。</para>
-    ///     <para>A frame descriptor consistent with the content produced by <c>GenerateHlgTestChart</c>.</para>
+    ///     <para>与 <see cref="GenerateHlgTestChart" /> 内容自洽的帧描述符。</para>
+    ///     <para>A frame descriptor consistent with the content produced by <see cref="GenerateHlgTestChart" />.</para>
     /// </returns>
     public static VideoFrameDescriptor CreateHlgTestChartDescriptor(PixelFormat pixelFormat, int width = 1280, int height = 720) =>
         new(width, height, pixelFormat, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Hlg, ColorRange.Limited);
@@ -835,95 +847,238 @@ public static class SyntheticTestBench
         ValidatePlaneBuffers(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
 
         const int rampCount = 4;
-        int       bitDepth  = descriptor.BitDepth;
-        bool      is10Bit   = bitDepth == 10;
 
-        Span<ushort> barYStorage  = stackalloc ushort[SmpteBarCount];
-        Span<ushort> barCb        = stackalloc ushort[SmpteBarCount];
-        Span<ushort> barCr        = stackalloc ushort[SmpteBarCount];
-        Span<ushort> rampYStorage = stackalloc ushort[rampCount];
-        Span<ushort> rampCb       = stackalloc ushort[rampCount];
-        Span<ushort> rampCr       = stackalloc ushort[rampCount];
+        Span<ushort> barY  = stackalloc ushort[SmpteBarCount];
+        Span<ushort> barCb = stackalloc ushort[SmpteBarCount];
+        Span<ushort> barCr = stackalloc ushort[SmpteBarCount];
+        Span<ushort> rampY  = stackalloc ushort[rampCount];
+        Span<ushort> rampCb = stackalloc ushort[rampCount];
+        Span<ushort> rampCr = stackalloc ushort[rampCount];
 
         for (int i = 0; i < SmpteBarCount; i++)
-        {
-            Vector3 rgb = GetSmpteBarRgb(i);
-            (ushort yCode, ushort cbCode, ushort crCode) =
-                ColorPipelineMath.RgbToYuvCode(rgb.X, rgb.Y, rgb.Z, descriptor.ColorMatrix, descriptor.ColorRange, bitDepth);
-
-            barYStorage[i] = is10Bit ? ColorPipelineMath.Encode10BitStorage(yCode, descriptor.PixelFormat) : yCode;
-            barCb[i]       = cbCode;
-            barCr[i]       = crCode;
-        }
+            (barY[i], barCb[i], barCr[i]) = EncodeNonLinearRgb(descriptor, GetSmpteBarRgb(i));
 
         for (int i = 0; i < rampCount; i++)
-        {
-            Vector3 rgb = GetSmpteRampRgb(i);
-            (ushort yCode, ushort cbCode, ushort crCode) =
-                ColorPipelineMath.RgbToYuvCode(rgb.X, rgb.Y, rgb.Z, descriptor.ColorMatrix, descriptor.ColorRange, bitDepth);
+            (rampY[i], rampCb[i], rampCr[i]) = EncodeNonLinearRgb(descriptor, GetSmpteRampRgb(i));
 
-            rampYStorage[i] = is10Bit ? ColorPipelineMath.Encode10BitStorage(yCode, descriptor.PixelFormat) : yCode;
-            rampCb[i]       = cbCode;
-            rampCr[i]       = crCode;
+        WriteBandedYuvFrame(descriptor, plane0, stride0, plane1, stride1, plane2, stride2,
+                            barY, barCb, barCr, rampY, rampCb, rampCr);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         在调用方提供的平面缓冲区中生成 PQ 阶梯 YUV 测试帧（零堆分配）：
+    ///         顶区为 14 阶中性灰 PQ 亮度阶梯（0–10000 nits），底区为 7 个 1000 nits 的高饱和色块。
+    ///     </para>
+    ///     <para>
+    ///         Generates a PQ step chart YUV test frame into caller-provided plane buffers without heap allocations:
+    ///         a 14-step neutral gray PQ luminance ramp (0–10000 nits) on top and seven highly saturated 1000-nit color patches at the bottom.
+    ///     </para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         顶区从左到右依次为 <see cref="PqStepLuminances" /> 列出的 14 阶亮度，经 <see cref="ColorPipelineMath.PqOetf(float)" />
+    ///         编码为三通道相等的 R'G'B'；底区 7 个色块依次为白、黄、青、绿、品红、红、蓝，各激活通道为 <see cref="PqColorPatchNits" />。
+    ///         非线性 R'G'B' 随后按 <paramref name="descriptor" /> 的色彩矩阵、量化范围与位深编码为 Y'CbCr。
+    ///         帧内容按 PQ 编码，描述符需声明 <see cref="TransferFunction.Pq" /> 才与内容自洽，推荐直接使用
+    ///         <see cref="CreatePqStepChartDescriptor" />；像素到阶梯的归属可用 <see cref="GetPqStepIndex" /> 反查。
+    ///     </para>
+    ///     <para>
+    ///         The top region lists the 14 luminance steps of <see cref="PqStepLuminances" /> from left to right, each encoded by
+    ///         <see cref="ColorPipelineMath.PqOetf(float)" /> into equal R'G'B' components; the bottom region holds white, yellow, cyan,
+    ///         green, magenta, red, and blue patches whose active channels sit at <see cref="PqColorPatchNits" />.
+    ///         The non-linear R'G'B' values are then encoded to Y'CbCr with the color matrix, quantized range, and bit depth of
+    ///         <paramref name="descriptor" />. The content is PQ-encoded, so the descriptor must declare
+    ///         <see cref="TransferFunction.Pq" /> to be consistent with it; <see cref="CreatePqStepChartDescriptor" /> is the
+    ///         recommended shortcut, and <see cref="GetPqStepIndex" /> resolves the step that owns a pixel.
+    ///     </para>
+    ///     <para>
+    ///         帧宽度必须不小于 <see cref="PqStepCount" />（14）像素，高度必须不小于 4 像素：前者保证 14 阶阶梯与底区 7 个色块每个至少占 1 列，
+    ///         后者保证顶区与底区各至少占 1 行（高度为 2 时整帧都是顶区，底区色块没有行可写）。不满足时拒绝生成，不会静默丢弃任何阶梯或色块。
+    ///     </para>
+    ///     <para>
+    ///         The frame width must be at least <see cref="PqStepCount" /> (14) pixels and the height at least 4 pixels: the former guarantees
+    ///         every one of the 14 steps and the 7 bottom color patches occupies at least one column, the latter that the top and bottom regions
+    ///         each occupy at least one row (at a height of 2 the whole frame is the top region and no row remains for the bottom patches).
+    ///         Smaller frames are rejected; no step or color patch is ever dropped silently.
+    ///     </para>
+    /// </remarks>
+    /// <param name="descriptor">
+    ///     <para>目标帧尺寸、像素格式、色彩矩阵与范围描述。</para>
+    ///     <para>Target frame dimensions, pixel format, color matrix, and color range descriptor.</para>
+    /// </param>
+    /// <param name="plane0">
+    ///     <para>平面 0（亮度 Y）输出缓冲区。</para>
+    ///     <para>Plane 0 (luma Y) destination buffer.</para>
+    /// </param>
+    /// <param name="stride0">
+    ///     <para>平面 0 的行步长（字节），允许大于有效行宽；行尾对齐填充字节不会被修改。</para>
+    ///     <para>Plane 0 row stride in bytes; may exceed active row bytes without modifying trailing padding bytes.</para>
+    /// </param>
+    /// <param name="plane1">
+    ///     <para>平面 1（U 平面或交错 UV 平面）输出缓冲区。</para>
+    ///     <para>Plane 1 (U plane or interleaved UV plane) destination buffer.</para>
+    /// </param>
+    /// <param name="stride1">
+    ///     <para>平面 1 的行步长（字节），行尾对齐填充字节不会被修改。</para>
+    ///     <para>Plane 1 row stride in bytes; trailing padding bytes are never modified.</para>
+    /// </param>
+    /// <param name="plane2">
+    ///     <para>平面 2（V 平面）输出缓冲区；2 平面格式可保持默认值。</para>
+    ///     <para>Plane 2 (V plane) destination buffer; may remain default for two-plane formats.</para>
+    /// </param>
+    /// <param name="stride2">
+    ///     <para>平面 2 的行步长（字节）；2 平面格式可保持为 0。</para>
+    ///     <para>Plane 2 row stride in bytes; may remain 0 for two-plane formats.</para>
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>帧描述符无效，任一有效平面的行步长小于其有效行字节数，或帧宽度小于 <see cref="PqStepCount" />、高度小于 4 而无法让每个阶梯与色块至少占 1 列、底区至少占 1 行。</para>
+    ///     <para>The descriptor is invalid, any active plane stride is smaller than its active row byte count, or the frame width is below <see cref="PqStepCount" /> or the height below 4 so that every step and color patch cannot occupy at least one column and the bottom region at least one row.</para>
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    ///     <para>任一有效平面的目标缓冲区容量不足。</para>
+    ///     <para>Any active plane destination buffer is too small.</para>
+    /// </exception>
+    public static void GeneratePqStepChart(
+        VideoFrameDescriptor descriptor,
+        Span<byte> plane0, int stride0,
+        Span<byte> plane1, int stride1,
+        Span<byte> plane2 = default, int stride2 = 0)
+    {
+        ValidatePlaneBuffers(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
+        ValidateHdrChartSize(descriptor.Width, descriptor.Height, PqStepCount, "PQ step chart");
+
+        Span<ushort> stepY   = stackalloc ushort[PqStepCount];
+        Span<ushort> stepCb  = stackalloc ushort[PqStepCount];
+        Span<ushort> stepCr  = stackalloc ushort[PqStepCount];
+        Span<ushort> patchY  = stackalloc ushort[HdrColorPatchCount];
+        Span<ushort> patchCb = stackalloc ushort[HdrColorPatchCount];
+        Span<ushort> patchCr = stackalloc ushort[HdrColorPatchCount];
+
+        ReadOnlySpan<float> luminances = PqStepLuminances;
+        for (int i = 0; i < PqStepCount; i++)
+        {
+            float pqCode = ColorPipelineMath.PqOetf(luminances[i]);
+            (stepY[i], stepCb[i], stepCr[i]) = EncodeNonLinearRgb(descriptor, new Vector3(pqCode, pqCode, pqCode));
         }
 
-        int width     = descriptor.Width;
-        int height    = descriptor.Height;
-        int topHeight = height == 2 ? 2 : (height * 3 / 4) & ~1;
-        int rowBytes0 = descriptor.GetPlaneRowBytes(0);
-
-        for (int y = 0; y < height; y++)
+        for (int i = 0; i < HdrColorPatchCount; i++)
         {
-            bool                 isTop     = y < topHeight;
-            int                  divisions = isTop ? SmpteBarCount : rampCount;
-            ReadOnlySpan<ushort> yTable    = isTop ? barYStorage : rampYStorage;
-            Span<byte>           row       = plane0.Slice(y * stride0, rowBytes0);
-
-            if (is10Bit)
-            {
-                for (int x = 0; x < width; x++)
-                {
-                    int idx = (int)((long)x * divisions / width);
-                    BinaryPrimitives.WriteUInt16LittleEndian(row.Slice(x * 2, 2), yTable[idx]);
-                }
-            }
-            else
-            {
-                for (int x = 0; x < width; x++)
-                {
-                    int idx = (int)((long)x * divisions / width);
-                    row[x] = (byte)yTable[idx];
-                }
-            }
+            Vector3 nits = GetPqColorPatchLinearNits(i);
+            (patchY[i], patchCb[i], patchCr[i]) = EncodeNonLinearRgb(
+                descriptor, new Vector3(ColorPipelineMath.PqOetf(nits.X), ColorPipelineMath.PqOetf(nits.Y), ColorPipelineMath.PqOetf(nits.Z)));
         }
 
-        int chromaWidth     = descriptor.ChromaWidth;
-        int chromaHeight    = descriptor.ChromaHeight;
-        int topChromaHeight = topHeight / 2;
-        int rowBytes1       = descriptor.GetPlaneRowBytes(1);
-        int rowBytes2       = descriptor.PlaneCount == 3 ? descriptor.GetPlaneRowBytes(2) : 0;
+        WriteBandedYuvFrame(descriptor, plane0, stride0, plane1, stride1, plane2, stride2,
+                            stepY, stepCb, stepCr, patchY, patchCb, patchCr);
+    }
 
-        // 顶区高度为偶数，2x2 亮度块在垂直方向总处于同一区域，4 像素均值化简为水平相邻 2 像素的均值。
-        for (int cy = 0; cy < chromaHeight; cy++)
+    /// <summary>
+    ///     <para>
+    ///         在调用方提供的平面缓冲区中生成 HLG 测试 YUV 测试帧（零堆分配）：
+    ///         顶区为 10 阶场景线性光灰阶，底区为 7 个场景线性光幅度 0.75 的 BT.2020 彩条。
+    ///     </para>
+    ///     <para>
+    ///         Generates an HLG test YUV test frame into caller-provided plane buffers without heap allocations:
+    ///         a 10-step scene-linear gray ramp on top and seven BT.2020 color bars at 0.75 scene-linear amplitude at the bottom.
+    ///     </para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         顶区从左到右依次为 <see cref="HlgStepSceneLinear" /> 列出的 10 阶场景线性光，经 <see cref="ColorPipelineMath.HlgOetf(float)" />
+    ///         编码为三通道相等的信号；底区 7 个彩条依次为白、黄、青、绿、品红、红、蓝，各激活通道为 <see cref="HlgColorPatchAmplitude" />。
+    ///         HLG 信号随后按 <paramref name="descriptor" /> 的色彩矩阵、量化范围与位深编码为 Y'CbCr。
+    ///         帧内容按 HLG 编码，描述符需声明 <see cref="TransferFunction.Hlg" /> 才与内容自洽，推荐直接使用
+    ///         <see cref="CreateHlgTestChartDescriptor" />；像素到灰阶的归属可用 <see cref="GetHlgStepIndex" /> 反查。
+    ///     </para>
+    ///     <para>
+    ///         The top region lists the 10 scene-linear steps of <see cref="HlgStepSceneLinear" /> from left to right, each encoded by
+    ///         <see cref="ColorPipelineMath.HlgOetf(float)" /> into a three-channel-equal signal; the bottom region holds white, yellow,
+    ///         cyan, green, magenta, red, and blue bars whose active channels sit at <see cref="HlgColorPatchAmplitude" />.
+    ///         The HLG signals are then encoded to Y'CbCr with the color matrix, quantized range, and bit depth of
+    ///         <paramref name="descriptor" />. The content is HLG-encoded, so the descriptor must declare
+    ///         <see cref="TransferFunction.Hlg" /> to be consistent with it; <see cref="CreateHlgTestChartDescriptor" /> is the
+    ///         recommended shortcut, and <see cref="GetHlgStepIndex" /> resolves the step that owns a pixel.
+    ///     </para>
+    ///     <para>
+    ///         帧宽度必须不小于 <see cref="HlgStepCount" />（10）像素，高度必须不小于 4 像素：前者同时覆盖 10 阶灰阶与底区 7 个彩条（每个至少占 1 列），
+    ///         后者保证顶区与底区各至少占 1 行（高度为 2 时整帧都是顶区，底区彩条没有行可写）。不满足时拒绝生成，不会静默丢弃任何灰阶或彩条。
+    ///     </para>
+    ///     <para>
+    ///         The frame width must be at least <see cref="HlgStepCount" /> (10) pixels and the height at least 4 pixels: the former covers both
+    ///         the 10 gray steps and the 7 bottom color bars (each occupying at least one column), the latter guarantees the top and bottom regions
+    ///         each occupy at least one row (at a height of 2 the whole frame is the top region and no row remains for the bottom bars).
+    ///         Smaller frames are rejected; no step or color bar is ever dropped silently.
+    ///     </para>
+    /// </remarks>
+    /// <param name="descriptor">
+    ///     <para>目标帧尺寸、像素格式、色彩矩阵与范围描述。</para>
+    ///     <para>Target frame dimensions, pixel format, color matrix, and color range descriptor.</para>
+    /// </param>
+    /// <param name="plane0">
+    ///     <para>平面 0（亮度 Y）输出缓冲区。</para>
+    ///     <para>Plane 0 (luma Y) destination buffer.</para>
+    /// </param>
+    /// <param name="stride0">
+    ///     <para>平面 0 的行步长（字节），允许大于有效行宽；行尾对齐填充字节不会被修改。</para>
+    ///     <para>Plane 0 row stride in bytes; may exceed active row bytes without modifying trailing padding bytes.</para>
+    /// </param>
+    /// <param name="plane1">
+    ///     <para>平面 1（U 平面或交错 UV 平面）输出缓冲区。</para>
+    ///     <para>Plane 1 (U plane or interleaved UV plane) destination buffer.</para>
+    /// </param>
+    /// <param name="stride1">
+    ///     <para>平面 1 的行步长（字节），行尾对齐填充字节不会被修改。</para>
+    ///     <para>Plane 1 row stride in bytes; trailing padding bytes are never modified.</para>
+    /// </param>
+    /// <param name="plane2">
+    ///     <para>平面 2（V 平面）输出缓冲区；2 平面格式可保持默认值。</para>
+    ///     <para>Plane 2 (V plane) destination buffer; may remain default for two-plane formats.</para>
+    /// </param>
+    /// <param name="stride2">
+    ///     <para>平面 2 的行步长（字节）；2 平面格式可保持为 0。</para>
+    ///     <para>Plane 2 row stride in bytes; may remain 0 for two-plane formats.</para>
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>帧描述符无效，任一有效平面的行步长小于其有效行字节数，或帧宽度小于 <see cref="HlgStepCount" />、高度小于 4 而无法让每个灰阶与彩条至少占 1 列、底区至少占 1 行。</para>
+    ///     <para>The descriptor is invalid, any active plane stride is smaller than its active row byte count, or the frame width is below <see cref="HlgStepCount" /> or the height below 4 so that every step and color bar cannot occupy at least one column and the bottom region at least one row.</para>
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    ///     <para>任一有效平面的目标缓冲区容量不足。</para>
+    ///     <para>Any active plane destination buffer is too small.</para>
+    /// </exception>
+    public static void GenerateHlgTestChart(
+        VideoFrameDescriptor descriptor,
+        Span<byte> plane0, int stride0,
+        Span<byte> plane1, int stride1,
+        Span<byte> plane2 = default, int stride2 = 0)
+    {
+        ValidatePlaneBuffers(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
+        ValidateHdrChartSize(descriptor.Width, descriptor.Height, HlgStepCount, "HLG test chart");
+
+        Span<ushort> stepY   = stackalloc ushort[HlgStepCount];
+        Span<ushort> stepCb  = stackalloc ushort[HlgStepCount];
+        Span<ushort> stepCr  = stackalloc ushort[HlgStepCount];
+        Span<ushort> patchY  = stackalloc ushort[HdrColorPatchCount];
+        Span<ushort> patchCb = stackalloc ushort[HdrColorPatchCount];
+        Span<ushort> patchCr = stackalloc ushort[HdrColorPatchCount];
+
+        ReadOnlySpan<float> steps = HlgStepSceneLinear;
+        for (int i = 0; i < HlgStepCount; i++)
         {
-            bool                 isTop     = cy < topChromaHeight;
-            int                  divisions = isTop ? SmpteBarCount : rampCount;
-            ReadOnlySpan<ushort> cbTable   = isTop ? barCb : rampCb;
-            ReadOnlySpan<ushort> crTable   = isTop ? barCr : rampCr;
-            Span<byte>           row1      = plane1.Slice(cy * stride1, rowBytes1);
-            Span<byte>           row2      = descriptor.PlaneCount == 3 ? plane2.Slice(cy * stride2, rowBytes2) : default;
-
-            for (int cx = 0; cx < chromaWidth; cx++)
-            {
-                int    x0   = cx * 2;
-                int    idx0 = (int)((long)x0 * divisions / width);
-                int    idx1 = (int)((long)(x0 + 1) * divisions / width);
-                ushort cb   = idx0 == idx1 ? cbTable[idx0] : (ushort)((cbTable[idx0] + cbTable[idx1] + 1) >> 1);
-                ushort cr   = idx0 == idx1 ? crTable[idx0] : (ushort)((crTable[idx0] + crTable[idx1] + 1) >> 1);
-
-                WriteChromaSample(descriptor.PixelFormat, row1, row2, cx, cb, cr);
-            }
+            float hlgSignal = ColorPipelineMath.HlgOetf(steps[i]);
+            (stepY[i], stepCb[i], stepCr[i]) = EncodeNonLinearRgb(descriptor, new Vector3(hlgSignal, hlgSignal, hlgSignal));
         }
+
+        for (int i = 0; i < HdrColorPatchCount; i++)
+        {
+            Vector3 sceneLinear = GetHlgColorPatchSceneLinear(i);
+            (patchY[i], patchCb[i], patchCr[i]) = EncodeNonLinearRgb(
+                descriptor, new Vector3(ColorPipelineMath.HlgOetf(sceneLinear.X), ColorPipelineMath.HlgOetf(sceneLinear.Y), ColorPipelineMath.HlgOetf(sceneLinear.Z)));
+        }
+
+        WriteBandedYuvFrame(descriptor, plane0, stride0, plane1, stride1, plane2, stride2,
+                            stepY, stepCb, stepCr, patchY, patchCb, patchCr);
     }
 
     /// <summary>
@@ -1076,6 +1231,82 @@ public static class SyntheticTestBench
         0f, 0.02f, 0.05f, 0.1f, 0.2f, 0.35f, 0.5f, 0.7f, 0.85f, 1f,
     ];
 
+    // 把"顶区 75% + 底区 25%、各自等宽竖条"的图案写入 4:2:0 平面。top*/bottom* 为各竖条的码值表：
+    // Y 为可直接写入平面的 16-bit 存储值（P010 已左移 6 位），Cb/Cr 为位深范围内的有效码值；竖条数即表长。
+    private static void WriteBandedYuvFrame(
+        VideoFrameDescriptor descriptor,
+        Span<byte> plane0, int stride0,
+        Span<byte> plane1, int stride1,
+        Span<byte> plane2, int stride2,
+        ReadOnlySpan<ushort> topY, ReadOnlySpan<ushort> topCb, ReadOnlySpan<ushort> topCr,
+        ReadOnlySpan<ushort> bottomY, ReadOnlySpan<ushort> bottomCb, ReadOnlySpan<ushort> bottomCr)
+    {
+        int   width       = descriptor.Width;
+        int   height      = descriptor.Height;
+        int   topHeight   = GetHdrChartTopHeight(height);
+        int   topBands    = topY.Length;
+        int   bottomBands = bottomY.Length;
+        bool  is10Bit     = descriptor.BitDepth == 10;
+        int   rowBytes0   = descriptor.GetPlaneRowBytes(0);
+
+        for (int y = 0; y < height; y++)
+        {
+            bool                 isTop   = y < topHeight;
+            int                  bands   = isTop ? topBands : bottomBands;
+            ReadOnlySpan<ushort> yTable  = isTop ? topY : bottomY;
+            Span<byte>           row     = plane0.Slice(y * stride0, rowBytes0);
+
+            if (is10Bit)
+            {
+                for (int x = 0; x < width; x++)
+                    BinaryPrimitives.WriteUInt16LittleEndian(row.Slice(x * 2, 2), yTable[GetBandIndex(x, bands, width)]);
+            }
+            else
+            {
+                for (int x = 0; x < width; x++)
+                    row[x] = (byte)yTable[GetBandIndex(x, bands, width)];
+            }
+        }
+
+        int chromaWidth     = descriptor.ChromaWidth;
+        int chromaHeight    = descriptor.ChromaHeight;
+        int topChromaHeight = topHeight / 2;
+        int rowBytes1       = descriptor.GetPlaneRowBytes(1);
+        int rowBytes2       = descriptor.PlaneCount == 3 ? descriptor.GetPlaneRowBytes(2) : 0;
+
+        // 顶区高度为偶数，2x2 亮度块在垂直方向总处于同一区域，4 像素均值化简为水平相邻 2 像素的均值。
+        for (int cy = 0; cy < chromaHeight; cy++)
+        {
+            bool                 isTop   = cy < topChromaHeight;
+            int                  bands   = isTop ? topBands : bottomBands;
+            ReadOnlySpan<ushort> cbTable = isTop ? topCb : bottomCb;
+            ReadOnlySpan<ushort> crTable = isTop ? topCr : bottomCr;
+            Span<byte>           row1    = plane1.Slice(cy * stride1, rowBytes1);
+            Span<byte>           row2    = descriptor.PlaneCount == 3 ? plane2.Slice(cy * stride2, rowBytes2) : default;
+
+            for (int cx = 0; cx < chromaWidth; cx++)
+            {
+                int    x0   = cx * 2;
+                int    idx0 = GetBandIndex(x0, bands, width);
+                int    idx1 = GetBandIndex(x0 + 1, bands, width);
+                ushort cb   = idx0 == idx1 ? cbTable[idx0] : (ushort)((cbTable[idx0] + cbTable[idx1] + 1) >> 1);
+                ushort cr   = idx0 == idx1 ? crTable[idx0] : (ushort)((crTable[idx0] + crTable[idx1] + 1) >> 1);
+
+                WriteChromaSample(descriptor.PixelFormat, row1, row2, cx, cb, cr);
+            }
+        }
+    }
+
+    // 按描述符的色彩矩阵、量化范围与位深把单个非线性 R'G'B' 编码为 Y'CbCr；Y 返回可直接写入平面的 16-bit 存储值。
+    private static (ushort YStorage, ushort Cb, ushort Cr) EncodeNonLinearRgb(VideoFrameDescriptor descriptor, Vector3 nonLinearRgb)
+    {
+        (ushort yCode, ushort cbCode, ushort crCode) =
+            ColorPipelineMath.RgbToYuvCode(nonLinearRgb.X, nonLinearRgb.Y, nonLinearRgb.Z, descriptor.ColorMatrix, descriptor.ColorRange, descriptor.BitDepth);
+
+        ushort yStorage = descriptor.BitDepth == 10 ? ColorPipelineMath.Encode10BitStorage(yCode, descriptor.PixelFormat) : yCode;
+        return (yStorage, cbCode, crCode);
+    }
+
     // 底区 7 个色块（白、黄、青、绿、品红、红、蓝）的 R'G'B' 0/1 掩码，顺序与 SMPTE 顶区彩条一致。
     private static Vector3 GetColorPatchMask(int index) => index switch
     {
@@ -1088,6 +1319,23 @@ public static class SyntheticTestBench
         6 => new Vector3(0f, 0f, 1f),
         _ => throw new ArgumentOutOfRangeException(nameof(index), index, "Color patch index must be in the range [0, 6]."),
     };
+
+    // HDR 测试图的最小尺寸契约：顶区每个阶梯/灰阶与底区每个色块至少占 1 列，底区至少占 1 行。宽度小于条带数时部分条带分不到列，
+    // 高度为 2 时整帧都是顶区（见 ComputeTopRegionHeight），底区色块没有行可写；继续生成会静默丢弃这些条带，因此直接拒绝并指明最小尺寸。
+    // 偶数高度下底区行数恒为偶数，"至少 1 行"即最小高度 4（顶区 2 行 + 底区 2 行）。
+    private static void ValidateHdrChartSize(int width, int height, int topBandCount, string chartName)
+    {
+        const int minHeight    = 4;
+        int       minBandCount = Math.Max(topBandCount, HdrColorPatchCount);
+
+        if (width < minBandCount)
+            throw new ArgumentOutOfRangeException("descriptor.Width", width,
+                $"{chartName} requires a frame width of at least {minBandCount} pixels so that every step and color patch occupies at least one column.");
+
+        if (height < minHeight)
+            throw new ArgumentOutOfRangeException("descriptor.Height", height,
+                $"{chartName} requires a frame height of at least {minHeight} pixels so that the top and bottom regions each occupy at least one row.");
+    }
 
     // 顶区行数公式：约为高度的 75% 并向下取偶，高度为 2 时整帧都是顶区。生成器写入与 MaxFALL 的解析计算共用同一公式。
     private static int ComputeTopRegionHeight(int height) => height == 2 ? 2 : (height * 3 / 4) & ~1;
