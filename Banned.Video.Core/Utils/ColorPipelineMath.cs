@@ -283,6 +283,55 @@ public static class ColorPipelineMath
             CatmullRomWeight(2f - fraction));
 
     /// <summary>
+    ///     <para>按帧内 HDR 元数据与渲染选项解析 PQ / HLG 源参与色调映射的内容峰值亮度（nits）。</para>
+    ///     <para>Resolves the content peak luminance in nits feeding tone mapping for a PQ / HLG source from the frame HDR metadata and the render options.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         优先级：<see cref="VideoRenderOptions.OverrideContentPeakNits" /> 为 <see langword="true" /> 时直接取 <see cref="VideoRenderOptions.PeakNits" />；
+    ///         否则依次取大于 <c>0</c> 的 MaxCLL、大于 <c>0</c> 的母版最大亮度，均缺失时回退到 <see cref="VideoRenderOptions.PeakNits" />；
+    ///         <see cref="VideoRenderOptions.PeakNits" /> 非正时（如 <c>default</c> 实例）视为未设置，按默认的 <c>1000</c> nits 处理；
+    ///         最终钳制到 <c>[100, 10000]</c>。该值只作为 BT.2390 滚降的源峰值，HLG 的 OOTF 不使用它。
+    ///     </para>
+    ///     <para>
+    ///         Priority: <see cref="VideoRenderOptions.PeakNits" /> is used directly when <see cref="VideoRenderOptions.OverrideContentPeakNits" /> is <see langword="true" />;
+    ///         otherwise the first positive value among MaxCLL and mastering maximum luminance is used, falling back to <see cref="VideoRenderOptions.PeakNits" />;
+    ///         a non-positive <see cref="VideoRenderOptions.PeakNits" /> (as in a <c>default</c> instance) counts as unset and is treated as the default <c>1000</c> nits;
+    ///         the result is clamped to <c>[100, 10000]</c>. It is only the source peak of the BT.2390 roll-off; the HLG OOTF does not use it.
+    ///     </para>
+    /// </remarks>
+    /// <param name="frame">
+    ///     <para>提供 HDR 元数据的帧描述符。</para>
+    ///     <para>Frame descriptor supplying the HDR metadata.</para>
+    /// </param>
+    /// <param name="options">
+    ///     <para>提供回退峰值与覆盖开关的渲染选项。</para>
+    ///     <para>Render options supplying the fallback peak and the override switch.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>钳制到 <c>[100, 10000]</c> 的内容峰值亮度（nits）。</para>
+    ///     <para>The content peak luminance in nits, clamped to <c>[100, 10000]</c>.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>渲染选项不合法，或帧内 <see cref="HdrMetadata" /> 不满足 <see cref="HdrMetadata.Validate" /> 的约束。</para>
+    ///     <para>The render options are invalid, or the frame <see cref="HdrMetadata" /> violates the constraints of <see cref="HdrMetadata.Validate" />.</para>
+    /// </exception>
+    public static float ResolveSourcePeakNits(VideoFrameDescriptor frame, VideoRenderOptions options)
+    {
+        options.Validate();
+        frame.HdrMetadata.Validate();
+
+        float optionPeak = options.PeakNits > 0f ? options.PeakNits : VideoRenderOptions.Default.PeakNits;
+        float peak;
+        if (options.OverrideContentPeakNits) peak = optionPeak;
+        else if (frame.HdrMetadata.MaxContentLightLevel > 0f) peak = frame.HdrMetadata.MaxContentLightLevel;
+        else if (frame.HdrMetadata.MasteringDisplayMaxLuminance > 0f) peak = frame.HdrMetadata.MasteringDisplayMaxLuminance;
+        else peak = optionPeak;
+
+        return Math.Clamp(peak, 100f, 10000f);
+    }
+
+    /// <summary>
     ///     <para>按保持源宽高比居中适配规则计算归一化内容矩形（Letterbox 或 Pillarbox）。</para>
     ///     <para>Computes the aspect-preserving centered normalized content rectangle (letterbox or pillarbox).</para>
     /// </summary>

@@ -352,8 +352,8 @@ public sealed class CoreContractTests
     }
 
     /// <summary>
-    ///     <para>验证 <see cref="VideoRenderOptions" /> 默认使用 <see cref="ScalingFilter.CatmullRom" /> 并支持自定义初始化。</para>
-    ///     <para>Verifies <see cref="VideoRenderOptions" /> defaults to <see cref="ScalingFilter.CatmullRom" /> and supports custom initialization.</para>
+    ///     <para>验证经构造函数或 <see cref="VideoRenderOptions.Default" /> 得到的 <see cref="VideoRenderOptions" /> 默认使用 <see cref="ScalingFilter.CatmullRom" /> 并支持自定义初始化；全零实例 <c>default</c> 的语义另见 <see cref="VideoRenderOptions_DefaultInstancePassesValidationAndKeepsBilinear" />。</para>
+    ///     <para>Verifies a <see cref="VideoRenderOptions" /> obtained through a constructor or <see cref="VideoRenderOptions.Default" /> defaults to <see cref="ScalingFilter.CatmullRom" /> and supports custom initialization; the semantics of the all-zero <c>default</c> instance are covered by <see cref="VideoRenderOptions_DefaultInstancePassesValidationAndKeepsBilinear" />.</para>
     /// </summary>
     [Test]
     public void VideoRenderOptions_DefaultsToCatmullRom()
@@ -365,6 +365,452 @@ public sealed class CoreContractTests
         Assert.That(constructed.ScalingFilter, Is.EqualTo(ScalingFilter.CatmullRom));
         Assert.That(preset.ScalingFilter, Is.EqualTo(ScalingFilter.CatmullRom));
         Assert.That(bilinear.ScalingFilter, Is.EqualTo(ScalingFilter.Bilinear));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证全零实例 <c>default(VideoRenderOptions)</c> 通过校验并保持引入 HDR 选项之前的含义：
+    ///         缩放滤镜为枚举值 0 对应的 <see cref="ScalingFilter.Bilinear" />，目标传输函数为 sRGB，峰值亮度与色调映射开关为未设置的零值。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the all-zero <c>default(VideoRenderOptions)</c> instance passes validation and keeps the meaning it had before the HDR options existed:
+    ///         the scaling filter is <see cref="ScalingFilter.Bilinear" /> (the enumeration value 0), the target transfer is sRGB, and the peak luminances
+    ///         and the tone mapping switch hold their unset zero values.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoRenderOptions_DefaultInstancePassesValidationAndKeepsBilinear()
+    {
+        VideoRenderOptions unset = default;
+
+        // 缩放路径由枚举值 0 决定：default 不执行属性初始化器，全部字段为 0。
+        Assert.That((int)ScalingFilter.Bilinear, Is.Zero);
+        Assert.That(unset.ScalingFilter, Is.EqualTo(ScalingFilter.Bilinear));
+        Assert.That(unset.TargetTransfer, Is.EqualTo(TransferFunction.Srgb));
+        Assert.That(unset.PeakNits, Is.Zero);
+        Assert.That(unset.TargetNits, Is.Zero);
+        Assert.That(unset.ToneMappingEnabled, Is.False);
+        Assert.That(unset.OverrideContentPeakNits, Is.False);
+
+        Assert.That(() => unset.Validate(), Throws.Nothing);
+        Assert.That(() => (unset with { }).Validate(), Throws.Nothing);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证校验豁免只针对整体等于 <c>default</c> 的实例：在 <c>default</c> 上只改动一个字段（含 NaN 与正负无穷大），
+    ///         或在经构造函数得到的实例上把峰值显式置 0，都不再等于 <c>default</c>，仍按文档区间被拒绝。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the validation exemption applies only to an instance equal to <c>default</c> as a whole: changing a single field on
+    ///         <c>default</c> (including NaN and both infinities), or explicitly zeroing a peak on a constructed instance, no longer equals
+    ///         <c>default</c> and is still rejected against the documented ranges.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoRenderOptions_PartiallyChangedDefaultInstancesAreStillValidatedStrictly()
+    {
+        (string Description, VideoRenderOptions Options, string ExpectedParamName)[] cases =
+        [
+            ("constructed with PeakNits = 0", new VideoRenderOptions { PeakNits = 0f }, nameof(VideoRenderOptions.PeakNits)),
+            ("constructed with TargetNits = 0", new VideoRenderOptions { TargetNits = 0f }, nameof(VideoRenderOptions.TargetNits)),
+            ("default with ToneMappingEnabled = true", default(VideoRenderOptions) with { ToneMappingEnabled = true }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with OverrideContentPeakNits = true", default(VideoRenderOptions) with { OverrideContentPeakNits = true }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with ScalingFilter = CatmullRom", default(VideoRenderOptions) with { ScalingFilter = ScalingFilter.CatmullRom }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with TargetTransfer = Bt1886", default(VideoRenderOptions) with { TargetTransfer = TransferFunction.Bt1886 }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with PeakNits = NaN", default(VideoRenderOptions) with { PeakNits = float.NaN }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with PeakNits = +Infinity", default(VideoRenderOptions) with { PeakNits = float.PositiveInfinity }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with PeakNits = -Infinity", default(VideoRenderOptions) with { PeakNits = float.NegativeInfinity }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with TargetNits = NaN", default(VideoRenderOptions) with { TargetNits = float.NaN }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with TargetNits = +Infinity", default(VideoRenderOptions) with { TargetNits = float.PositiveInfinity }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with TargetNits = -Infinity", default(VideoRenderOptions) with { TargetNits = float.NegativeInfinity }, nameof(VideoRenderOptions.PeakNits)),
+        ];
+
+        foreach ((string description, VideoRenderOptions options, string expectedParamName) in cases)
+            Assert.That(() => options.Validate(), ThrowsArgumentOutOfRange(expectedParamName), description);
+
+        // 对照：把 default 的零峰值换成合法值后，其余字段保持不变即可通过，说明被拒绝的原因只是越界的峰值而不是 Bilinear 或关闭的色调映射开关。
+        Assert.That(() => (default(VideoRenderOptions) with { PeakNits = 1000f, TargetNits = 203f }).Validate(), Throws.Nothing);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="VideoFrameDescriptor" /> 的七参数构造函数与七字段 <c>Deconstruct</c> 保持原有契约：
+    ///         位置实参与命名实参两种写法均可编译，解构按原顺序输出七个基础字段且不含 HDR 元数据。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the seven-parameter constructor and the seven-field <c>Deconstruct</c> of <see cref="VideoFrameDescriptor" /> keep the original contract:
+    ///         both positional and named arguments compile, and the deconstruction yields the seven base fields in the original order without HDR metadata.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoFrameDescriptor_SevenParameterConstructorAndDeconstructKeepOriginalContract()
+    {
+        VideoFrameDescriptor positional = new(16, 8, PixelFormat.Yuv420P, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Bt1886, ColorRange.Limited);
+        VideoFrameDescriptor named      = new(Width: 16, Height: 8, PixelFormat: PixelFormat.Yuv420P, ColorMatrix: ColorMatrix.Bt709,
+                                              ColorPrimaries: ColorPrimaries.Bt709, TransferFunction: TransferFunction.Bt1886, ColorRange: ColorRange.Limited);
+
+        (int width, int height, PixelFormat pixelFormat, ColorMatrix matrix, ColorPrimaries primaries, TransferFunction transfer, ColorRange range) = positional;
+
+        Assert.That(named, Is.EqualTo(positional));
+        Assert.That((width, height, pixelFormat, matrix, primaries, transfer, range),
+                    Is.EqualTo((16, 8, PixelFormat.Yuv420P, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Bt1886, ColorRange.Limited)));
+        Assert.That(positional.HdrMetadata, Is.EqualTo(HdrMetadata.None));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 HDR 元数据经八参数构造函数（位置与命名实参）或 <c>with</c> 表达式设置后结果相同，参与描述符的相等性比较，
+    ///         且七字段 <c>Deconstruct</c> 对携带 HDR 元数据的实例仍只输出七个基础字段。
+    ///     </para>
+    ///     <para>
+    ///         Verifies HDR metadata set through the eight-parameter constructor (positional or named) or a <c>with</c> expression yields equal descriptors,
+    ///         takes part in descriptor equality, and that the seven-field <c>Deconstruct</c> still yields only the seven base fields for a descriptor carrying HDR metadata.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoFrameDescriptor_EightParameterConstructorAndWithExpressionCarryHdrMetadata()
+    {
+        HdrMetadata hdr = new(10000f, 0f, 10000f, 1232f);
+
+        VideoFrameDescriptor withoutHdr = new(16, 8, PixelFormat.P010, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited);
+        VideoFrameDescriptor positional  = new(16, 8, PixelFormat.P010, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited, hdr);
+        VideoFrameDescriptor named       = new(Width: 16, Height: 8, PixelFormat: PixelFormat.P010, ColorMatrix: ColorMatrix.Bt2020,
+                                               ColorPrimaries: ColorPrimaries.Bt2020, TransferFunction: TransferFunction.Pq, ColorRange: ColorRange.Limited, HdrMetadata: hdr);
+        VideoFrameDescriptor viaWith     = withoutHdr with { HdrMetadata = hdr };
+
+        Assert.That(positional.HdrMetadata, Is.EqualTo(hdr));
+        Assert.That(named, Is.EqualTo(positional));
+        Assert.That(viaWith, Is.EqualTo(positional));
+        Assert.That(positional, Is.Not.EqualTo(withoutHdr));
+        Assert.That(positional with { HdrMetadata = HdrMetadata.None }, Is.EqualTo(withoutHdr));
+
+        (int width, int height, PixelFormat pixelFormat, ColorMatrix matrix, ColorPrimaries primaries, TransferFunction transfer, ColorRange range) = positional;
+        Assert.That((width, height, pixelFormat, matrix, primaries, transfer, range),
+                    Is.EqualTo((16, 8, PixelFormat.P010, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited)));
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="HdrMetadata.None" /> 等于默认实例，且 <see cref="HdrMetadata" /> 具备按字段比较的值语义。</para>
+    ///     <para>Verifies <see cref="HdrMetadata.None" /> equals the default instance and that <see cref="HdrMetadata" /> has value semantics comparing field by field.</para>
+    /// </summary>
+    [Test]
+    public void HdrMetadata_NoneIsDefaultInstanceAndComparesByValue()
+    {
+        HdrMetadata metadata = new(1000f, 0.01f, 1000f, 400f);
+
+        Assert.That(HdrMetadata.None, Is.EqualTo(default(HdrMetadata)));
+        Assert.That(HdrMetadata.None, Is.EqualTo(new HdrMetadata(0f, 0f, 0f, 0f)));
+        Assert.That(metadata, Is.EqualTo(new HdrMetadata(1000f, 0.01f, 1000f, 400f)));
+        Assert.That(metadata, Is.Not.EqualTo(metadata with { MaxFrameAverageLightLevel = 0f }));
+        Assert.That(metadata, Is.Not.EqualTo(HdrMetadata.None));
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="HdrMetadata.Validate" /> 接受有限非负的字段组合，包括只提供部分字段与母版最大亮度为 0 的情形。</para>
+    ///     <para>Verifies <see cref="HdrMetadata.Validate" /> accepts finite non-negative field combinations, including partially provided fields and a zero mastering maximum.</para>
+    /// </summary>
+    [Test]
+    public void HdrMetadata_ValidateAcceptsFiniteNonNegativeFields()
+    {
+        HdrMetadata[] valid =
+        [
+            HdrMetadata.None,
+            new HdrMetadata(1000f, 0.01f, 1000f, 400f),
+            new HdrMetadata(10000f, 0f, 10000f, 400f),
+            new HdrMetadata(0f, 0f, 4000f, 0f),
+            new HdrMetadata(0f, 5f, 0f, 0f),
+            new HdrMetadata(0.0001f, 0.00001f, 0.5f, 0.2f),
+        ];
+
+        foreach (HdrMetadata metadata in valid)
+        {
+            Assert.That(() => metadata.Validate(), Throws.Nothing, $"{metadata}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="HdrMetadata.Validate" /> 拒绝任意字段为 NaN、无穷大或负数的元数据，
+    ///         且 <see cref="ArgumentOutOfRangeException.ParamName" /> 指向出错的字段。
+    ///     </para>
+    ///     <para>
+    ///         Verifies <see cref="HdrMetadata.Validate" /> rejects metadata whose any field is NaN, infinite, or negative,
+    ///         and that <see cref="ArgumentOutOfRangeException.ParamName" /> names the offending field.
+    ///     </para>
+    /// </summary>
+    /// <param name="fieldIndex">
+    ///     <para>被写入非法值的字段位置：0 = 母版最大亮度，1 = 母版最小亮度，2 = MaxCLL，3 = MaxFALL。</para>
+    ///     <para>Position of the field given the invalid value: 0 = mastering maximum, 1 = mastering minimum, 2 = MaxCLL, 3 = MaxFALL.</para>
+    /// </param>
+    /// <param name="expectedParamName">
+    ///     <para>预期异常的 <see cref="ArgumentOutOfRangeException.ParamName" />。</para>
+    ///     <para>Expected <see cref="ArgumentOutOfRangeException.ParamName" />.</para>
+    /// </param>
+    [TestCase(0, nameof(HdrMetadata.MasteringDisplayMaxLuminance))]
+    [TestCase(1, nameof(HdrMetadata.MasteringDisplayMinLuminance))]
+    [TestCase(2, nameof(HdrMetadata.MaxContentLightLevel))]
+    [TestCase(3, nameof(HdrMetadata.MaxFrameAverageLightLevel))]
+    public void HdrMetadata_ValidateRejectsNonFiniteOrNegativeFieldValues(int fieldIndex, string expectedParamName)
+    {
+        float[] invalidValues = [float.NaN, float.PositiveInfinity, float.NegativeInfinity, -0.001f];
+
+        foreach (float value in invalidValues)
+        {
+            HdrMetadata metadata = fieldIndex switch
+            {
+                0 => new HdrMetadata(value, 0f, 1000f, 400f),
+                1 => new HdrMetadata(1000f, value, 1000f, 400f),
+                2 => new HdrMetadata(1000f, 0.01f, value, 400f),
+                _ => new HdrMetadata(1000f, 0.01f, 1000f, value),
+            };
+
+            Assert.That(() => metadata.Validate(), ThrowsArgumentOutOfRange(expectedParamName), $"{expectedParamName} = {value}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="HdrMetadata.Validate" /> 仅在母版最大亮度大于 0 时要求最小亮度严格小于最大亮度；
+    ///         最大亮度未提供（为 0）时最小亮度不受该约束。
+    ///     </para>
+    ///     <para>
+    ///         Verifies <see cref="HdrMetadata.Validate" /> requires the mastering minimum to stay strictly below the maximum only when the
+    ///         mastering maximum is above 0; when the maximum is absent (0), the minimum is not subject to that constraint.
+    ///     </para>
+    /// </summary>
+    /// <param name="minNits">
+    ///     <para>母版最小亮度（nits）。</para>
+    ///     <para>Mastering minimum luminance in nits.</para>
+    /// </param>
+    /// <param name="maxNits">
+    ///     <para>母版最大亮度（nits），<c>0</c> 表示未提供。</para>
+    ///     <para>Mastering maximum luminance in nits; <c>0</c> means absent.</para>
+    /// </param>
+    /// <param name="shouldThrow">
+    ///     <para>预期是否抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Whether an <see cref="ArgumentOutOfRangeException" /> is expected.</para>
+    /// </param>
+    [TestCase(1000f, 1000f, true)]
+    [TestCase(1500f, 1000f, true)]
+    [TestCase(0.0001f, 1000f, false)]
+    [TestCase(5f, 0f, false)]
+    [TestCase(0f, 0f, false)]
+    public void HdrMetadata_ValidateRequiresMinBelowMaxOnlyWhenMaxIsProvided(float minNits, float maxNits, bool shouldThrow)
+    {
+        HdrMetadata metadata = new(maxNits, minNits, 1000f, 400f);
+
+        if (shouldThrow)
+        {
+            Assert.That(() => metadata.Validate(),
+                        ThrowsArgumentOutOfRange(nameof(HdrMetadata.MasteringDisplayMinLuminance)),
+                        $"{metadata}");
+        }
+        else
+        {
+            Assert.That(() => metadata.Validate(), Throws.Nothing, $"{metadata}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="VideoFrameDescriptor" /> 的可选 <see cref="HdrMetadata" /> 参数默认为 <see cref="HdrMetadata.None" />，
+    ///         可经 <c>with</c> 表达式替换，且 <see cref="VideoFrameDescriptor.Validate" /> 会执行 HDR 元数据校验。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the optional <see cref="HdrMetadata" /> parameter of <see cref="VideoFrameDescriptor" /> defaults to
+    ///         <see cref="HdrMetadata.None" />, can be replaced through a <c>with</c> expression, and that
+    ///         <see cref="VideoFrameDescriptor.Validate" /> runs the HDR metadata validation.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoFrameDescriptor_DefaultsToNoHdrMetadataAndValidatesIt()
+    {
+        // 省略可选参数时 HDR 元数据为 None，描述符保持原有的校验行为。
+        VideoFrameDescriptor sdr = new(16, 8, PixelFormat.Yuv420P, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Bt1886, ColorRange.Limited);
+        Assert.That(sdr.HdrMetadata, Is.EqualTo(HdrMetadata.None));
+        Assert.That(() => sdr.Validate(), Throws.Nothing);
+
+        // 合法 HDR 元数据随描述符原样保存并通过校验。
+        HdrMetadata         hdr = new(10000f, 0f, 10000f, 400f);
+        VideoFrameDescriptor pq = sdr with { ColorMatrix = ColorMatrix.Bt2020, ColorPrimaries = ColorPrimaries.Bt2020, TransferFunction = TransferFunction.Pq, HdrMetadata = hdr };
+        Assert.That(pq.HdrMetadata, Is.EqualTo(hdr));
+        Assert.That(() => pq.Validate(), Throws.Nothing);
+
+        // 非法 HDR 元数据使描述符校验失败，异常指向出错的字段。
+        VideoFrameDescriptor invalid = sdr with { HdrMetadata = new HdrMetadata(1000f, 1000f, 0f, 0f) };
+        Assert.That(() => invalid.Validate(), ThrowsArgumentOutOfRange(nameof(HdrMetadata.MasteringDisplayMinLuminance)));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="VideoRenderOptions" /> 的 HDR 默认值：<c>PeakNits</c> 1000、<c>TargetNits</c> 203（BT.2408 参考白）、
+    ///         目标传输函数 sRGB、启用 BT.2390、不覆盖内容峰值，且默认实例通过校验。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the HDR defaults of <see cref="VideoRenderOptions" />: <c>PeakNits</c> 1000, <c>TargetNits</c> 203 (the BT.2408 reference white),
+    ///         an sRGB target transfer, BT.2390 enabled, content peak not overridden, and a default instance that passes validation.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoRenderOptions_HdrDefaultsMatchRecommendedValues()
+    {
+        VideoRenderOptions[] defaults = [new VideoRenderOptions(), VideoRenderOptions.Default, new VideoRenderOptions(ScalingFilter.Bilinear)];
+
+        foreach (VideoRenderOptions options in defaults)
+        {
+            Assert.That(options.PeakNits, Is.EqualTo(1000f));
+            Assert.That(options.TargetNits, Is.EqualTo(203f));
+            Assert.That(options.TargetTransfer, Is.EqualTo(TransferFunction.Srgb));
+            Assert.That(options.ToneMappingEnabled, Is.True);
+            Assert.That(options.OverrideContentPeakNits, Is.False);
+            Assert.That(() => options.Validate(), Throws.Nothing);
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="VideoRenderOptions.Validate" /> 只接受 sRGB 或 BT.1886 作为目标传输函数。</para>
+    ///     <para>Verifies <see cref="VideoRenderOptions.Validate" /> accepts only sRGB or BT.1886 as the target transfer function.</para>
+    /// </summary>
+    /// <param name="targetTransfer">
+    ///     <para>待测的目标传输函数。</para>
+    ///     <para>Target transfer function under test.</para>
+    /// </param>
+    /// <param name="shouldThrow">
+    ///     <para>预期是否抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Whether an <see cref="ArgumentOutOfRangeException" /> is expected.</para>
+    /// </param>
+    [TestCase(TransferFunction.Srgb, false)]
+    [TestCase(TransferFunction.Bt1886, false)]
+    [TestCase(TransferFunction.Pq, true)]
+    [TestCase(TransferFunction.Hlg, true)]
+    [TestCase((TransferFunction)99, true)]
+    public void VideoRenderOptions_AllowsOnlySdrTargetTransferFunctions(TransferFunction targetTransfer, bool shouldThrow)
+    {
+        VideoRenderOptions options = new() { TargetTransfer = targetTransfer };
+
+        Assert.That(() => options.Validate(),
+                    shouldThrow ? ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.TargetTransfer)) : Throws.Nothing,
+                    $"{targetTransfer}");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="VideoRenderOptions.Validate" /> 拒绝未定义的缩放滤镜枚举值。</para>
+    ///     <para>Verifies <see cref="VideoRenderOptions.Validate" /> rejects an undefined scaling filter enum value.</para>
+    /// </summary>
+    [Test]
+    public void VideoRenderOptions_RejectsUndefinedScalingFilter()
+    {
+        VideoRenderOptions options = new() { ScalingFilter = (ScalingFilter)99 };
+
+        Assert.That(() => options.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.ScalingFilter)));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="VideoRenderOptions.PeakNits" /> 必须为有限值且位于 <c>[100, 10000]</c>（含端点），
+    ///         违反时抛出 <see cref="ArgumentOutOfRangeException" /> 并指向 <c>PeakNits</c>。
+    ///     </para>
+    ///     <para>
+    ///         Verifies <see cref="VideoRenderOptions.PeakNits" /> must be finite and within <c>[100, 10000]</c> inclusive,
+    ///         throwing an <see cref="ArgumentOutOfRangeException" /> naming <c>PeakNits</c> otherwise.
+    ///     </para>
+    /// </summary>
+    /// <param name="peakNits">
+    ///     <para>待测的源峰值亮度（nits）。</para>
+    ///     <para>Source peak luminance in nits under test.</para>
+    /// </param>
+    /// <param name="shouldThrow">
+    ///     <para>预期是否抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Whether an <see cref="ArgumentOutOfRangeException" /> is expected.</para>
+    /// </param>
+    [TestCase(99.9f, true)]
+    [TestCase(100f, false)]
+    [TestCase(1000f, false)]
+    [TestCase(10000f, false)]
+    [TestCase(10000.1f, true)]
+    [TestCase(0f, true)]
+    [TestCase(-1f, true)]
+    [TestCase(float.NaN, true)]
+    [TestCase(float.PositiveInfinity, true)]
+    [TestCase(float.NegativeInfinity, true)]
+    public void VideoRenderOptions_RequiresPeakNitsWithinHundredToTenThousand(float peakNits, bool shouldThrow)
+    {
+        VideoRenderOptions options = new() { PeakNits = peakNits };
+
+        Assert.That(() => options.Validate(),
+                    shouldThrow ? ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.PeakNits)) : Throws.Nothing,
+                    $"{peakNits}");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="VideoRenderOptions.TargetNits" /> 必须为有限值且位于 <c>[50, 1000]</c>（含端点），
+    ///         违反时抛出 <see cref="ArgumentOutOfRangeException" /> 并指向 <c>TargetNits</c>。
+    ///     </para>
+    ///     <para>
+    ///         Verifies <see cref="VideoRenderOptions.TargetNits" /> must be finite and within <c>[50, 1000]</c> inclusive,
+    ///         throwing an <see cref="ArgumentOutOfRangeException" /> naming <c>TargetNits</c> otherwise.
+    ///     </para>
+    /// </summary>
+    /// <param name="targetNits">
+    ///     <para>待测的目标显示峰值亮度（nits）。</para>
+    ///     <para>Target display peak luminance in nits under test.</para>
+    /// </param>
+    /// <param name="shouldThrow">
+    ///     <para>预期是否抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Whether an <see cref="ArgumentOutOfRangeException" /> is expected.</para>
+    /// </param>
+    [TestCase(49.9f, true)]
+    [TestCase(50f, false)]
+    [TestCase(203f, false)]
+    [TestCase(1000f, false)]
+    [TestCase(1000.1f, true)]
+    [TestCase(0f, true)]
+    [TestCase(-1f, true)]
+    [TestCase(float.NaN, true)]
+    [TestCase(float.PositiveInfinity, true)]
+    [TestCase(float.NegativeInfinity, true)]
+    public void VideoRenderOptions_RequiresTargetNitsWithinFiftyToThousand(float targetNits, bool shouldThrow)
+    {
+        VideoRenderOptions options = new() { TargetNits = targetNits };
+
+        Assert.That(() => options.Validate(),
+                    shouldThrow ? ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.TargetNits)) : Throws.Nothing,
+                    $"{targetNits}");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="VideoRenderOptions.Validate" /> 的字段校验顺序：缩放滤镜、目标传输函数、源峰值、目标峰值，
+    ///         多个字段同时非法时报告最先校验的字段。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the field validation order of <see cref="VideoRenderOptions.Validate" />: scaling filter, target transfer, source peak,
+    ///         then target peak, reporting the earliest validated field when several are invalid at once.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoRenderOptions_ValidateChecksFieldsInDeclaredOrder()
+    {
+        VideoRenderOptions allInvalid = new()
+        {
+            ScalingFilter    = (ScalingFilter)99,
+            TargetTransfer   = TransferFunction.Pq,
+            PeakNits         = 10f,
+            TargetNits       = 10f,
+        };
+
+        Assert.That(() => allInvalid.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.ScalingFilter)));
+
+        VideoRenderOptions transferFirst = allInvalid with { ScalingFilter = ScalingFilter.CatmullRom };
+        Assert.That(() => transferFirst.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.TargetTransfer)));
+
+        VideoRenderOptions peakFirst = transferFirst with { TargetTransfer = TransferFunction.Srgb };
+        Assert.That(() => peakFirst.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.PeakNits)));
+
+        VideoRenderOptions targetOnly = peakFirst with { PeakNits = 1000f };
+        Assert.That(() => targetOnly.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.TargetNits)));
     }
 
     /// <summary>
@@ -404,5 +850,9 @@ public sealed class CoreContractTests
 
     // 精确匹配异常类型并要求 ParamName 指向越界的那一维，避免被同方法内其他参数校验抛出的同类异常蒙混通过。
     private static IResolveConstraint ThrowsEvenDimensionViolation(string expectedParamName) =>
+        Throws.TypeOf<ArgumentOutOfRangeException>().With.Property(nameof(ArgumentOutOfRangeException.ParamName)).EqualTo(expectedParamName);
+
+    // 精确匹配异常类型并要求 ParamName 指向指定的参数，用于 HDR 元数据与渲染选项的字段校验。
+    private static IResolveConstraint ThrowsArgumentOutOfRange(string expectedParamName) =>
         Throws.TypeOf<ArgumentOutOfRangeException>().With.Property(nameof(ArgumentOutOfRangeException.ParamName)).EqualTo(expectedParamName);
 }

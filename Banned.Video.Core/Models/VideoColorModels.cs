@@ -153,6 +153,65 @@ public enum ScalingFilter
 }
 
 /// <summary>
+///     <para>随视频帧传递的 HDR 静态元数据（母版显示亮度与内容亮度级别），各字段单位均为 nits。</para>
+///     <para>HDR static metadata carried with a video frame (mastering display and content light levels); every field is expressed in nits.</para>
+/// </summary>
+/// <param name="MasteringDisplayMaxLuminance">
+///     <para>母版显示器最大亮度（nits），<c>0</c> 表示未提供。</para>
+///     <para>Mastering display maximum luminance in nits; <c>0</c> when absent.</para>
+/// </param>
+/// <param name="MasteringDisplayMinLuminance">
+///     <para>母版显示器最小亮度（nits），<c>0</c> 表示未提供。</para>
+///     <para>Mastering display minimum luminance in nits; <c>0</c> when absent.</para>
+/// </param>
+/// <param name="MaxContentLightLevel">
+///     <para>最大内容亮度级别 MaxCLL（nits），<c>0</c> 表示未提供。</para>
+///     <para>Maximum Content Light Level (MaxCLL) in nits; <c>0</c> when absent.</para>
+/// </param>
+/// <param name="MaxFrameAverageLightLevel">
+///     <para>最大帧平均亮度级别 MaxFALL（nits），<c>0</c> 表示未提供。</para>
+///     <para>Maximum Frame-Average Light Level (MaxFALL) in nits; <c>0</c> when absent.</para>
+/// </param>
+public readonly record struct HdrMetadata(
+    float MasteringDisplayMaxLuminance,
+    float MasteringDisplayMinLuminance,
+    float MaxContentLightLevel,
+    float MaxFrameAverageLightLevel)
+{
+    /// <summary>
+    ///     <para>获取未提供任何 HDR 元数据的默认实例（四个字段均为 <c>0</c>）。</para>
+    ///     <para>Gets the default instance carrying no HDR metadata (all four fields are <c>0</c>).</para>
+    /// </summary>
+    public static HdrMetadata None => default;
+
+    /// <summary>
+    ///     <para>校验四个亮度字段均为有限非负值，且已提供母版最大亮度时最小亮度严格小于最大亮度。</para>
+    ///     <para>Validates that the four luminance fields are finite and non-negative, and that the mastering minimum is strictly below the maximum when the maximum is provided.</para>
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>任一字段为 <see cref="float.NaN" />、无穷大或负值，或 <see cref="MasteringDisplayMaxLuminance" /> 大于 <c>0</c> 时 <see cref="MasteringDisplayMinLuminance" /> 不小于它。</para>
+    ///     <para>Any field is <see cref="float.NaN" />, infinite, or negative, or <see cref="MasteringDisplayMinLuminance" /> is not below <see cref="MasteringDisplayMaxLuminance" /> when the latter is greater than <c>0</c>.</para>
+    /// </exception>
+    public void Validate()
+    {
+        ValidateField(nameof(MasteringDisplayMaxLuminance), MasteringDisplayMaxLuminance);
+        ValidateField(nameof(MasteringDisplayMinLuminance), MasteringDisplayMinLuminance);
+        ValidateField(nameof(MaxContentLightLevel), MaxContentLightLevel);
+        ValidateField(nameof(MaxFrameAverageLightLevel), MaxFrameAverageLightLevel);
+
+        if (MasteringDisplayMaxLuminance > 0f && MasteringDisplayMinLuminance >= MasteringDisplayMaxLuminance)
+            throw new ArgumentOutOfRangeException(nameof(MasteringDisplayMinLuminance), MasteringDisplayMinLuminance, "MasteringDisplayMinLuminance must be less than MasteringDisplayMaxLuminance.");
+    }
+
+    // NaN 不满足 < 0，须先用 IsFinite 拦截，避免非法亮度流入后续峰值解析。
+    private static void ValidateField(string paramName, float value)
+    {
+        if (!float.IsFinite(value) || value < 0f)
+            throw new ArgumentOutOfRangeException(paramName, value, "HDR luminance metadata must be finite and non-negative.");
+    }
+}
+
+/// <summary>
 ///     <para>预融合范围缩放系数后的 Y'CbCr 到 R'G'B' 仿射变换参数（3×3 行向量与 3 元偏移）。</para>
 ///     <para>Affine Y'CbCr-to-R'G'B' transform parameters with range scaling pre-folded (3x3 row vectors and 3-component offset).</para>
 /// </summary>
