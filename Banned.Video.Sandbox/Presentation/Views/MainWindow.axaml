@@ -32,6 +32,8 @@
                                   SelectionChanged="OnFrameOptionChanged">
                             <ComboBoxItem Content="SMPTE 彩条 (1280×720)" />
                             <ComboBoxItem Content="斜线网格 (320×180)" />
+                            <ComboBoxItem Content="PQ 阶梯 (0-10000 nits)" />
+                            <ComboBoxItem Content="HLG 测试图" />
                         </ComboBox>
                     </StackPanel>
 
@@ -118,6 +120,86 @@
                             FontSize="12"
                             Content="分离表面 / Detach Surface"
                             Click="OnToggleSurfaceClick" />
+                </WrapPanel>
+
+                <WrapPanel Orientation="Horizontal"
+                           ItemSpacing="10"
+                           LineSpacing="6">
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="PeakNits" />
+                        <Slider x:Name="PeakNitsSlider"
+                                Width="160"
+                                Minimum="0"
+                                Maximum="1"
+                                TickFrequency="0.01"
+                                IsSnapToTickEnabled="True"
+                                SmallChange="0.01"
+                                LargeChange="0.05"
+                                Value="0.5"
+                                ValueChanged="OnPeakNitsValueChanged" />
+                        <TextBlock x:Name="PeakNitsValueText"
+                                   MinWidth="62"
+                                   VerticalAlignment="Center"
+                                   Foreground="#D0D8E0"
+                                   FontSize="12"
+                                   Text="1000 nits" />
+                    </StackPanel>
+
+                    <CheckBox x:Name="OverridePeakCheckBox"
+                              VerticalAlignment="Center"
+                              Foreground="#D0D8E0"
+                              FontSize="12"
+                              Content="Override Peak"
+                              IsCheckedChanged="OnHdrToggleChanged" />
+
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="TargetNits" />
+                        <ComboBox x:Name="TargetNitsComboBox"
+                                  MinWidth="84"
+                                  FontSize="12"
+                                  SelectedIndex="1"
+                                  SelectionChanged="OnHdrOptionChanged">
+                            <ComboBoxItem Content="100" />
+                            <ComboBoxItem Content="203" />
+                            <ComboBoxItem Content="300" />
+                            <ComboBoxItem Content="400" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Output OETF" />
+                        <ComboBox x:Name="TargetTransferComboBox"
+                                  MinWidth="96"
+                                  FontSize="12"
+                                  SelectedIndex="0"
+                                  SelectionChanged="OnHdrOptionChanged">
+                            <ComboBoxItem Content="sRGB" />
+                            <ComboBoxItem Content="BT.1886" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <CheckBox x:Name="ToneMappingCheckBox"
+                              VerticalAlignment="Center"
+                              Foreground="#D0D8E0"
+                              FontSize="12"
+                              Content="BT.2390 Tone Mapping"
+                              IsChecked="True"
+                              IsCheckedChanged="OnHdrToggleChanged" />
                 </WrapPanel>
 
                 <TextBlock x:Name="DiagnosticsText"

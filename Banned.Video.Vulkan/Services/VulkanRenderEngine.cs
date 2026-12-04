@@ -77,20 +77,15 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
     ///     <para>Gets or sets the active video rendering pipeline options.</para>
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">
-    ///     <para>设置的 <see cref="VideoRenderOptions.ScalingFilter" /> 不是已定义的有效枚举值。</para>
-    ///     <para>The specified <see cref="VideoRenderOptions.ScalingFilter" /> is not a defined valid enumeration value.</para>
+    ///     <para>设置的 <see cref="VideoRenderOptions" /> 未通过 <see cref="VideoRenderOptions.Validate" />：缩放滤镜或目标传输函数不是已定义的有效值，或 <see cref="VideoRenderOptions.PeakNits" />、<see cref="VideoRenderOptions.TargetNits" /> 不是有限值或超出允许范围。</para>
+    ///     <para>The specified <see cref="VideoRenderOptions" /> fails <see cref="VideoRenderOptions.Validate" />: the scaling filter or target transfer function is not a defined valid value, or <see cref="VideoRenderOptions.PeakNits" /> / <see cref="VideoRenderOptions.TargetNits" /> is non-finite or outside its allowed range.</para>
     /// </exception>
     public VideoRenderOptions RenderOptions
     {
         get => _renderOptions;
         set
         {
-            if (value.ScalingFilter is not (ScalingFilter.Bilinear or ScalingFilter.CatmullRom))
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(value), value.ScalingFilter, "未定义的缩放滤镜枚举值。");
-            }
-
+            value.Validate();
             _renderOptions = value;
         }
     }

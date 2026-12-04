@@ -58,7 +58,7 @@ Banned.Video.slnx
 | `VulkanContext` | Instance / Device / Queue / 1.1 能力探测 / Validation Layer 启停。 |
 | `VulkanSwapchain` / `VulkanFrameSync` | 基于 `NativeSurfaceHandle` 的平台表面创建、Swapchain 重建、2 Frames in Flight、呈现同步（直出模式）。 |
 | `VulkanSharedTextureTarget` | 外部可导出共享纹理呈现目标（Win32 DXGI / Linux DMA-BUF / Apple IOSurface / Android AHardwareBuffer），供 UI 合成器零拷贝叠加渲染（合成模式，M6）。 |
-| `VulkanTexturePool` | 中间纹理与 Staging Buffer 生命周期、格式协商、按尺寸复用；源/目标双尺寸域 `RGBA16F` 中间纹理。 |
+| `VulkanTexturePool` | 中间纹理与 Staging Buffer 生命周期、格式协商、按尺寸复用；源分辨率域 Ping-Pong 双缓冲 `RGBA16F`（`SourceA` / `SourceB`）与目标分辨率域 `RGBA16F` 中间纹理。 |
 | `RenderPassCache` | `VkRenderPass` 按附件配置缓存与失效策略；`VkFramebuffer` 与实际附件视图、尺寸同生命周期。 |
 | `StagingFrameUploader` | YUV/P010 平面上传、Stride 对齐、双帧槽持久映射 Staging Buffer、按帧世代跳过重复上传、按像素格式探测 16-bit 能力（`YUV420P10LE` 仅需 `R16_UNORM`，`P010` 另需 `R16G16_UNORM`）、缺失时回退 `R8G8_UNORM`。 |
 | `VulkanGlsl450Rewriter` | 外部 `.hook` GLSL 改写：补全 `layout(set=0, binding=N)`、UBO/PushConstant、版本与扩展声明。 |

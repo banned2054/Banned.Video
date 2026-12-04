@@ -26,6 +26,7 @@ internal static class BuiltInShaders
 
     private static readonly byte[] s_fullscreenVertex = ReadResource(ResourcePrefix + "fullscreen.vert.spv");
     private static readonly byte[] s_yuvToRgbFragment = ReadResource(ResourcePrefix + "yuv_to_rgb.frag.spv");
+    private static readonly byte[] s_hdrToneMapFragment = ReadResource(ResourcePrefix + "hdr_tonemap.frag.spv");
     private static readonly byte[] s_scaleFragment = ReadResource(ResourcePrefix + "scale.frag.spv");
     private static readonly byte[] s_presentVideoFragment = ReadResource(ResourcePrefix + "present_video.frag.spv");
 
@@ -40,6 +41,12 @@ internal static class BuiltInShaders
     ///     <para>Gets the SPIR-V bytecode of the YUV-to-RGB color matrix fragment shader.</para>
     /// </summary>
     internal static ReadOnlySpan<byte> YuvToRgbFragment => s_yuvToRgbFragment;
+
+    /// <summary>
+    ///     <para>获取 HDR 转 SDR 色调映射片元着色器的 SPIR-V 字节码。</para>
+    ///     <para>Gets the SPIR-V bytecode of the HDR-to-SDR tone mapping fragment shader.</para>
+    /// </summary>
+    internal static ReadOnlySpan<byte> HdrToneMapFragment => s_hdrToneMapFragment;
 
     /// <summary>
     ///     <para>获取视频缩放片元着色器的 SPIR-V 字节码。</para>
