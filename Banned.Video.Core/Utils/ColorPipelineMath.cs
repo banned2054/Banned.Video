@@ -437,6 +437,152 @@ public static class ColorPipelineMath
     }
 
     /// <summary>
+    ///     <para>按 ITU-R BT.2390 计算滚降膝点 <c>KS = 1.5 · maxLum − 0.5</c>，不作钳制。</para>
+    ///     <para>Computes the roll-off knee start <c>KS = 1.5 · maxLum − 0.5</c> following ITU-R BT.2390, without clamping.</para>
+    /// </summary>
+    /// <param name="normalizedTargetMax">
+    ///     <para>归一化到源 PQ 区间后的目标最大亮度 maxLum。</para>
+    ///     <para>Target maximum luminance maxLum normalized to the source PQ interval.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>归一化 PQ 域的膝点 KS。<c>maxLum &lt; 1/3</c> 时为负，此时整个源区间 <c>[0, 1]</c> 都落在滚降段内，滚降仍单调且不超过 maxLum，不需要也不应把 KS 钳到 <c>0</c>。</para>
+    ///     <para>Knee start KS in the normalized PQ domain. It is negative when <c>maxLum &lt; 1/3</c>, in which case the whole source interval <c>[0, 1]</c> lies in the roll-off segment, which stays monotonic and never exceeds maxLum; KS neither needs nor should be clamped to <c>0</c>.</para>
+    /// </returns>
+    public static float Bt2390KneeStart(float normalizedTargetMax) => (float)Bt2390KneeStartCore(normalizedTargetMax);
+
+    /// <summary>
+    ///     <para>在归一化 PQ 域应用 ITU-R BT.2390 分段三次 Hermite 样条滚降。</para>
+    ///     <para>Applies the piecewise ITU-R BT.2390 cubic Hermite spline roll-off in the normalized PQ domain.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         输入不高于膝点时原样输出，膝点以上以三次 Hermite 样条平滑压至目标最大亮度，
+    ///         两端斜率分别为 1 与 0，保证膝点处数值与一阶导数连续；不含黑电平调节。
+    ///         膝点取标准的 <c>KS = 1.5 · maxLum − 0.5</c>（无论正负）时，滚降段等价于 <c>maxLum + 0.5 · (1 − maxLum) · (T − 1)³</c>，
+    ///         对 <c>T</c> 的导数 <c>1.5 · (1 − maxLum) · (T − 1)²</c> 恒非负，因此对 <c>maxLum ∈ [0, 1]</c> 单调不减并恰好止于 maxLum。
+    ///     </para>
+    ///     <para>
+    ///         Inputs at or below the knee pass through unchanged; above the knee a cubic Hermite spline eases toward the target maximum
+    ///         with end slopes of 1 and 0, keeping the value and first derivative continuous at the knee. Black-level lift is not included.
+    ///         With the standard knee <c>KS = 1.5 · maxLum − 0.5</c> (of either sign) the roll-off segment equals
+    ///         <c>maxLum + 0.5 · (1 − maxLum) · (T − 1)³</c>, whose derivative in <c>T</c>, <c>1.5 · (1 − maxLum) · (T − 1)²</c>, is never negative,
+    ///         so for <c>maxLum ∈ [0, 1]</c> it is non-decreasing and ends exactly at maxLum.
+    ///     </para>
+    /// </remarks>
+    /// <param name="normalizedSourcePq">
+    ///     <para>归一化到源 PQ 区间的输入 E1（源黑电平为 0、源峰值为 1）。</para>
+    ///     <para>Input E1 normalized to the source PQ interval (source black at 0 and source peak at 1).</para>
+    /// </param>
+    /// <param name="kneeStart">
+    ///     <para>归一化 PQ 域的膝点 KS，由 <see cref="Bt2390KneeStart" /> 计算。</para>
+    ///     <para>Knee start KS in the normalized PQ domain, computed by <see cref="Bt2390KneeStart" />.</para>
+    /// </param>
+    /// <param name="normalizedTargetMax">
+    ///     <para>归一化到源 PQ 区间的目标最大亮度 maxLum。</para>
+    ///     <para>Target maximum luminance maxLum normalized to the source PQ interval.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>滚降后的归一化 PQ 值 E2；输入不小于 <c>1</c> 时恰为 maxLum。</para>
+    ///     <para>Rolled-off normalized PQ value E2; exactly maxLum when the input is not below <c>1</c>.</para>
+    /// </returns>
+    public static float ApplyBt2390RollOff(float normalizedSourcePq, float kneeStart, float normalizedTargetMax) =>
+        (float)Bt2390RollOffCore(normalizedSourcePq, kneeStart, normalizedTargetMax);
+
+    /// <summary>
+    ///     <para>对单一亮度分量执行完整的 ITU-R BT.2390 PQ 域 EETF：源峰值不高于目标峰值时原样透传，否则经膝点与三次 Hermite 样条滚降压入目标范围。</para>
+    ///     <para>Applies the complete ITU-R BT.2390 PQ-domain EETF to a single luminance component: passes through unchanged when the source peak does not exceed the target peak, otherwise rolls highlights into the target range through the knee and cubic Hermite spline.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         膝点 <c>KS = 1.5 · maxLum − 0.5</c> 不钳制。膝点以下的暗部与中灰在 PQ 感知域严格 1:1 保真；
+    ///         <c>KS &lt; 0</c>（<c>maxLum &lt; 1/3</c>，即目标峰值的 PQ 码值不足源区间的三分之一）时整个源区间都在滚降段内，
+    ///         曲线平滑升到目标峰值而没有平台。滚降全程单调不减，目标黑电平不高于源黑电平时输出不超过目标峰值。
+    ///     </para>
+    ///     <para>
+    ///         目标黑电平高于源黑电平时（<c>minLum &gt; 0</c>）先把滚降结果钳到 <c>[0, 1]</c>，再按 <c>minLum · (1 − E2)^4</c> 抬升黑位，
+    ///         低于源黑位的输入落在目标黑电平上。<c>minLum &gt; 1/4</c> 时该式在黑位附近非单调，此处以 <c>minLum</c> 为下限保证单调，
+    ///         这是对标准公式在退化区间的单调性保障；<c>minLum ≤ 1/4</c> 时与标准式逐值一致。抬升会使高光略高于目标峰值，属于标准行为。
+    ///     </para>
+    ///     <para>
+    ///         以上单调性、连续性与上限保证以 <c>0 ≤ L_B &lt; L_W</c>、<c>0 ≤ L_min &lt; L_max</c> 且 <c>L_max ≥ L_B</c> 为前提。
+    ///     </para>
+    ///     <para>
+    ///         The knee <c>KS = 1.5 · maxLum − 0.5</c> is not clamped. Shadows and midtones below the knee stay strictly 1:1 in the perceptually uniform PQ domain;
+    ///         when <c>KS &lt; 0</c> (<c>maxLum &lt; 1/3</c>, i.e. the PQ code of the target peak spans less than a third of the source interval) the whole
+    ///         source interval lies in the roll-off segment and the curve rises smoothly to the target peak without a plateau.
+    ///         The roll-off is non-decreasing throughout, and the output never exceeds the target peak when the target black level does not exceed the source black level.
+    ///     </para>
+    ///     <para>
+    ///         When the target black level exceeds the source black level (<c>minLum &gt; 0</c>), the rolled-off value is first clamped to <c>[0, 1]</c> and the black
+    ///         level is then lifted by <c>minLum · (1 − E2)^4</c>, so inputs below the source black land on the target black level.
+    ///         For <c>minLum &gt; 1/4</c> that formula is non-monotonic near black; flooring the result at <c>minLum</c> restores monotonicity as a guarantee
+    ///         for this degenerate interval of the standard formula, and for <c>minLum ≤ 1/4</c> the result equals the standard formula value by value.
+    ///         The lift makes highlights slightly exceed the target peak, which is the standard behaviour.
+    ///     </para>
+    ///     <para>
+    ///         These monotonicity, continuity, and upper-bound guarantees assume <c>0 ≤ L_B &lt; L_W</c>, <c>0 ≤ L_min &lt; L_max</c>, and <c>L_max ≥ L_B</c>.
+    ///     </para>
+    /// </remarks>
+    /// <param name="sourceNits">
+    ///     <para>绝对线性源亮度（nits），负值按 <c>0</c> 处理。</para>
+    ///     <para>Absolute linear source luminance in nits; negative values are treated as <c>0</c>.</para>
+    /// </param>
+    /// <param name="sourcePeakNits">
+    ///     <para>源峰值亮度 L_W（nits），必须为有限正数。</para>
+    ///     <para>Source peak luminance L_W in nits; must be finite and positive.</para>
+    /// </param>
+    /// <param name="targetPeakNits">
+    ///     <para>目标峰值亮度 L_max（nits），必须为有限正数。</para>
+    ///     <para>Target peak luminance L_max in nits; must be finite and positive.</para>
+    /// </param>
+    /// <param name="sourceMinNits">
+    ///     <para>源黑电平 L_B（nits），默认 <c>0</c>；作为源 PQ 区间的起点参与归一化。</para>
+    ///     <para>Source black level L_B in nits, <c>0</c> by default; serves as the start of the source PQ interval for normalization.</para>
+    /// </param>
+    /// <param name="targetMinNits">
+    ///     <para>目标黑电平 L_min（nits），默认 <c>0</c>；高于源黑电平时按 BT.2390 抬升输出黑位。</para>
+    ///     <para>Target black level L_min in nits, <c>0</c> by default; the output black level is lifted following BT.2390 when it exceeds the source black level.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>映射后的绝对线性亮度（nits）。</para>
+    ///     <para>The mapped absolute linear luminance in nits.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="sourcePeakNits" /> 或 <paramref name="targetPeakNits" /> 不是有限正数，或任一黑电平不是有限非负值。</para>
+    ///     <para><paramref name="sourcePeakNits" /> or <paramref name="targetPeakNits" /> is not a finite positive value, or either black level is not finite and non-negative.</para>
+    /// </exception>
+    public static float ApplyBt2390ToneMap(
+        float sourceNits, float sourcePeakNits, float targetPeakNits, float sourceMinNits = 0f, float targetMinNits = 0f)
+    {
+        ValidatePositive(nameof(sourcePeakNits), sourcePeakNits);
+        ValidatePositive(nameof(targetPeakNits), targetPeakNits);
+        ValidateNonNegative(nameof(sourceMinNits), sourceMinNits);
+        ValidateNonNegative(nameof(targetMinNits), targetMinNits);
+
+        if (sourcePeakNits <= targetPeakNits) return Math.Max(sourceNits, 0f);
+
+        double sourcePqMin = PqOetfCore(sourceMinNits);
+        double span = Math.Max(PqOetfCore(sourcePeakNits) - sourcePqMin, 1e-6);
+        double normalizedTargetMax = (PqOetfCore(targetPeakNits) - sourcePqMin) / span;
+        double normalizedSource = (PqOetfCore(Math.Max(sourceNits, 0f)) - sourcePqMin) / span;
+
+        double rolledOff = Bt2390RollOffCore(normalizedSource, Bt2390KneeStartCore(normalizedTargetMax), normalizedTargetMax);
+
+        double lifted = rolledOff;
+        double normalizedTargetMin = (PqOetfCore(targetMinNits) - sourcePqMin) / span;
+        if (normalizedTargetMin > 0.0)
+        {
+            // 目标黑电平高于源黑电平时抬升黑位；先把滚降结果钳到 [0, 1]，否则偶次幂会把低于源黑位的输入反向抬高。
+            double capped = Math.Clamp(rolledOff, 0.0, 1.0);
+
+            // minLum > 1/4 时标准抬升式在黑位附近的导数为负，以 minLum 为下限保持单调；minLum ≤ 1/4 时下限不起作用，与标准式逐值一致。
+            lifted = Math.Max(capped + normalizedTargetMin * Math.Pow(1.0 - capped, 4.0), normalizedTargetMin);
+        }
+
+        return (float)PqEotfCore(lifted * span + sourcePqMin);
+    }
+
+    /// <summary>
     ///     <para>依据 CIE 1931 色度坐标与 D65 白点 <c>(0.3127, 0.3290)</c> 推导源色域线性 RGB 到目标色域线性 RGB 的 3×3 矩阵。</para>
     ///     <para>Derives the 3x3 matrix from source-primaries linear RGB to target-primaries linear RGB from CIE 1931 chromaticities and the D65 white point <c>(0.3127, 0.3290)</c>.</para>
     /// </summary>
@@ -758,6 +904,23 @@ public static class ColorPipelineMath
             ? 1.2 + 0.42 * Math.Log10(peakNits / 1000.0)
             : 1.2 * Math.Pow(1.111, Math.Log2(peakNits / 1000.0));
 
+    // ITU-R BT.2390 的膝点原式，不钳制：KS 为负时整个源区间都在滚降段内，滚降段等价于 maxLum + 0.5·(1 − maxLum)·(T − 1)³，对任意 maxLum ∈ [0, 1] 单调不减。
+    private static double Bt2390KneeStartCore(double normalizedTargetMax) => 1.5 * normalizedTargetMax - 0.5;
+
+    // 先判透传与饱和再除以 (1 − KS)：KS 达到 1 时不会出现除零。
+    private static double Bt2390RollOffCore(double normalizedSourcePq, double kneeStart, double normalizedTargetMax)
+    {
+        if (normalizedSourcePq <= kneeStart) return normalizedSourcePq;
+        if (normalizedSourcePq >= 1.0) return normalizedTargetMax;
+
+        double t = (normalizedSourcePq - kneeStart) / (1.0 - kneeStart);
+        double t2 = t * t;
+        double t3 = t2 * t;
+
+        return (2.0 * t3 - 3.0 * t2 + 1.0) * kneeStart +
+               (t3 - 2.0 * t2 + t) * (1.0 - kneeStart) +
+               (-2.0 * t3 + 3.0 * t2) * normalizedTargetMax;
+    }
 
     // CIE 1931 三原色色度坐标 (Rx, Ry, Gx, Gy, Bx, By)；paramName 取公开方法的参数名以保持异常一致。
     private static (double Rx, double Ry, double Gx, double Gy, double Bx, double By) GetPrimariesChromaticities(
@@ -839,6 +1002,12 @@ public static class ColorPipelineMath
     {
         if (!float.IsFinite(value) || value <= 0f)
             throw new ArgumentOutOfRangeException(paramName, value, "Value must be a finite positive number.");
+    }
+
+    private static void ValidateNonNegative(string paramName, float value)
+    {
+        if (!float.IsFinite(value) || value < 0f)
+            throw new ArgumentOutOfRangeException(paramName, value, "Value must be finite and non-negative.");
     }
 
 }

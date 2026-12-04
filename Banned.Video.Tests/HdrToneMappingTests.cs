@@ -49,6 +49,8 @@ public sealed class HdrToneMappingTests
     // 白点映射需对三个已收窄的矩阵元素求和，误差约为单精度的三倍。
     private const float WhitePointTolerance = 1e-5f;
 
+    // 端到端参考值的比较容差：nits 域与 sRGB 码值域。
+    private const float ReferenceNitsTolerance = 1e-4f;
     /// <summary>
     ///     <para>验证 PQ EOTF/OETF 在区间两端的精确值，以及超界输入的裁切行为。</para>
     ///     <para>Verifies the exact PQ EOTF/OETF values at both ends of the range and the clamping of out-of-range inputs.</para>
@@ -427,6 +429,712 @@ public sealed class HdrToneMappingTests
     }
 
     /// <summary>
+    ///     <para>验证 BT.2390 膝点满足标准原式 KS = 1.5 · maxLum − 0.5，不作钳制。</para>
+    ///     <para>Verifies the BT.2390 knee start follows the standard formula KS = 1.5 · maxLum − 0.5 without clamping.</para>
+    /// </summary>
+    /// <param name="normalizedTargetMax">
+    ///     <para>归一化到源 PQ 区间后的目标最大亮度 maxLum。</para>
+    ///     <para>Target maximum luminance maxLum normalized to the source PQ interval.</para>
+    /// </param>
+    /// <param name="expectedKneeStart">
+    ///     <para>按公式以双精度独立算出的膝点 KS。</para>
+    ///     <para>Knee start KS computed independently in double precision from the formula.</para>
+    /// </param>
+    [TestCase(0.5806885745f, 0.3710328618f)]
+    [TestCase(0.7723700270f, 0.6585550406f)]
+    [TestCase(0.5629222717f, 0.3443834076f)]
+    [TestCase(0.8339705473f, 0.7509558209f)]
+    [TestCase(1f, 1f)]
+    [TestCase(0.3333333333f, 0f)]
+    [TestCase(0.2f, -0.2f)]
+    [TestCase(0.2558442955f, -0.1162335568f)]
+    [TestCase(0f, -0.5f)]
+    public void Bt2390_KneeStartFollowsOneAndAHalfMaxMinusHalf(float normalizedTargetMax, float expectedKneeStart)
+    {
+        Assert.That(ColorPipelineMath.Bt2390KneeStart(normalizedTargetMax),
+                    Is.EqualTo(expectedKneeStart).Within(PqKeyPointTolerance),
+                    $"maxLum {normalizedTargetMax}");
+    }
+
+    /// <summary>
+    ///     <para>验证由亮度域推导的归一化目标上限与膝点：PQ 203 nits 占 PQ 10000 nits 的比例恰为 0.5806885745。</para>
+    ///     <para>Verifies the normalized target maximum and knee derived from the luminance domain: PQ 203 nits spans 0.5806885745 of PQ 10000 nits.</para>
+    /// </summary>
+    [Test]
+    public void Bt2390_NormalizedTargetMaxDerivesFromPqCodeRatio()
+    {
+        // 源黑电平为 0 时归一化区间从 PqOetf(0) 起算，而不是从码值 0 起算。
+        float sourcePqBlack     = ColorPipelineMath.PqOetf(0f);
+        float normalizedTargetMax = (ColorPipelineMath.PqOetf(203f) - sourcePqBlack) / (ColorPipelineMath.PqOetf(10000f) - sourcePqBlack);
+
+        Assert.That(normalizedTargetMax, Is.EqualTo(0.5806885745f).Within(PqKeyPointTolerance));
+        Assert.That(ColorPipelineMath.Bt2390KneeStart(normalizedTargetMax), Is.EqualTo(0.3710328618f).Within(PqKeyPointTolerance));
+    }
+
+    /// <summary>
+    ///     <para>验证 BT.2390 滚降在膝点以下（含膝点）原样输出输入值。</para>
+    ///     <para>Verifies the BT.2390 roll-off returns its input unchanged at or below the knee.</para>
+    /// </summary>
+    /// <param name="kneeStart">
+    ///     <para>归一化 PQ 域的膝点 KS。</para>
+    ///     <para>Knee start KS in the normalized PQ domain.</para>
+    /// </param>
+    /// <param name="normalizedTargetMax">
+    ///     <para>归一化到源 PQ 区间的目标最大亮度 maxLum。</para>
+    ///     <para>Target maximum luminance maxLum normalized to the source PQ interval.</para>
+    /// </param>
+    [TestCase(0.3710328618f, 0.5806885745f)]
+    [TestCase(0.8347560034f, 0.8898373356f)]
+    public void Bt2390_RollOffPassesInputThroughUnchangedBelowKnee(float kneeStart, float normalizedTargetMax)
+    {
+        float[] probes = [0f, kneeStart * 0.001f, kneeStart * 0.25f, kneeStart * 0.5f, kneeStart * 0.75f, kneeStart * 0.999f, kneeStart];
+
+        foreach (float e1 in probes)
+        {
+            Assert.That(ColorPipelineMath.ApplyBt2390RollOff(e1, kneeStart, normalizedTargetMax), Is.EqualTo(e1), $"E1 {e1}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 BT.2390 滚降在膝点处 C0 数值连续且 C1 一阶导数连续：膝点上方一步的增量与斜率 1 相符，
+    ///         且差分步长缩小后中心差分斜率更接近 1，说明偏差来自差分截断而非真实的导数跳变。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the BT.2390 roll-off is C0 continuous in value and C1 continuous in first derivative at the knee:
+    ///         one step above the knee the increment matches a slope of 1, and a smaller difference step brings the central-difference slope
+    ///         closer to 1, showing the deviation is truncation error rather than a real derivative jump.
+    ///     </para>
+    /// </summary>
+    /// <param name="kneeStart">
+    ///     <para>归一化 PQ 域的膝点 KS。</para>
+    ///     <para>Knee start KS in the normalized PQ domain.</para>
+    /// </param>
+    /// <param name="normalizedTargetMax">
+    ///     <para>归一化到源 PQ 区间的目标最大亮度 maxLum。</para>
+    ///     <para>Target maximum luminance maxLum normalized to the source PQ interval.</para>
+    /// </param>
+    [TestCase(0.3710328618f, 0.5806885745f)]
+    [TestCase(0.6585550406f, 0.7723700270f)]
+    [TestCase(0.8347560034f, 0.8898373356f)]
+    [TestCase(0.7509558209f, 0.8339705473f)]
+    public void Bt2390_RollOffIsContinuousAtKneeInValueAndSlope(float kneeStart, float normalizedTargetMax)
+    {
+        const float epsilon = 1e-3f;
+
+        // C0：膝点处取值恰为 KS，膝点下方一步仍为恒等映射，上方一步的增量为 ε（偏差为二阶小量，不超过 ε 的 0.6%）。
+        Assert.That(ColorPipelineMath.ApplyBt2390RollOff(kneeStart, kneeStart, normalizedTargetMax), Is.EqualTo(kneeStart));
+        Assert.That(ColorPipelineMath.ApplyBt2390RollOff(kneeStart - epsilon, kneeStart, normalizedTargetMax), Is.EqualTo(kneeStart - epsilon));
+        float above = ColorPipelineMath.ApplyBt2390RollOff(kneeStart + epsilon, kneeStart, normalizedTargetMax);
+        Assert.That(above - kneeStart, Is.EqualTo(epsilon).Within(epsilon * 0.05f));
+
+        // C1：中心差分斜率在膝点处为 1；步长缩小 10 倍后更接近 1。硬裁切在此处斜率为 0，线性压缩约为 maxLum 或更小。
+        float coarseSlope = RollOffSlopeAt(kneeStart, kneeStart, normalizedTargetMax, epsilon * 10f);
+        float fineSlope   = RollOffSlopeAt(kneeStart, kneeStart, normalizedTargetMax, epsilon);
+        Assert.That(fineSlope, Is.EqualTo(1f).Within(1e-2f));
+        Assert.That(MathF.Abs(fineSlope - 1f), Is.LessThan(MathF.Abs(coarseSlope - 1f)));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 BT.2390 滚降段与积分形式的独立参考一致：膝点未钳制时滚降段导数恒为 (1 − T)²，
+    ///         积分得闭式 KS + (1 − KS)·(T³/3 − T² + T)，与实现的 Hermite 基函数形式无关。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the BT.2390 roll-off against an independent integrated reference: with the knee not clamped, the roll-off derivative
+    ///         is exactly (1 − T)², whose integral is the closed form KS + (1 − KS)·(T³/3 − T² + T), independent of the implemented Hermite-basis form.
+    ///     </para>
+    /// </summary>
+    /// <param name="kneeStart">
+    ///     <para>归一化 PQ 域的膝点 KS。</para>
+    ///     <para>Knee start KS in the normalized PQ domain.</para>
+    /// </param>
+    /// <param name="normalizedTargetMax">
+    ///     <para>归一化到源 PQ 区间的目标最大亮度 maxLum。</para>
+    ///     <para>Target maximum luminance maxLum normalized to the source PQ interval.</para>
+    /// </param>
+    [TestCase(0.3710328618f, 0.5806885745f)]
+    [TestCase(0.6585550406f, 0.7723700270f)]
+    [TestCase(0.3443834076f, 0.5629222717f)]
+    [TestCase(0.8347560034f, 0.8898373356f)]
+    [TestCase(0.7509558209f, 0.8339705473f)]
+    public void Bt2390_RollOffMatchesIntegratedSlopeReference(float kneeStart, float normalizedTargetMax)
+    {
+        // 期望值以双精度计算，避免测试自身的单精度累计误差挤占容差。
+        double ks = kneeStart;
+        for (int i = 0; i <= 200; i++)
+        {
+            double t        = i / 200.0;
+            double e1       = ks + t * (1.0 - ks);
+            double expected = ks + (1.0 - ks) * (t * t * t / 3.0 - t * t + t);
+
+            Assert.That(ColorPipelineMath.ApplyBt2390RollOff((float)e1, kneeStart, normalizedTargetMax),
+                        Is.EqualTo(expected).Within(PqKeyPointTolerance),
+                        $"E1 {e1}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 BT.2390 滚降段严格单调递增且末端精确落在 maxLum：E1 不小于 1 时恒为 maxLum，
+    ///         膝点到 0.95 逐点严格递增（更接近 1 处导数按 (1 − T)² 趋于 0，单精度下会平台化，故不要求严格递增）。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the BT.2390 roll-off is strictly increasing and lands exactly on maxLum: inputs at or above 1 give exactly maxLum,
+    ///         and values from the knee to 0.95 increase strictly (closer to 1 the derivative approaches zero as (1 − T)² and flattens in single precision,
+    ///         so strict growth is not required there).
+    ///     </para>
+    /// </summary>
+    /// <param name="kneeStart">
+    ///     <para>归一化 PQ 域的膝点 KS。</para>
+    ///     <para>Knee start KS in the normalized PQ domain.</para>
+    /// </param>
+    /// <param name="normalizedTargetMax">
+    ///     <para>归一化到源 PQ 区间的目标最大亮度 maxLum。</para>
+    ///     <para>Target maximum luminance maxLum normalized to the source PQ interval.</para>
+    /// </param>
+    [TestCase(0.3710328618f, 0.5806885745f)]
+    [TestCase(0.6585550406f, 0.7723700270f)]
+    [TestCase(0.2621170929f, 0.5080780619f)]
+    [TestCase(0.8347560034f, 0.8898373356f)]
+    [TestCase(-0.1162335568f, 0.2558442955f)]
+    [TestCase(-0.2f, 0.2f)]
+    public void Bt2390_RollOffIsStrictlyIncreasingAndLandsOnTargetMax(float kneeStart, float normalizedTargetMax)
+    {
+        Assert.That(ColorPipelineMath.ApplyBt2390RollOff(1f, kneeStart, normalizedTargetMax), Is.EqualTo(normalizedTargetMax));
+        Assert.That(ColorPipelineMath.ApplyBt2390RollOff(1.5f, kneeStart, normalizedTargetMax), Is.EqualTo(normalizedTargetMax));
+        Assert.That(ColorPipelineMath.ApplyBt2390RollOff(-0.25f, kneeStart, normalizedTargetMax), Is.EqualTo(-0.25f));
+
+        // 膝点以下到 0.95：最小步进增量（L_W = 10000 → L_max = 203 时约 6e-6）仍远大于单精度分辨率。
+        float previous = float.NegativeInfinity;
+        for (int k = 0; k <= 950; k++)
+        {
+            float e1 = k / 1000f;
+            if (e1 < kneeStart) continue;
+
+            float current = ColorPipelineMath.ApplyBt2390RollOff(e1, kneeStart, normalizedTargetMax);
+
+            Assert.That(current, Is.GreaterThan(previous), $"E1 {e1}");
+            Assert.That(current, Is.LessThanOrEqualTo(normalizedTargetMax), $"E1 {e1}");
+            previous = current;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证膝点为负（maxLum &lt; 1/3）时 BT.2390 滚降仍与标准的双精度参考逐值一致且不超过 maxLum。
+    ///         标准膝点 KS = 1.5·maxLum − 0.5 不钳制时，Hermite 段恒等于 maxLum + 0.5·(1 − maxLum)·(T − 1)³，
+    ///         其导数 1.5·(1 − maxLum)·(T − 1)² 恒非负，所以 E1 ∈ [0, 1] 全部落在滚降段内也不会过冲或回落。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the BT.2390 roll-off with a negative knee (maxLum &lt; 1/3) still matches the double-precision standard reference value by value
+    ///         and never exceeds maxLum. With the unclamped standard knee KS = 1.5·maxLum − 0.5 the Hermite segment equals
+    ///         maxLum + 0.5·(1 − maxLum)·(T − 1)³, whose derivative 1.5·(1 − maxLum)·(T − 1)² is never negative,
+    ///         so the whole E1 ∈ [0, 1] lying in the roll-off segment neither overshoots nor falls back.
+    ///     </para>
+    /// </summary>
+    /// <param name="kneeStart">
+    ///     <para>归一化 PQ 域的负膝点 KS。</para>
+    ///     <para>Negative knee start KS in the normalized PQ domain.</para>
+    /// </param>
+    /// <param name="normalizedTargetMax">
+    ///     <para>归一化到源 PQ 区间的目标最大亮度 maxLum。</para>
+    ///     <para>Target maximum luminance maxLum normalized to the source PQ interval.</para>
+    /// </param>
+    [TestCase(-0.1162335568f, 0.2558442955f)]
+    [TestCase(-0.2f, 0.2f)]
+    [TestCase(-0.5f, 0f)]
+    public void Bt2390_RollOffWithNegativeKneeMatchesStandardCubicReference(float kneeStart, float normalizedTargetMax)
+    {
+        Assert.That(ColorPipelineMath.Bt2390KneeStart(normalizedTargetMax), Is.EqualTo(kneeStart).Within(PqKeyPointTolerance));
+
+        for (int k = 0; k <= 2000; k++)
+        {
+            double e1       = k / 2000.0;
+            double t        = (e1 - kneeStart) / (1.0 - kneeStart);
+            double expected = normalizedTargetMax + 0.5 * (1.0 - normalizedTargetMax) * Math.Pow(t - 1.0, 3.0);
+            float  actual   = ColorPipelineMath.ApplyBt2390RollOff((float)e1, kneeStart, normalizedTargetMax);
+
+            Assert.That(actual, Is.EqualTo(expected).Within(PqKeyPointTolerance), $"E1 {e1}");
+            Assert.That(actual, Is.LessThanOrEqualTo(normalizedTargetMax), $"E1 {e1}");
+        }
+
+        // 膝点处与恒等段数值连续。
+        Assert.That(ColorPipelineMath.ApplyBt2390RollOff(kneeStart, kneeStart, normalizedTargetMax), Is.EqualTo(kneeStart));
+    }
+
+    /// <summary>
+    ///     <para>验证源峰值不高于目标峰值时，BT.2390 色调映射对任意亮度精确直通且负输入归零。</para>
+    ///     <para>Verifies BT.2390 tone mapping passes every luminance through exactly when the source peak does not exceed the target peak, with negative inputs clamped to zero.</para>
+    /// </summary>
+    /// <param name="sourcePeakNits">
+    ///     <para>源峰值亮度 L_W（nits）。</para>
+    ///     <para>Source peak luminance L_W in nits.</para>
+    /// </param>
+    /// <param name="targetPeakNits">
+    ///     <para>目标峰值亮度 L_max（nits）。</para>
+    ///     <para>Target peak luminance L_max in nits.</para>
+    /// </param>
+    [TestCase(203f, 203f)]
+    [TestCase(100f, 203f)]
+    [TestCase(203f, 1000f)]
+    [TestCase(50f, 50f)]
+    [TestCase(100f, 400f)]
+    public void Bt2390_ToneMapPassesThroughWhenSourcePeakDoesNotExceedTarget(float sourcePeakNits, float targetPeakNits)
+    {
+        float[] probes = [0f, 0.001f, 1f, 10f, 100f, 203f, 1000f, 4000f];
+
+        foreach (float nits in probes)
+        {
+            Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits), Is.EqualTo(nits), $"{nits} nits");
+        }
+
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(-5f, sourcePeakNits, targetPeakNits), Is.EqualTo(0f));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 BT.2390 色调映射在膝点以下保持精确 1:1（相对误差不超过 1e-6）；
+    ///         各配置的膝点亮度由双精度参考预先算出，只对确实位于膝点以下的输入做 1:1 断言。
+    ///     </para>
+    ///     <para>
+    ///         Verifies BT.2390 tone mapping keeps shadows strictly 1:1 below the knee (relative error within 1e-6);
+    ///         the knee luminance of each configuration is precomputed from the double-precision reference,
+    ///         and the 1:1 assertion applies only to inputs that really sit below the knee.
+    ///     </para>
+    /// </summary>
+    /// <param name="sourcePeakNits">
+    ///     <para>源峰值亮度 L_W（nits）。</para>
+    ///     <para>Source peak luminance L_W in nits.</para>
+    /// </param>
+    /// <param name="targetPeakNits">
+    ///     <para>目标峰值亮度 L_max（nits）。</para>
+    ///     <para>Target peak luminance L_max in nits.</para>
+    /// </param>
+    /// <param name="kneeNits">
+    ///     <para>参考实现算出的膝点亮度（nits）。</para>
+    ///     <para>Knee luminance in nits computed by the reference.</para>
+    /// </param>
+    [TestCase(400f,   203f, 143.49f)]
+    [TestCase(600f,   203f, 115.81f)]
+    [TestCase(1000f,  203f, 87.83f)]
+    [TestCase(10000f, 203f, 23.48f)]
+    [TestCase(10000f, 100f, 6.09f)]
+    public void Bt2390_ToneMapKeepsShadowsOneToOneBelowKnee(float sourcePeakNits, float targetPeakNits, float kneeNits)
+    {
+        float[] probes = [0.001f, 0.01f, 0.1f, 1f, 5f, 10f, 50f, 100f, kneeNits];
+
+        foreach (float nits in probes)
+        {
+            // 高于膝点的输入已进入滚降段，不属于本断言的范围。
+            if (nits > kneeNits) continue;
+
+            float mapped = ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits);
+            Assert.That(MathF.Abs(mapped - nits), Is.LessThanOrEqualTo(nits * 1e-6f), $"{nits} nits with peak {sourcePeakNits}");
+        }
+
+        // 黑电平为 0 时 0 nits 精确映射为 0 nits。
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(0f, sourcePeakNits, targetPeakNits), Is.EqualTo(0f));
+    }
+
+    /// <summary>
+    ///     <para>验证 BT.2390 色调映射在整条曲线上与双精度独立参考值一致（误差不超过 1e-4 nits）。</para>
+    ///     <para>Verifies BT.2390 tone mapping agrees with double-precision reference values along the whole curve (error within 1e-4 nits).</para>
+    /// </summary>
+    /// <param name="nits">
+    ///     <para>输入的绝对线性亮度（nits）。</para>
+    ///     <para>Input absolute linear luminance in nits.</para>
+    /// </param>
+    /// <param name="sourcePeakNits">
+    ///     <para>源峰值亮度 L_W（nits）。</para>
+    ///     <para>Source peak luminance L_W in nits.</para>
+    /// </param>
+    /// <param name="targetPeakNits">
+    ///     <para>目标峰值亮度 L_max（nits）。</para>
+    ///     <para>Target peak luminance L_max in nits.</para>
+    /// </param>
+    /// <param name="expectedNits">
+    ///     <para>参考实现算出的映射亮度（nits）。</para>
+    ///     <para>Mapped luminance in nits computed by the reference.</para>
+    /// </param>
+    [TestCase(10f,    10000f, 203f, 10f)]
+    [TestCase(100f,   10000f, 203f, 75.681688f)]
+    [TestCase(203f,   10000f, 203f, 110.977894f)]
+    [TestCase(400f,   10000f, 203f, 144.349373f)]
+    [TestCase(600f,   10000f, 203f, 161.759457f)]
+    [TestCase(1000f,  10000f, 203f, 179.399917f)]
+    [TestCase(2000f,  10000f, 203f, 194.752868f)]
+    [TestCase(4000f,  10000f, 203f, 201.491945f)]
+    [TestCase(10000f, 10000f, 203f, 203f)]
+    [TestCase(50f,    1000f, 203f, 50f)]
+    [TestCase(100f,   1000f, 203f, 99.361091f)]
+    [TestCase(203f,   1000f, 203f, 159.041865f)]
+    [TestCase(400f,   1000f, 203f, 193.609060f)]
+    [TestCase(600f,   1000f, 203f, 201.324165f)]
+    [TestCase(1000f,  1000f, 203f, 203f)]
+    [TestCase(1000f,  4000f, 203f, 193.696264f)]
+    public void Bt2390_ToneMapMatchesReferenceValues(float nits, float sourcePeakNits, float targetPeakNits, float expectedNits)
+    {
+        float mapped = ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits);
+
+        Assert.That(mapped, Is.EqualTo(expectedNits).Within(ReferenceNitsTolerance), $"{nits} nits, {sourcePeakNits} -> {targetPeakNits}");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 BT.2390 色调映射在源峰值附近不递减且不超过目标峰值。
+    ///         归一化 PQ 值以单精度输入，源峰值末段约 2% 会因舍入形成平台，因此只要求非递减。
+    ///     </para>
+    ///     <para>
+    ///         Verifies BT.2390 tone mapping is non-decreasing near the source peak and never exceeds the target peak.
+    ///         The normalized PQ value is fed in single precision, so roughly the last 2% below the source peak flattens by rounding; only monotonic non-decrease is required.
+    ///     </para>
+    /// </summary>
+    /// <param name="sourcePeakNits">
+    ///     <para>源峰值亮度 L_W（nits）。</para>
+    ///     <para>Source peak luminance L_W in nits.</para>
+    /// </param>
+    /// <param name="targetPeakNits">
+    ///     <para>目标峰值亮度 L_max（nits）。</para>
+    ///     <para>Target peak luminance L_max in nits.</para>
+    /// </param>
+    [TestCase(10000f, 203f)]
+    [TestCase(1000f, 203f)]
+    [TestCase(4000f, 100f)]
+    public void Bt2390_ToneMapHighlightRampIsNonDecreasingAndCappedAtTargetPeak(float sourcePeakNits, float targetPeakNits)
+    {
+        float previous = 0f;
+        for (int k = 0; k <= 1000; k++)
+        {
+            // 0.5·L_W 到 1.02·L_W，覆盖源峰值附近的单精度舍入平台区。
+            float nits   = sourcePeakNits * (0.5f + k * 0.52f / 1000f);
+            float mapped = ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits);
+
+            Assert.That(mapped, Is.GreaterThanOrEqualTo(previous), $"{nits} nits");
+            Assert.That(mapped, Is.LessThanOrEqualTo(targetPeakNits), $"{nits} nits");
+            previous = mapped;
+        }
+
+        // 超过源峰值的输入落在目标峰值。
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(sourcePeakNits * 2f, sourcePeakNits, targetPeakNits),
+                    Is.EqualTo(targetPeakNits).Within(ReferenceNitsTolerance));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 BT.2390 的黑电平映射：目标黑电平大于 0 时按 <c>minLum·(1 − E2)^4</c> 抬升黑位，抬升量随输出接近满量程而衰减；
+    ///         源黑电平大于 0 时作为归一化区间的起点，源黑保持原值，低于源黑的输入落在 0 nits。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the BT.2390 black-level mapping: a positive target black level lifts the black point by <c>minLum·(1 − E2)^4</c>,
+    ///         with the lift decaying toward the top of the range; a positive source black level becomes the start of the normalized interval,
+    ///         so the source black keeps its value and inputs below it land on 0 nits.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void Bt2390_ToneMapLiftsBlackLevelsOnlyWhenRequested()
+    {
+        const float sourcePeakNits = 1000f;
+        const float targetPeakNits = 203f;
+
+        // 双黑电平为 0：0 nits 精确映射为 0 nits。
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(0f, sourcePeakNits, targetPeakNits), Is.EqualTo(0f));
+
+        // 目标黑电平 0.1 nits：黑输入抬升到 0.1 nits；白输入的抬升量按四次方衰减，参考值为 203.325296 nits。
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(0f, sourcePeakNits, targetPeakNits, 0f, 0.1f),
+                    Is.EqualTo(0.1f).Within(ReferenceNitsTolerance));
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(sourcePeakNits, sourcePeakNits, targetPeakNits, 0f, 0.1f),
+                    Is.EqualTo(203.325296f).Within(ReferenceNitsTolerance));
+
+        // 源黑电平 0.1 nits：目标黑为 0 时不做抬升，源黑保持 0.1 nits；低于源黑的输入落在 0 nits。
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(0.1f, sourcePeakNits, targetPeakNits, 0.1f, 0f),
+                    Is.EqualTo(0.1f).Within(ReferenceNitsTolerance));
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(0f, sourcePeakNits, targetPeakNits, 0.1f, 0f),
+                    Is.EqualTo(0f).Within(ReferenceNitsTolerance));
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证高压缩比回归样例（源峰 10000 nits、源黑 5 nits → 目标峰 50 nits、目标黑 0）：膝点 KS = 1.5·maxLum − 0.5 ≈ −0.116 为负，
+    ///         整条曲线平滑升到目标峰值；[0, 10000] nits 上 4097 点单调不减、最大输出为 50 nits、没有任何点超过 50 nits，源黑位附近连续。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the high-compression regression sample (source peak 10000 nits, source black 5 nits to target peak 50 nits, target black 0):
+    ///         the knee KS = 1.5·maxLum − 0.5 ≈ −0.116 is negative and the whole curve rises smoothly to the target peak;
+    ///         over 4097 points on [0, 10000] nits the output is non-decreasing, peaks at 50 nits, never exceeds 50 nits, and stays continuous around the source black.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void Bt2390_ToneMapHighCompressionRollsOffSmoothlyWithoutOvershoot()
+    {
+        const float sourcePeakNits = 10000f;
+        const float targetPeakNits = 50f;
+        const float sourceMinNits  = 5f;
+
+        // 关键点的期望值取自 BT.2390 的双精度独立参考（标准膝点不钳制），不是被测实现的输出。
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(0f, sourcePeakNits, targetPeakNits, sourceMinNits), Is.EqualTo(0f));
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(5f, sourcePeakNits, targetPeakNits, sourceMinNits),
+                    Is.EqualTo(4.409538146).Within(ReferenceNitsTolerance));
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(203f, sourcePeakNits, targetPeakNits, sourceMinNits),
+                    Is.EqualTo(34.428147181).Within(ReferenceNitsTolerance));
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(400f, sourcePeakNits, targetPeakNits, sourceMinNits),
+                    Is.EqualTo(40.504279047).Within(ReferenceNitsTolerance));
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(1000f, sourcePeakNits, targetPeakNits, sourceMinNits),
+                    Is.EqualTo(46.327111278).Within(ReferenceNitsTolerance));
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(10000f, sourcePeakNits, targetPeakNits, sourceMinNits), Is.EqualTo(50f));
+
+        // 膝点为负时整条曲线都在滚降段内：输入约 1090.6 nits 处的标准曲线值为 46.72 nits，仍低于目标峰值，不出现高过目标峰值的过冲。
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(1090.6f, sourcePeakNits, targetPeakNits, sourceMinNits),
+                    Is.EqualTo(46.718810101).Within(ReferenceNitsTolerance));
+
+        const int steps = 4096;
+        float maxOutput = 0f;
+        float previous  = float.NegativeInfinity;
+        for (int i = 0; i <= steps; i++)
+        {
+            // 0 到 10000 nits 等距 4097 点，含两端。
+            float  nits   = 10000f * i / steps;
+            float  mapped = ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits, sourceMinNits);
+            double expected = ReferenceBt2390(nits, sourcePeakNits, targetPeakNits, sourceMinNits);
+
+            Assert.That(mapped, Is.EqualTo(expected).Within(NitsTolerance(expected)), $"{nits} nits");
+            Assert.That(mapped, Is.GreaterThanOrEqualTo(previous), $"{nits} nits");
+            Assert.That(mapped, Is.LessThanOrEqualTo(targetPeakNits), $"{nits} nits");
+
+            // 8000 nits 以下相邻输出差远大于单精度分辨率，应严格递增；8000 nits 以上相邻差（约 3e-6 nits）小于 float 末位，
+            // 舍入后会出现平点，这是 float 分辨率而不是裁切造成的平台。
+            if (i > 0 && nits <= 8000f) Assert.That(mapped, Is.GreaterThan(previous), $"{nits} nits");
+
+            maxOutput = MathF.Max(maxOutput, mapped);
+            previous  = mapped;
+        }
+
+        Assert.That(maxOutput, Is.EqualTo(targetPeakNits).Within(targetPeakNits * 1e-3f));
+
+        // 源黑位附近：4.9 到 5.1 nits、步长 1e-4 nits，相邻输出差不超过步长（曲线在 PQ 域 1-Lipschitz），没有跳变。
+        previous = ColorPipelineMath.ApplyBt2390ToneMap(4.9f, sourcePeakNits, targetPeakNits, sourceMinNits);
+        for (int i = 1; i <= 2000; i++)
+        {
+            float nits   = 4.9f + i * 1e-4f;
+            float mapped = ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits, sourceMinNits);
+
+            Assert.That(mapped, Is.EqualTo(ReferenceBt2390(nits, sourcePeakNits, targetPeakNits, sourceMinNits)).Within(ReferenceNitsTolerance), $"{nits} nits");
+            Assert.That(mapped - previous, Is.InRange(0f, 1.1e-4f), $"{nits} nits");
+            previous = mapped;
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证常用区间（未钳制的膝点 KS ≥ 0，即 maxLum ≥ 1/3）的函数值与未钳制膝点的双精度标准参考逐点一致：
+    ///         滚降段写成与 Hermite 基函数等价的三次式 maxLum + 0.5·(1 − maxLum)·(T − 1)³，形式上独立于被测实现。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the function values in the common region (unclamped knee KS ≥ 0, i.e. maxLum ≥ 1/3) agree point by point with the
+    ///         double-precision standard reference using the unclamped knee: the roll-off is written as the cubic equivalent of the Hermite basis,
+    ///         maxLum + 0.5·(1 − maxLum)·(T − 1)³, a form independent of the implementation under test.
+    ///     </para>
+    /// </summary>
+    /// <param name="sourcePeakNits">
+    ///     <para>源峰值亮度 L_W（nits）。</para>
+    ///     <para>Source peak luminance L_W in nits.</para>
+    /// </param>
+    /// <param name="targetPeakNits">
+    ///     <para>目标峰值亮度 L_max（nits）。</para>
+    ///     <para>Target peak luminance L_max in nits.</para>
+    /// </param>
+    [TestCase(10000f, 203f)]
+    [TestCase(1000f, 203f)]
+    [TestCase(4000f, 100f)]
+    [TestCase(10000f, 100f)]
+    [TestCase(600f, 203f)]
+    [TestCase(400f, 203f)]
+    [TestCase(1000f, 400f)]
+    [TestCase(10000f, 300f)]
+    public void Bt2390_ToneMapCommonRegionMatchesUnclampedStandardReference(float sourcePeakNits, float targetPeakNits)
+    {
+        for (int i = 0; i <= 2000; i++)
+        {
+            // 0 到 2 倍源峰值，覆盖源黑位以下的 1:1 段、滚降段与超过源峰值后的目标峰值平台。
+            float  nits     = sourcePeakNits * 2f * i / 2000f;
+            float  mapped   = ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits);
+            double expected = ReferenceBt2390(nits, sourcePeakNits, targetPeakNits);
+
+            Assert.That(mapped, Is.EqualTo(expected).Within(NitsTolerance(expected)), $"{nits} nits, {sourcePeakNits} -> {targetPeakNits}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         对公开函数的允许域（0 ≤ 源黑 &lt; 源峰、0 ≤ 目标黑 &lt; 目标峰、源峰 &gt; 目标峰、目标峰 ≥ 源黑）做粗网格扫描，
+    ///         每组参数在源黑位以下、源黑位到源峰值、超过源峰值的采样点上断言同一组不变量：
+    ///         输出单调不减；输出在 PQ 码值域对输入 1-Lipschitz（连续）；minLum ≤ 0 时输出不超过目标峰值且最大输出等于目标峰值；
+    ///         minLum &gt; 0 时输出不超过标准黑位抬升式给出的上界。
+    ///     </para>
+    ///     <para>
+    ///         Sweeps a coarse grid over the admissible domain of the public function (0 ≤ source black &lt; source peak, 0 ≤ target black &lt; target peak,
+    ///         source peak &gt; target peak, target peak ≥ source black) and asserts the same invariants for every combination on samples below the source black,
+    ///         between the source black and the source peak, and beyond the source peak: the output is non-decreasing; it is 1-Lipschitz in PQ code (continuous);
+    ///         with minLum ≤ 0 it never exceeds the target peak and its maximum equals the target peak; with minLum &gt; 0 it never exceeds the upper bound
+    ///         given by the standard black-level lift.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void Bt2390_ToneMapDomainSweepStaysMonotonicContinuousAndCapped()
+    {
+        float[] sourcePeaks = [100f, 203f, 400f, 1000f, 4000f, 10000f];
+        float[] targetPeaks = [50f, 100f, 203f, 400f, 1000f];
+        float[] sourceBlacks = [0f, 0.1f, 1f, 5f, 50f];
+        float[] targetBlacks = [0f, 0.1f, 1f, 10f];
+
+        foreach (float sourcePeakNits in sourcePeaks)
+        {
+            foreach (float targetPeakNits in targetPeaks)
+            {
+                foreach (float sourceMinNits in sourceBlacks)
+                {
+                    foreach (float targetMinNits in targetBlacks)
+                    {
+                        if (!IsAdmissibleBt2390Setup(sourcePeakNits, targetPeakNits, sourceMinNits, targetMinNits)) continue;
+
+                        AssertBt2390Invariants(sourcePeakNits, targetPeakNits, sourceMinNits, targetMinNits);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证目标黑位高于源黑位时的黑位抬升：源黑位及以下的输入全部落在目标黑位上（标准式对滚降结果先钳到 [0, 1] 再抬升），
+    ///         而不是被 (1 − E2)^4 的偶次幂反向抬高；minLum &gt; 1/4 时以 minLum 为下限的暗端平台同样落在目标黑位，之后单调上升。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the black-level lift when the target black exceeds the source black: inputs at or below the source black all land on the target black
+    ///         (the rolled-off value is clamped to [0, 1] before the standard lift) instead of being raised by the even power (1 − E2)^4;
+    ///         with minLum &gt; 1/4 the shadow plateau floored at minLum likewise sits on the target black and the curve then rises monotonically.
+    ///     </para>
+    /// </summary>
+    /// <param name="sourcePeakNits">
+    ///     <para>源峰值亮度 L_W（nits）。</para>
+    ///     <para>Source peak luminance L_W in nits.</para>
+    /// </param>
+    /// <param name="targetPeakNits">
+    ///     <para>目标峰值亮度 L_max（nits）。</para>
+    ///     <para>Target peak luminance L_max in nits.</para>
+    /// </param>
+    /// <param name="sourceMinNits">
+    ///     <para>源黑电平 L_B（nits）。</para>
+    ///     <para>Source black level L_B in nits.</para>
+    /// </param>
+    /// <param name="targetMinNits">
+    ///     <para>目标黑电平 L_min（nits）。</para>
+    ///     <para>Target black level L_min in nits.</para>
+    /// </param>
+    [TestCase(10000f, 203f, 5f, 50f)]
+    [TestCase(1000f, 203f, 5f, 20f)]
+    [TestCase(10000f, 50f, 5f, 10f)]
+    public void Bt2390_ToneMapLiftFloorsInputsBelowSourceBlackAtTargetBlack(
+        float sourcePeakNits, float targetPeakNits, float sourceMinNits, float targetMinNits)
+    {
+        // 不先把滚降结果钳到 [0, 1] 时，(1 − E2)^4 会把低于源黑位的负输入反向抬到远高于目标黑位，输入升到源黑位反而下降；钳制后这些输入恒为目标黑位。
+        float[] belowSourceBlack = [0f, sourceMinNits * 0.25f, sourceMinNits * 0.5f, sourceMinNits * 0.75f, sourceMinNits];
+        foreach (float nits in belowSourceBlack)
+        {
+            Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits, sourceMinNits, targetMinNits),
+                        Is.EqualTo(targetMinNits).Within(ReferenceNitsTolerance),
+                        $"{nits} nits, {sourcePeakNits} -> {targetPeakNits} nits, black {sourceMinNits} -> {targetMinNits}");
+        }
+
+        AssertBt2390Invariants(sourcePeakNits, targetPeakNits, sourceMinNits, targetMinNits);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 minLum ≤ 1/4 时黑位抬升与标准式 E3 = E2 + minLum·(1 − E2)^4 逐值一致（下限不起作用）；
+    ///         minLum &gt; 1/4 属于标准式自身非单调的退化区间，此时只保证单调与不低于目标黑位。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the black-level lift equals the standard formula E3 = E2 + minLum·(1 − E2)^4 value by value when minLum ≤ 1/4 (the floor is inactive);
+    ///         minLum &gt; 1/4 is the degenerate interval where the standard formula itself is non-monotonic, where only monotonicity and the target-black floor are guaranteed.
+    ///     </para>
+    /// </summary>
+    /// <param name="sourcePeakNits">
+    ///     <para>源峰值亮度 L_W（nits）。</para>
+    ///     <para>Source peak luminance L_W in nits.</para>
+    /// </param>
+    /// <param name="targetPeakNits">
+    ///     <para>目标峰值亮度 L_max（nits）。</para>
+    ///     <para>Target peak luminance L_max in nits.</para>
+    /// </param>
+    /// <param name="targetMinNits">
+    ///     <para>目标黑电平 L_min（nits），与配置搭配使 minLum ≤ 1/4。</para>
+    ///     <para>Target black level L_min in nits, chosen with the configuration so that minLum ≤ 1/4.</para>
+    /// </param>
+    [TestCase(1000f, 203f, 0.1f)]
+    [TestCase(1000f, 203f, 1f)]
+    [TestCase(10000f, 203f, 5f)]
+    [TestCase(10000f, 100f, 5f)]
+    public void Bt2390_ToneMapBlackLevelLiftMatchesStandardFormulaUpToQuarter(float sourcePeakNits, float targetPeakNits, float targetMinNits)
+    {
+        double sourcePqMin = ReferencePqOetf(0.0);
+        double span   = ReferencePqOetf(sourcePeakNits) - sourcePqMin;
+        double maxLum = (ReferencePqOetf(targetPeakNits) - sourcePqMin) / span;
+        double minLum = (ReferencePqOetf(targetMinNits) - sourcePqMin) / span;
+        Assert.That(minLum, Is.LessThanOrEqualTo(0.25));
+
+        for (int i = 0; i <= 1000; i++)
+        {
+            float nits = sourcePeakNits * 1.5f * i / 1000f;
+            double e2 = ReferenceBt2390NormalizedE2(nits, sourcePeakNits, targetPeakNits);
+
+            // 标准式：黑输入抬到目标黑位，抬升量随输出接近满量程按四次方衰减。
+            double expected = ReferencePqEotf((e2 + minLum * Math.Pow(1.0 - e2, 4.0)) * span + sourcePqMin);
+
+            Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits, 0f, targetMinNits),
+                        Is.EqualTo(expected).Within(NitsTolerance(expected)),
+                        $"{nits} nits, {sourcePeakNits} -> {targetPeakNits} nits, target black {targetMinNits}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 BT.2390 色调映射的参数校验：源/目标峰值亮度必须为有限正数，源/目标黑电平必须为有限非负值（0 合法），
+    ///         源亮度本身不参与校验，负值按 0 处理。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the argument validation of BT.2390 tone mapping: the source and target peak luminance must be finite and positive,
+    ///         the source and target black levels must be finite and non-negative (0 is valid), and the source luminance itself is not validated,
+    ///         with negatives treated as zero.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void Bt2390_ToneMapRejectsInvalidLuminanceArguments()
+    {
+        const float valid = 1000f;
+
+        float[] invalidPeaks = [0f, -1f, float.NaN, float.PositiveInfinity, float.NegativeInfinity];
+        foreach (float invalid in invalidPeaks)
+        {
+            Assert.That(() => ColorPipelineMath.ApplyBt2390ToneMap(100f, invalid, 203f), Throws.TypeOf<ArgumentOutOfRangeException>(), $"source peak {invalid}");
+            Assert.That(() => ColorPipelineMath.ApplyBt2390ToneMap(100f, valid, invalid), Throws.TypeOf<ArgumentOutOfRangeException>(), $"target peak {invalid}");
+        }
+
+        float[] invalidBlackLevels = [-1f, float.NaN, float.PositiveInfinity, float.NegativeInfinity];
+        foreach (float invalid in invalidBlackLevels)
+        {
+            Assert.That(() => ColorPipelineMath.ApplyBt2390ToneMap(100f, valid, 203f, invalid), Throws.TypeOf<ArgumentOutOfRangeException>(), $"source black {invalid}");
+            Assert.That(() => ColorPipelineMath.ApplyBt2390ToneMap(100f, valid, 203f, 0f, invalid), Throws.TypeOf<ArgumentOutOfRangeException>(), $"target black {invalid}");
+        }
+
+        // 黑电平 0 是合法的默认值。
+        Assert.That(() => ColorPipelineMath.ApplyBt2390ToneMap(100f, valid, 203f, 0f, 0f), Throws.Nothing);
+
+        // 源亮度本身允许为负与超界，按 0 处理或钳制，不参与校验。
+        Assert.That(ColorPipelineMath.ApplyBt2390ToneMap(-100f, valid, 203f), Is.EqualTo(0f));
+    }
+
+    /// <summary>
     ///     <para>验证源与目标色域相同时色域矩阵为精确的单位矩阵。</para>
     ///     <para>Verifies the gamut matrix is an exact identity when source and target primaries match.</para>
     /// </summary>
@@ -715,6 +1423,13 @@ public sealed class HdrToneMappingTests
     private static float ResolvePeak(HdrMetadata metadata, VideoRenderOptions options) =>
         ColorPipelineMath.ResolveSourcePeakNits(CreateFrame(TransferFunction.Pq, ColorPrimaries.Bt2020, metadata), options);
 
+    private static float RollOffSlopeAt(float e1, float kneeStart, float normalizedTargetMax, float epsilon)
+    {
+        float above = ColorPipelineMath.ApplyBt2390RollOff(e1 + epsilon, kneeStart, normalizedTargetMax);
+        float below = ColorPipelineMath.ApplyBt2390RollOff(e1 - epsilon, kneeStart, normalizedTargetMax);
+        return (above - below) / (2f * epsilon);
+    }
+
     private static float Bt709Luminance(Vector3 linearRgb) => 0.2126f * linearRgb.X + 0.7152f * linearRgb.Y + 0.0722f * linearRgb.Z;
 
     private static void AssertVectorWithin(Vector3 actual, Vector3 expected, float tolerance, string because)
@@ -722,6 +1437,32 @@ public sealed class HdrToneMappingTests
         Assert.That(MathF.Abs(actual.X - expected.X), Is.LessThanOrEqualTo(tolerance), $"{because} (R)");
         Assert.That(MathF.Abs(actual.Y - expected.Y), Is.LessThanOrEqualTo(tolerance), $"{because} (G)");
         Assert.That(MathF.Abs(actual.Z - expected.Z), Is.LessThanOrEqualTo(tolerance), $"{because} (B)");
+    }
+
+    // SMPTE ST.2084 逆 EOTF：Y = (L / 10000)^m1，PQ = ((c1 + c2·Y) / (1 + c3·Y))^m2；负亮度按 0 处理。
+    private static double ReferencePqOetf(double nits)
+    {
+        const double m1 = 2610.0 / 16384.0;
+        const double m2 = 2523.0 / 4096.0 * 128.0;
+        const double c1 = 3424.0 / 4096.0;
+        const double c2 = 2413.0 / 4096.0 * 32.0;
+        const double c3 = 2392.0 / 4096.0 * 32.0;
+
+        double y = Math.Pow(Math.Max(nits, 0.0) / 10000.0, m1);
+        return Math.Pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+    }
+
+    // SMPTE ST.2084 EOTF：P = PQ^(1/m2)，L = 10000·(max(P − c1, 0) / (c2 − c3·P))^(1/m1)。
+    private static double ReferencePqEotf(double pqCode)
+    {
+        const double m1 = 2610.0 / 16384.0;
+        const double m2 = 2523.0 / 4096.0 * 128.0;
+        const double c1 = 3424.0 / 4096.0;
+        const double c2 = 2413.0 / 4096.0 * 32.0;
+        const double c3 = 2392.0 / 4096.0 * 32.0;
+
+        double p = Math.Pow(pqCode, 1.0 / m2);
+        return 10000.0 * Math.Pow(Math.Max(p - c1, 0.0) / Math.Max(c2 - c3 * p, double.Epsilon), 1.0 / m1);
     }
 
     // ITU-R BT.2100 表 5 注 5f 的分段系统伽马：400 ≤ L_W ≤ 2000（含端点）取 γ = 1.2 + 0.42·log10(L_W / 1000)，
@@ -739,4 +1480,124 @@ public sealed class HdrToneMappingTests
         2000.5, 2500.0, 4000.0, 8000.0, 10000.0,
     ];
 
+    // 双精度参考的允许误差：按相对误差计，近黑处以绝对下限兜底（被测实现以单精度返回）。
+    private static double NitsTolerance(double expected) => Math.Max(Math.Abs(expected) * 2e-6, 1e-9);
+
+    // ITU-R BT.2390 PQ 域 EETF 在双黑电平为 0 时的归一化输出 E2：E1 不高于膝点时 1:1 透传，膝点与 1 之间为滚降段，不低于 1 时为目标峰值 maxLum。
+    // 膝点 KS = 1.5·maxLum − 0.5 取标准原式不钳制；滚降段写成与三次 Hermite 样条等价的三次式 maxLum + 0.5·(1 − maxLum)·(T − 1)³，形式上独立于被测实现。
+    // 归一化一律减去源黑位的 PQ 值：OETF 公式在 0 nits 处给出 c1^m2 ≈ 7.3e-7 而非 0，减去后 E1 在源黑位处精确为 0。
+    private static double ReferenceBt2390NormalizedE2(double nits, double sourcePeakNits, double targetPeakNits)
+    {
+        double sourcePqMin = ReferencePqOetf(0.0);
+        double sourcePq    = ReferencePqOetf(sourcePeakNits);
+        double maxLum      = (ReferencePqOetf(targetPeakNits) - sourcePqMin) / (sourcePq - sourcePqMin);
+        double e1          = (ReferencePqOetf(Math.Max(nits, 0.0)) - sourcePqMin) / (sourcePq - sourcePqMin);
+        double kneeStart   = 1.5 * maxLum - 0.5;
+
+        if (e1 <= kneeStart) return e1;
+        if (e1 >= 1.0) return maxLum;
+
+        double t = (e1 - kneeStart) / (1.0 - kneeStart);
+        return maxLum + 0.5 * (1.0 - maxLum) * Math.Pow(t - 1.0, 3.0);
+    }
+
+    // ITU-R BT.2390 PQ 域 EETF 的双精度参考：把源范围 [L_B, L_W] 归一化到 [0, 1] 后滚降，再变回绝对亮度。
+    // 目标黑高于源黑时按标准抬升 E3 = E2 + minLum·(1 − E2)^4：先把 E2 钳到 [0, 1]，minLum > 1/4 的退化区间以 minLum 为下限保持单调。
+    private static double ReferenceBt2390(double nits, double sourcePeakNits, double targetPeakNits, double sourceMinNits = 0.0, double targetMinNits = 0.0)
+    {
+        if (sourcePeakNits <= targetPeakNits) return Math.Max(nits, 0.0);
+
+        double sourcePqMin = ReferencePqOetf(sourceMinNits);
+        double span        = ReferencePqOetf(sourcePeakNits) - sourcePqMin;
+        double maxLum      = (ReferencePqOetf(targetPeakNits) - sourcePqMin) / span;
+        double minLum      = (ReferencePqOetf(targetMinNits) - sourcePqMin) / span;
+        double e1          = (ReferencePqOetf(Math.Max(nits, 0.0)) - sourcePqMin) / span;
+        double kneeStart   = 1.5 * maxLum - 0.5;
+
+        double e2;
+        if (e1 <= kneeStart)
+        {
+            e2 = e1;
+        }
+        else if (e1 >= 1.0)
+        {
+            e2 = maxLum;
+        }
+        else
+        {
+            double t = (e1 - kneeStart) / (1.0 - kneeStart);
+            e2 = maxLum + 0.5 * (1.0 - maxLum) * Math.Pow(t - 1.0, 3.0);
+        }
+
+        double e3 = e2;
+        if (minLum > 0.0)
+        {
+            double capped = Math.Clamp(e2, 0.0, 1.0);
+            e3 = Math.Max(capped + minLum * Math.Pow(1.0 - capped, 4.0), minLum);
+        }
+
+        return ReferencePqEotf(e3 * span + sourcePqMin);
+    }
+
+    // EETF 的允许域：源峰高于目标峰，源黑与目标黑非负且分别低于各自的峰值，目标峰不低于源黑。
+    private static bool IsAdmissibleBt2390Setup(float sourcePeakNits, float targetPeakNits, float sourceMinNits, float targetMinNits) =>
+        sourcePeakNits > targetPeakNits && sourceMinNits >= 0f && sourceMinNits < sourcePeakNits &&
+        targetMinNits >= 0f && targetMinNits < targetPeakNits && targetPeakNits >= sourceMinNits;
+
+    // 对一组允许域内的参数在整条输入范围上断言不变量：输出单调不减、在 PQ 码值域对输入 1-Lipschitz（连续）、不超过上界且最大输出等于上界。
+    // minLum ≤ 0 时上界恰为目标峰值；minLum > 0 时标准黑位抬升使高光略高于目标峰值，上界为 EOTF(PQ(L_max) + minLum·(1 − maxLum)^4)。
+    private static void AssertBt2390Invariants(float sourcePeakNits, float targetPeakNits, float sourceMinNits, float targetMinNits)
+    {
+        double sourcePqMin = ReferencePqOetf(sourceMinNits);
+        double span        = ReferencePqOetf(sourcePeakNits) - sourcePqMin;
+        double maxLum      = (ReferencePqOetf(targetPeakNits) - sourcePqMin) / span;
+        double minLum      = (ReferencePqOetf(targetMinNits) - sourcePqMin) / span;
+        double upperBound  = minLum > 0.0
+            ? ReferencePqEotf((maxLum + minLum * Math.Pow(1.0 - maxLum, 4.0)) * span + sourcePqMin)
+            : targetPeakNits;
+
+        string label = $"{sourcePeakNits} -> {targetPeakNits} nits, black {sourceMinNits} -> {targetMinNits} nits";
+
+        // 采样：0 到源黑位的 5 点、源黑位到源峰值跨 7 个数量级的对数均匀 301 点、超过源峰值的 1.5 倍源峰值。
+        float previousNits     = float.NegativeInfinity;
+        float previousOutput   = float.NegativeInfinity;
+        float previousOutputPq = float.NegativeInfinity;
+        float maxOutput        = 0f;
+        bool  hasPrevious      = false;
+        for (int i = 0; i <= 306; i++)
+        {
+            float nits = i switch
+            {
+                <= 4    => sourceMinNits * i / 4f,
+                <= 305  => sourceMinNits + (sourcePeakNits - sourceMinNits) * MathF.Pow(10, -7f + 7f * (i - 5) / 300f),
+                _       => sourcePeakNits * 1.5f,
+            };
+
+            // 源黑位为 0 时前几个采样重合，只保留一个。
+            if (nits <= previousNits) continue;
+
+            float output = ColorPipelineMath.ApplyBt2390ToneMap(nits, sourcePeakNits, targetPeakNits, sourceMinNits, targetMinNits);
+
+            Assert.That(float.IsFinite(output), Is.True, $"{label}: {nits} nits");
+            Assert.That(output, Is.GreaterThanOrEqualTo(previousOutput), $"{label}: {nits} nits monotonic");
+            Assert.That(output, Is.LessThanOrEqualTo(upperBound + NitsTolerance(upperBound)), $"{label}: {nits} nits upper bound");
+
+            // 连续性：输出在 PQ 码值域对输入 1-Lipschitz，相邻采样的输出码值增量不超过输入码值增量。
+            float outputPq = ColorPipelineMath.PqOetf(output);
+            if (hasPrevious)
+            {
+                Assert.That(outputPq - previousOutputPq,
+                            Is.LessThanOrEqualTo(ColorPipelineMath.PqOetf(nits) - ColorPipelineMath.PqOetf(previousNits) + 1e-6),
+                            $"{label}: continuity near {nits} nits");
+            }
+
+            previousNits     = nits;
+            previousOutput   = output;
+            previousOutputPq = outputPq;
+            maxOutput        = MathF.Max(maxOutput, output);
+            hasPrevious      = true;
+        }
+
+        Assert.That(maxOutput, Is.EqualTo(upperBound).Within(NitsTolerance(upperBound)), $"{label}: maximum output");
+    }
 }
