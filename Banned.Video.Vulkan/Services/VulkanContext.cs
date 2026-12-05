@@ -13,14 +13,17 @@ namespace Banned.Video.Vulkan.Services;
 ///     <para>
 ///         初始化阶段只枚举并排序候选物理设备（离散 GPU 优先），不接触呈现表面；逻辑设备在附着表面后创建，选择时按实际表面
 ///         逐个校验交换链扩展、图形/呈现队列族与表面格式/呈现模式。重新附着到呈现能力不兼容的表面时由调用方先释放设备相关资源，
-///         再调用 <see cref="DestroyDevice" /> 并重建。所有销毁入口都按句柄是否为空防重复。
+///         再调用 <see cref="DestroyDevice" /> 并重建。所有销毁入口都按句柄是否为空防重复。逻辑设备在设备丢失后可被标记为不可用，
+///         此时必须先销毁才能重建；完成态无法确认的在途子对象由上下文登记托管，确认终结后才清理。
 ///     </para>
 ///     <para>
 ///         Initialization only enumerates and orders candidate physical devices (discrete GPUs first) without touching a surface.
 ///         The logical device is created after a presentation surface is attached, validating the swapchain extension,
 ///         graphics/present queue families and surface formats/present modes for that actual surface. When reattaching to a
 ///         surface with incompatible presentation capabilities, the caller releases device-owned resources first, then calls
-///         <see cref="DestroyDevice" /> and recreates it. Every destroy path is idempotent.
+///         <see cref="DestroyDevice" /> and recreates it. Every destroy path is idempotent. A logical device can be marked
+///         unusable after device loss and must then be destroyed before it can be recreated; in-flight child objects whose
+///         completion is unconfirmed are retained by this context and cleaned up only after termination is confirmed.
 ///     </para>
 /// </remarks>
 internal sealed unsafe class VulkanContext : IDisposable
@@ -51,6 +54,10 @@ internal sealed unsafe class VulkanContext : IDisposable
     private uint _presentQueueFamily;
     private bool _vulkanInitialized;
     private bool _disposed;
+
+    // 仅在"设备丢失后完成态无法确认"的错误路径上首次登记时才分配，正常路径保持零分配。
+    private List<Action>? _retainedPendingResources;
+    private bool _deviceUnusable;
 
     /// <summary>
     ///     <para>获取创建实例时请求的 Vulkan API 版本（Vulkan 编码格式）。</para>
@@ -147,6 +154,23 @@ internal sealed unsafe class VulkanContext : IDisposable
     ///     <para>Gets whether the logical device has been created.</para>
     /// </summary>
     internal bool HasDevice => _device.IsNotNull;
+
+    /// <summary>
+    ///     <para>获取逻辑设备是否已被标记为不可用。</para>
+    ///     <para>Gets whether the logical device has been marked unusable.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         被标记的设备上可能仍有完成态未确认的在途工作，不得再向其提交命令；<see cref="InitializeDevice" /> 拒绝在其上重建，
+    ///         调用方必须先 <see cref="DestroyDevice" />。标志在逻辑设备销毁后复位。
+    ///     </para>
+    ///     <para>
+    ///         A marked device may still carry in-flight work whose completion is unconfirmed, and no further commands may be
+    ///         submitted to it. <see cref="InitializeDevice" /> refuses to recreate on top of it; the caller must call
+    ///         <see cref="DestroyDevice" /> first. The flag resets once the logical device is destroyed.
+    ///     </para>
+    /// </remarks>
+    internal bool IsDeviceUnusable => _deviceUnusable;
 
     /// <summary>
     ///     <para>获取逻辑设备函数表；设备未创建时抛出 <see cref="InvalidOperationException" />。</para>
@@ -312,8 +336,8 @@ internal sealed unsafe class VulkanContext : IDisposable
     ///     </para>
     /// </remarks>
     /// <exception cref="InvalidOperationException">
-    ///     <para>Instance 尚未初始化，或已存在逻辑设备。</para>
-    ///     <para>The instance is not initialized, or a logical device already exists.</para>
+    ///     <para>Instance 尚未初始化；或逻辑设备已存在且已被标记为不可用（可复用的既有设备直接返回）。</para>
+    ///     <para>The instance is not initialized, or a logical device already exists and is marked unusable (a reusable existing device simply returns).</para>
     /// </exception>
     /// <exception cref="NotSupportedException">
     ///     <para>没有任何候选设备能同时满足图形、呈现与交换链要求。</para>
@@ -322,7 +346,15 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal void InitializeDevice(VkSurfaceKHR surface)
     {
         if (_instance.IsNull) throw new InvalidOperationException("必须先初始化 Vulkan Instance 才能创建逻辑设备。");
-        if (_device.IsNotNull) return;
+        if (_device.IsNotNull)
+        {
+            // 已被标记为不可用的设备上可能仍有未终结的工作，在显式销毁前不能叠加新设备。
+            if (_deviceUnusable)
+                throw new InvalidOperationException("当前逻辑设备已不可用，必须先调用 DestroyDevice() 才能重新创建逻辑设备。");
+
+            return;
+        }
+
         if (surface.IsNull) throw new ArgumentException("呈现表面句柄不能为空。", nameof(surface));
 
         VkInstanceApi api = InstanceApi;
@@ -391,12 +423,20 @@ internal sealed unsafe class VulkanContext : IDisposable
     }
 
     /// <summary>
-    ///     <para>等待设备空闲后销毁逻辑设备，保留 Instance 以便后续重建。</para>
-    ///     <para>Waits for device idle and destroys the logical device while keeping the instance for later recreation.</para>
+    ///     <para>确认并释放全部已登记的在途子对象后，等待设备空闲并销毁逻辑设备，保留 Instance 以便后续重建。</para>
+    ///     <para>Confirms and releases every retained in-flight child object, then waits for device idle and destroys the logical device while keeping the instance for later recreation.</para>
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    ///     <para>仍有完成态无法确认的在途资源；此时不销毁逻辑设备，待确认后需再次调用。</para>
+    ///     <para>In-flight resources whose completion is still unconfirmed remain; the logical device is not destroyed and the call must be repeated after confirmation.</para>
+    /// </exception>
     internal void DestroyDevice()
     {
         if (_device.IsNull) return;
+
+        // 登记的在途句柄完成态未确认时保留逻辑设备，否则后续清理会落在已销毁的设备上。
+        if (!TryReleaseRetainedResources())
+            throw new InvalidOperationException("仍有完成态无法确认的在途资源，逻辑设备暂不能销毁。");
 
         if (_deviceApi is not null)
         {
@@ -414,16 +454,114 @@ internal sealed unsafe class VulkanContext : IDisposable
         NativeR16UnormLinearFilterSupported = false;
         NativeR16G16UnormTextureSupported = false;
         NativeR16G16UnormLinearFilterSupported = false;
+        _deviceUnusable = false;
     }
 
     /// <summary>
-    ///     <para>按设备、调试回调、Instance、Loader 的顺序释放全部 Vulkan 资源。</para>
-    ///     <para>Releases all Vulkan resources in device, debug messenger, instance and loader order.</para>
+    ///     <para>把当前逻辑设备标记为不可用；仅置位标志，不销毁任何对象，重复调用是幂等的。</para>
+    ///     <para>Marks the current logical device as unusable; only sets a flag without destroying any object, and repeated calls are idempotent.</para>
     /// </summary>
+    internal void MarkDeviceUnusable() => _deviceUnusable = true;
+
+    /// <summary>
+    ///     <para>预先为挂起在途子对象清理队列扩容至少一个槽位，确保后续在提交失败回滚路径上调用 <see cref="RetainPendingResources" /> 时不产生托管堆分配。</para>
+    ///     <para>Pre-reserves at least one slot in the retained pending-resource queue so a subsequent <see cref="RetainPendingResources" /> call on a submit-failure rollback path performs zero managed allocations.</para>
+    /// </summary>
+    internal void ReservePendingResourceSlot()
+    {
+        _retainedPendingResources ??= new List<Action>(1);
+        _retainedPendingResources.EnsureCapacity(_retainedPendingResources.Count + 1);
+    }
+
+    /// <summary>
+    ///     <para>登记一个完成态尚未确认的在途子对象的清理动作，由本上下文在确认 GPU 终结后代为执行。</para>
+    ///     <para>Registers the cleanup action of an in-flight child object whose completion is unconfirmed; this context runs it on the object's behalf once GPU termination is confirmed.</para>
+    /// </summary>
+    /// <param name="releasePendingResources">
+    ///     <para>销毁该子对象全部句柄的动作；执行时逻辑设备必须仍然存在。</para>
+    ///     <para>The action that destroys every handle of that child object; the logical device must still exist when it runs.</para>
+    /// </param>
+    /// <exception cref="ArgumentNullException">
+    ///     <para><paramref name="releasePendingResources" /> 为 <see langword="null" />。</para>
+    ///     <para><paramref name="releasePendingResources" /> is <see langword="null" />.</para>
+    /// </exception>
+    internal void RetainPendingResources(Action releasePendingResources)
+    {
+        ArgumentNullException.ThrowIfNull(releasePendingResources);
+
+        _retainedPendingResources ??= new List<Action>();
+        _retainedPendingResources.Add(releasePendingResources);
+    }
+
+    /// <summary>
+    ///     <para>尝试释放全部已登记的在途子对象：先确认 GPU 已终结，再按登记的逆序执行清理动作。</para>
+    ///     <para>Attempts to release every retained in-flight child object: confirms GPU termination first, then runs the cleanup actions in reverse registration order.</para>
+    /// </summary>
+    /// <returns>
+    ///     <para>当前没有任何未确认的挂起资源时为 <see langword="true" />（包括从未登记、设备已不存在，或本次已全部释放）；完成态仍无法确认、登记保持不变时为 <see langword="false" />。</para>
+    ///     <para><see langword="true" /> when no unconfirmed pending resource remains (never registered, device already gone, or all released now); <see langword="false" /> when completion is still unconfirmed and the registrations are kept.</para>
+    /// </returns>
+    /// <remarks>
+    ///     <para>
+    ///         没有任何登记时直接返回，不产生额外的设备等待。<c>vkDeviceWaitIdle</c> 返回 <c>VK_ERROR_DEVICE_LOST</c>
+    ///         同样视为全部已提交操作均已终结，允许销毁子对象；其他失败则不执行任何清理动作。
+    ///     </para>
+    ///     <para>
+    ///         Returns immediately without any extra device wait when nothing is registered. <c>VK_ERROR_DEVICE_LOST</c> from
+    ///         <c>vkDeviceWaitIdle</c> is equally treated as "all submitted operations have terminated", permitting child objects
+    ///         to be destroyed; any other failure leaves every cleanup action unexecuted.
+    ///     </para>
+    /// </remarks>
+    internal bool TryReleaseRetainedResources()
+    {
+        List<Action>? pending = _retainedPendingResources;
+        if (pending is null || pending.Count == 0) return true;
+
+        // 设备已不存在时登记的句柄随之失效，直接丢弃登记。
+        if (_device.IsNull || _deviceApi is null)
+        {
+            _retainedPendingResources = null;
+            return true;
+        }
+
+        VkResult idleResult = _deviceApi.vkDeviceWaitIdle();
+        if (idleResult != VkResult.Success && idleResult != VkResult.ErrorDeviceLost) return false;
+
+        // 先出队再执行：每个动作至多执行一次，执行期间再次进入本方法也不会重复销毁。
+        while (pending.Count > 0)
+        {
+            Action releasePendingResources = pending[^1];
+            pending.RemoveAt(pending.Count - 1);
+            releasePendingResources();
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>按设备、调试回调、Instance、Loader 的顺序释放全部 Vulkan 资源；仍有完成态无法确认的在途资源时，保留设备、调试回调与 Instance 并记录 <see cref="LastError" />。</para>
+    ///     <para>Releases all Vulkan resources in device, debug messenger, instance and loader order; when in-flight resources remain whose completion is unconfirmed, it keeps the device, debug messenger and instance and records <see cref="LastError" />.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         保留分支有意选择泄漏而不是在设备销毁后清理在途句柄；对象同样视为已释放，后续调用为空操作。
+    ///     </para>
+    ///     <para>
+    ///         The retaining branch deliberately leaks rather than cleaning in-flight handles after device destruction; the object is
+    ///         still treated as disposed and later calls are no-ops.
+    ///     </para>
+    /// </remarks>
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+
+        // 在途句柄的完成态仍无法确认时保留设备、调试回调与 Instance：泄漏优于在设备销毁后清理句柄。
+        if (!TryReleaseRetainedResources())
+        {
+            LastError = "仍有完成态无法确认的在途资源，已保留逻辑设备、调试回调与 Instance，未执行 Vulkan 关闭。";
+            return;
+        }
 
         DestroyDevice();
 

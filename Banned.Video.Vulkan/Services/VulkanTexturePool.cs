@@ -9,12 +9,12 @@ namespace Banned.Video.Vulkan.Services;
 /// </summary>
 /// <remarks>
 ///     <para>
-///         源分辨率域（依次存放 YUV 转 RGB 与 HDR 色调映射输出）与目标分辨率域（存放缩放输出）各自持有独立的描述符池与图像资源，
+///         源分辨率域（依次存放 YUV 转 RGB、去色带与 HDR 色调映射输出）与目标分辨率域（存放缩放输出）各自持有独立的描述符池与图像资源，
 ///         因此视频分辨率变化只重建源域，Swapchain 尺寸变化只重建目标域，互不影响。每个域按帧槽持有图像以避免帧间写后写竞争；
 ///         源域每槽持有 <see cref="SourceImagesPerSlot" /> 张图像并独立跟踪各自的布局，热路径只读取已缓存的句柄，零托管堆分配。
 ///     </para>
 ///     <para>
-///         The source-resolution domain (holding the YUV-to-RGB and HDR tone mapping outputs in sequence) and the target-resolution
+///         The source-resolution domain (holding the YUV-to-RGB, Deband, and HDR tone mapping outputs in sequence) and the target-resolution
 ///         domain (scaled output) each own an independent descriptor pool and image set, so video resolution changes rebuild only
 ///         the source domain while swapchain resizes rebuild only the target domain. Each domain holds images per frame slot to
 ///         avoid write-after-write hazards across frames in flight; every source-domain slot holds
@@ -31,8 +31,8 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
     internal const int FrameSlotCount = 2;
 
     /// <summary>
-    ///     <para>源分辨率域每个帧槽持有的图像数量（Ping-Pong 双缓冲：0 存放 YUV 转 RGB 输出，1 存放 HDR 色调映射输出）。</para>
-    ///     <para>The number of images held per frame slot in the source-resolution domain (Ping-Pong double buffering: 0 holds the YUV-to-RGB output and 1 holds the HDR tone mapping output).</para>
+    ///     <para>源分辨率域每个帧槽持有的图像数量（Ping-Pong 双缓冲：0 存放 YUV 转 RGB 输出，1 存放去色带或 HDR 色调映射输出；两者同时启用时色调映射回写索引 0）。</para>
+    ///     <para>The number of images held per frame slot in the source-resolution domain (Ping-Pong double buffering: 0 holds the YUV-to-RGB output and 1 holds the Deband or HDR tone mapping output; with both enabled, tone mapping writes back to index 0).</para>
     /// </summary>
     internal const int SourceImagesPerSlot = 2;
 

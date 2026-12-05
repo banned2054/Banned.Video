@@ -10,22 +10,22 @@ using VulkanApi = Vortice.Vulkan.Vulkan;
 namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
-///     <para>录制视频帧的 YUV 转 RGB、HDR 转 SDR 色调映射、缩放与最终呈现四个渲染 Pass，并管理管线、描述符布局、双域纹理池与帧缓冲。</para>
-///     <para>Records the YUV-to-RGB, HDR-to-SDR tone mapping, scaling, and final presentation passes for video frames, and owns the pipelines, descriptor layouts, two-domain texture pool, and framebuffers.</para>
+///     <para>录制视频帧的 YUV 转 RGB、去色带、HDR 转 SDR 色调映射、缩放与带蓝噪声抖动的最终呈现 Pass，并管理管线、描述符布局、双域纹理池、蓝噪声纹理与帧缓冲。</para>
+///     <para>Records the YUV-to-RGB, Deband, HDR-to-SDR tone mapping, scaling, and final presentation passes (with blue-noise dithering) for video frames, and owns the pipelines, descriptor layouts, two-domain texture pool, blue-noise texture, and framebuffers.</para>
 /// </summary>
 /// <remarks>
 ///     <para>
-///         源分辨率 YUV 转 RGB 与 HDR 色调映射两个中间 Pass 在源域 Ping-Pong 图像间依次读写，目标分辨率缩放 Pass 写入
+///         源分辨率 YUV 转 RGB、去色带（按需）与 HDR 色调映射（直通时跳过）三个 Pass 在源域 Ping-Pong 图像间依次读写，目标分辨率缩放 Pass 写入
 ///         <c>VK_FORMAT_R16G16B16A16_SFLOAT</c> 纹理，最终呈现 Pass 直接写入 Swapchain 图像。所有图像布局转换都由本类型在录制期用显式
 ///         <c>vkCmdPipelineBarrier</c> 完成，RenderPass 的初始与最终布局保持一致，不产生隐式转换。
 ///         录制热路径严格零托管堆分配。
 ///     </para>
 ///     <para>
-///         The source-resolution YUV-to-RGB and HDR tone mapping passes read and write successive images of the source-domain
-///         Ping-Pong pair, the target-resolution scaling pass writes to <c>VK_FORMAT_R16G16B16A16_SFLOAT</c> textures, and the
-///         final presentation pass writes directly to the swapchain image. Every image layout transition is recorded explicitly
-///         with <c>vkCmdPipelineBarrier</c>, while render passes keep identical initial and final layouts so no implicit
-///         transitions occur. Recording performs zero managed heap allocations.
+///         The source-resolution YUV-to-RGB, Deband (on demand), and HDR tone mapping (skipped when passing through) passes
+///         read and write successive images of the source-domain Ping-Pong pair, the target-resolution scaling pass writes to
+///         <c>VK_FORMAT_R16G16B16A16_SFLOAT</c> textures, and the final presentation pass writes directly to the swapchain image.
+///         Every image layout transition is recorded explicitly with <c>vkCmdPipelineBarrier</c>, while render passes keep
+///         identical initial and final layouts so no implicit transitions occur. Recording performs zero managed heap allocations.
 ///     </para>
 /// </remarks>
 internal sealed unsafe class VulkanRenderer : IDisposable
@@ -34,8 +34,10 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     private const uint YuvPlaneBindingCount = 3;
     private const int FullscreenVertexCount = 3;
     private const uint YuvPushConstantSize = 96;
+    private const uint DebandPushConstantSize = 32;
     private const uint HdrToneMapPushConstantSize = 80;
     private const uint ScalePushConstantSize = 48;
+    private const uint PresentPushConstantSize = 16;
     private const VkFormat IntermediateFormat = VkFormat.R16G16B16A16Sfloat;
 
     // 入口点名称只在管线创建路径使用；静态 UTF-8 缓冲区避免每次创建时重新编码。
@@ -52,6 +54,7 @@ internal sealed unsafe class VulkanRenderer : IDisposable
 
     private VkShaderModule _fullscreenVertexModule;
     private VkShaderModule _yuvToRgbFragmentModule;
+    private VkShaderModule _debandFragmentModule;
     private VkShaderModule _hdrToneMapFragmentModule;
     private VkShaderModule _scaleFragmentModule;
     private VkShaderModule _presentVideoFragmentModule;
@@ -60,18 +63,24 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     private VkDescriptorSetLayout _singleTextureDescriptorSetLayout;
 
     private VkPipelineLayout _yuvPipelineLayout;
+    private VkPipelineLayout _debandPipelineLayout;
     private VkPipelineLayout _hdrToneMapPipelineLayout;
     private VkPipelineLayout _scalePipelineLayout;
     private VkPipelineLayout _presentPipelineLayout;
 
     private VkPipeline _yuvPipeline;
+    private VkPipeline _debandPipeline;
     private VkPipeline _hdrToneMapPipeline;
     private VkPipeline _scalePipeline;
     private VkPipeline _presentPipeline = VkPipeline.Null;
 
+    // 蓝噪声纹理分两阶段初始化：构造期只创建对象，上传由引擎在登记本对象后调用 UploadStaticResources 触发。
+    private VulkanBlueNoiseTexture? _blueNoiseTexture;
+
     private VkRenderPass _intermediateRenderPass;
     private VkRenderPass _presentRenderPass = VkRenderPass.Null;
     private VkFormat _presentFormat = VkFormat.Undefined;
+    private float _presentDitherScale;
 
     private VkFramebuffer[] _presentFramebuffers = Array.Empty<VkFramebuffer>();
 
@@ -82,8 +91,8 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     private bool _disposed;
 
     /// <summary>
-    ///     <para>加载内置着色器，创建描述符集布局、管线布局与中间 Pass 管线，并初始化双域中间纹理池。</para>
-    ///     <para>Loads built-in shaders, creates descriptor set layouts, pipeline layouts, and intermediate pipelines, and initializes the two-domain intermediate texture pool.</para>
+    ///     <para>加载内置着色器，创建描述符集布局、管线布局与中间 Pass 管线，初始化双域中间纹理池，并创建蓝噪声纹理对象（其上传延后到 <see cref="UploadStaticResources" />）。</para>
+    ///     <para>Loads built-in shaders, creates descriptor set layouts, pipeline layouts and intermediate pipelines, initializes the two-domain intermediate texture pool, and creates the blue-noise texture object (whose upload is deferred to <see cref="UploadStaticResources" />).</para>
     /// </summary>
     /// <param name="context">
     ///     <para>已创建逻辑设备的 Vulkan 上下文。</para>
@@ -108,6 +117,12 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         if (sizeof(ScalePushConstants) != ScalePushConstantSize)
             throw new InvalidOperationException($"ScalePushConstants 大小应为 {ScalePushConstantSize} 字节，实际为 {sizeof(ScalePushConstants)} 字节。");
 
+        if (sizeof(DebandPushConstants) != DebandPushConstantSize)
+            throw new InvalidOperationException($"DebandPushConstants 大小应为 {DebandPushConstantSize} 字节，实际为 {sizeof(DebandPushConstants)} 字节。");
+
+        if (sizeof(PresentPushConstants) != PresentPushConstantSize)
+            throw new InvalidOperationException($"PresentPushConstants 大小应为 {PresentPushConstantSize} 字节，实际为 {sizeof(PresentPushConstants)} 字节。");
+
         _context = context;
         _swapchain = swapchain;
         _deviceApi = context.DeviceApi;
@@ -118,23 +133,31 @@ internal sealed unsafe class VulkanRenderer : IDisposable
 
         try
         {
+            // 蓝噪声纹理在构造期只创建对象并录制上传命令，不向队列提交；上传由引擎登记本对象后调用 UploadStaticResources 触发，
+            // 因此无论创建或上传在哪一步失败，本对象与它都已在引擎的所有权链上。
+            _blueNoiseTexture = new VulkanBlueNoiseTexture(context, _singleTextureDescriptorSetLayout);
+
             _yuvDescriptorSetLayout = CreateYuvDescriptorSetLayout();
 
             _fullscreenVertexModule = CreateShaderModule(BuiltInShaders.FullscreenVertex, "fullscreen.vert");
             _yuvToRgbFragmentModule = CreateShaderModule(BuiltInShaders.YuvToRgbFragment, "yuv_to_rgb.frag");
+            _debandFragmentModule = CreateShaderModule(BuiltInShaders.DebandFragment, "deband.frag");
             _hdrToneMapFragmentModule = CreateShaderModule(BuiltInShaders.HdrToneMapFragment, "hdr_tonemap.frag");
             _scaleFragmentModule = CreateShaderModule(BuiltInShaders.ScaleFragment, "scale.frag");
             _presentVideoFragmentModule = CreateShaderModule(BuiltInShaders.PresentVideoFragment, "present_video.frag");
 
             _yuvPipelineLayout = CreatePipelineLayout(_yuvDescriptorSetLayout, YuvPushConstantSize);
+            _debandPipelineLayout = CreatePipelineLayout(_singleTextureDescriptorSetLayout, DebandPushConstantSize);
             _hdrToneMapPipelineLayout = CreatePipelineLayout(_singleTextureDescriptorSetLayout, HdrToneMapPushConstantSize);
             _scalePipelineLayout = CreatePipelineLayout(_singleTextureDescriptorSetLayout, ScalePushConstantSize);
-            _presentPipelineLayout = CreatePipelineLayout(_singleTextureDescriptorSetLayout, 0);
+            _presentPipelineLayout = CreatePipelineLayout(_singleTextureDescriptorSetLayout, _singleTextureDescriptorSetLayout, PresentPushConstantSize);
 
             _intermediateRenderPass = _renderPassCache.GetIntermediate(IntermediateFormat);
 
             _yuvPipeline = CreatePipeline(
                 _intermediateRenderPass, _yuvPipelineLayout, _fullscreenVertexModule, _yuvToRgbFragmentModule, "yuv_to_rgb");
+            _debandPipeline = CreatePipeline(
+                _intermediateRenderPass, _debandPipelineLayout, _fullscreenVertexModule, _debandFragmentModule, "deband");
             _hdrToneMapPipeline = CreatePipeline(
                 _intermediateRenderPass, _hdrToneMapPipelineLayout, _fullscreenVertexModule, _hdrToneMapFragmentModule, "hdr_tonemap");
             _scalePipeline = CreatePipeline(
@@ -269,6 +292,39 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     }
 
     /// <summary>
+    ///     <para>提交蓝噪声抖动查找表的一次性上传并阻塞等待完成；每次挂载表面时在建立呈现资源之前调用一次，不在每帧路径调用。</para>
+    ///     <para>Submits the one-shot upload of the blue-noise dither lookup table and blocks until it completes; called once per surface attachment before the presentation resources are created, never on the per-frame path.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         调用方必须已把本对象登记进所有权链，上传失败时才能沿同一条释放路径销毁已创建的句柄。
+    ///         上传成功后重复调用为空操作；Swapchain 重建时不重复上传。
+    ///     </para>
+    ///     <para>
+    ///         The caller must already have registered this object in its ownership chain so that a failed upload destroys the
+    ///         created handles along the same release path. Repeated calls are no-ops once the upload has succeeded, and the
+    ///         upload is not repeated on swapchain rebuilds.
+    ///     </para>
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">
+    ///     <para>本对象已释放。</para>
+    ///     <para>This object has been disposed.</para>
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    ///     <para>逻辑设备已不存在，或上传因设备丢失、等待 Fence 失败而未完成。</para>
+    ///     <para>The logical device is gone, or the upload did not complete because the device was lost or the fence wait failed.</para>
+    /// </exception>
+    /// <exception cref="Vortice.Vulkan.VkException">
+    ///     <para>上传命令提交失败且确定未被队列接收。</para>
+    ///     <para>The upload command submission failed and was definitely not accepted by the queue.</para>
+    /// </exception>
+    internal void UploadStaticResources()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _blueNoiseTexture!.Upload();
+    }
+
+    /// <summary>
     ///     <para>当尚未提交任何视频帧时，仅对指定 Swapchain 图像执行一次清屏为纯黑不透明的呈现通道。</para>
     ///     <para>Executes a single clear-to-opaque-black presentation pass on the specified swapchain image when no video frame has been submitted yet.</para>
     /// </summary>
@@ -293,18 +349,22 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     }
 
     /// <summary>
-    ///     <para>录制 YUV 转 RGB（源分辨率）、HDR 转 SDR 色调映射（源分辨率，直通时跳过）、Letterbox 缩放（目标分辨率）与最终呈现四个 Pass，全程零托管堆分配。</para>
-    ///     <para>Records the YUV-to-RGB (source resolution), HDR-to-SDR tone mapping (source resolution, skipped when passing through), letterbox scaling (target resolution), and final presentation passes with zero managed heap allocations.</para>
+    ///     <para>录制 YUV 转 RGB（源分辨率）、去色带（源分辨率，关闭时跳过）、HDR 转 SDR 色调映射（源分辨率，直通时跳过）、Letterbox 缩放（目标分辨率）与带蓝噪声抖动的最终呈现 Pass，全程零托管堆分配。</para>
+    ///     <para>Records the YUV-to-RGB (source resolution), Deband (source resolution, skipped when disabled), HDR-to-SDR tone mapping (source resolution, skipped when passing through), letterbox scaling (target resolution), and final presentation pass with blue-noise dithering, with zero managed heap allocations.</para>
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         色调映射 Pass 是否执行由 <see cref="HdrToneMapParameters.NeedsPass" /> 决定：源与目标的色域及传输函数完全一致
-    ///         （SDR 直通）时跳过该 Pass，缩放直接采样 YUV 转 RGB 的输出，不产生任何额外读写。
+    ///         去色带 Pass 是否执行由 <see cref="DebandParameters.NeedsPass" /> 决定，色调映射 Pass 是否执行由
+    ///         <see cref="HdrToneMapParameters.NeedsPass" /> 决定。两者都在源域 Ping-Pong 图像间读写：YUV 转 RGB 固定写入索引 0，
+    ///         每个被启用的中间 Pass 读取当前有效图像并写入另一张，缩放始终采样最后一张被写入的图像。
+    ///         因此两种开关的任意组合下缩放的输入都正确，被跳过的 Pass 不产生任何额外读写。
     ///     </para>
     ///     <para>
-    ///         Whether the tone mapping pass runs is decided by <see cref="HdrToneMapParameters.NeedsPass" />: when source and target
-    ///         share the same primaries and transfer function (SDR pass-through), the pass is skipped and scaling samples the
-    ///         YUV-to-RGB output directly without any additional read or write.
+    ///         Whether the Deband pass runs is decided by <see cref="DebandParameters.NeedsPass" /> and whether the tone mapping
+    ///         pass runs by <see cref="HdrToneMapParameters.NeedsPass" />. Both read and write successive images of the
+    ///         source-domain Ping-Pong pair: YUV-to-RGB always writes index 0, each enabled intermediate pass reads the current
+    ///         image and writes the other one, and scaling always samples the image written last. Scaling therefore receives the
+    ///         correct input for every combination of the two switches, and a skipped pass performs no additional read or write.
     ///     </para>
     /// </remarks>
     /// <param name="cmd">
@@ -352,10 +412,12 @@ internal sealed unsafe class VulkanRenderer : IDisposable
 
         // 色调映射参数为纯值类型计算，零堆分配；SDR 同色域同传输函数时 NeedsPass 为 false。
         HdrToneMapParameters toneMap = ColorPipelineMath.ComputeHdrToneMapParameters(desc, options);
+        DebandParameters deband = ColorPipelineMath.ComputeDebandParameters(options);
 
         // Stage 1：YUV 平面纹理 → 源分辨率 RGBA16F（源域 Ping-Pong 0）。
-        TransitionSourceForColorAttachment(cmd, frameSlot, 0);
-        BeginPass(cmd, _sourceFramebuffers[SourceFramebufferIndex(frameSlot, 0)], _intermediateRenderPass, _sourceExtent);
+        int currentSourceIndex = 0;
+        TransitionSourceForColorAttachment(cmd, frameSlot, currentSourceIndex);
+        BeginPass(cmd, _sourceFramebuffers[SourceFramebufferIndex(frameSlot, currentSourceIndex)], _intermediateRenderPass, _sourceExtent);
         BindPipelineAndDescriptor(cmd, _yuvPipeline, _yuvPipelineLayout, frame.DescriptorSet);
 
         YuvToRgbPushConstants yuvConstants = new()
@@ -377,15 +439,43 @@ internal sealed unsafe class VulkanRenderer : IDisposable
             cmd, _yuvPipelineLayout, VkShaderStageFlags.Fragment, 0, YuvPushConstantSize, &yuvConstants);
         _deviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
         _deviceApi.vkCmdEndRenderPass(cmd);
-        TransitionSourceToShaderRead(cmd, frameSlot, 0);
+        TransitionSourceToShaderRead(cmd, frameSlot, currentSourceIndex);
 
-        // Stage 4：HDR 转 SDR 色调映射，读源域 Ping-Pong 0、写源域 Ping-Pong 1；直通时整段跳过。
-        int scaleInputIndex = 0;
+        // Stage 2：去色带，读当前有效源域图像、写另一张（单 Pass）；关闭时整段跳过。
+        if (deband.NeedsPass)
+        {
+            int nextSourceIndex = 1 - currentSourceIndex;
+            TransitionSourceForColorAttachment(cmd, frameSlot, nextSourceIndex);
+            BeginPass(cmd, _sourceFramebuffers[SourceFramebufferIndex(frameSlot, nextSourceIndex)], _intermediateRenderPass, _sourceExtent);
+            BindPipelineAndDescriptor(cmd, _debandPipeline, _debandPipelineLayout,
+                                      _texturePool.GetSourceDescriptor(frameSlot, currentSourceIndex));
+
+            // 采样偏移以源像素为单位计算，因此把源尺寸与其倒数一并传给着色器；种子固定为 0，静态帧不随时间蠕动。
+            DebandPushConstants debandConstants = new()
+            {
+                SrcSize = new Vector2(desc.Width, desc.Height),
+                InvSrcSize = new Vector2(1f / desc.Width, 1f / desc.Height),
+                Threshold = deband.Threshold,
+                Range = deband.Range,
+                Iterations = deband.Iterations,
+                Seed = 0u,
+            };
+            _deviceApi.vkCmdPushConstants(
+                cmd, _debandPipelineLayout, VkShaderStageFlags.Fragment, 0, DebandPushConstantSize, &debandConstants);
+            _deviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
+            _deviceApi.vkCmdEndRenderPass(cmd);
+            TransitionSourceToShaderRead(cmd, frameSlot, nextSourceIndex);
+            currentSourceIndex = nextSourceIndex;
+        }
+
+        // Stage 4：HDR 转 SDR 色调映射，读当前有效源域图像、写另一张；直通时整段跳过。
         if (toneMap.NeedsPass)
         {
-            TransitionSourceForColorAttachment(cmd, frameSlot, 1);
-            BeginPass(cmd, _sourceFramebuffers[SourceFramebufferIndex(frameSlot, 1)], _intermediateRenderPass, _sourceExtent);
-            BindPipelineAndDescriptor(cmd, _hdrToneMapPipeline, _hdrToneMapPipelineLayout, _texturePool.GetSourceDescriptor(frameSlot, 0));
+            int nextSourceIndex = 1 - currentSourceIndex;
+            TransitionSourceForColorAttachment(cmd, frameSlot, nextSourceIndex);
+            BeginPass(cmd, _sourceFramebuffers[SourceFramebufferIndex(frameSlot, nextSourceIndex)], _intermediateRenderPass, _sourceExtent);
+            BindPipelineAndDescriptor(cmd, _hdrToneMapPipeline, _hdrToneMapPipelineLayout,
+                                      _texturePool.GetSourceDescriptor(frameSlot, currentSourceIndex));
 
             // 传输函数按 TransferFunction 枚举整数值编码，与着色器的常量约定一致。
             HdrToneMapPushConstants toneMapConstants = new()
@@ -403,15 +493,15 @@ internal sealed unsafe class VulkanRenderer : IDisposable
                 cmd, _hdrToneMapPipelineLayout, VkShaderStageFlags.Fragment, 0, HdrToneMapPushConstantSize, &toneMapConstants);
             _deviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
             _deviceApi.vkCmdEndRenderPass(cmd);
-            TransitionSourceToShaderRead(cmd, frameSlot, 1);
-            scaleInputIndex = 1;
+            TransitionSourceToShaderRead(cmd, frameSlot, nextSourceIndex);
+            currentSourceIndex = nextSourceIndex;
         }
 
         // Stage 5：源分辨率 RGBA16F → 目标分辨率 RGBA16F（支持 Bilinear 与 Catmull-Rom，保持宽高比居中）。
         TransitionTargetForColorAttachment(cmd, frameSlot);
         BeginPass(cmd, _targetFramebuffers[frameSlot], _intermediateRenderPass, swapchainExtent);
         BindPipelineAndDescriptor(
-            cmd, _scalePipeline, _scalePipelineLayout, _texturePool.GetSourceDescriptor(frameSlot, scaleInputIndex));
+            cmd, _scalePipeline, _scalePipelineLayout, _texturePool.GetSourceDescriptor(frameSlot, currentSourceIndex));
 
         Vector4 contentRect = ColorPipelineMath.ComputeLetterboxRect(
             desc.Width, desc.Height, (int)swapchainExtent.width, (int)swapchainExtent.height);
@@ -431,17 +521,26 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         _deviceApi.vkCmdEndRenderPass(cmd);
         TransitionTargetToShaderRead(cmd, frameSlot);
 
-        // Present：目标分辨率 RGBA16F → Swapchain UNORM 图像。
+        // Stage 6：目标分辨率 RGBA16F → Swapchain UNORM 图像；开启时叠加 64x64 蓝噪声抖动，由着色器显式保住 0/1 端点。
         BeginPass(cmd, _presentFramebuffers[imageIndex], _presentRenderPass, swapchainExtent);
-        BindPipelineAndDescriptor(
-            cmd, _presentPipeline, _presentPipelineLayout, _texturePool.GetTargetDescriptor(frameSlot));
+        BindPresentDescriptors(cmd, frameSlot);
+
+        PresentPushConstants presentConstants = new()
+        {
+            DitherScale = _presentDitherScale,
+            DitherEnabled = options.DitherEnabled ? 1 : 0,
+            Reserved0 = 0,
+            Reserved1 = 0,
+        };
+        _deviceApi.vkCmdPushConstants(
+            cmd, _presentPipelineLayout, VkShaderStageFlags.Fragment, 0, PresentPushConstantSize, &presentConstants);
         _deviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
         _deviceApi.vkCmdEndRenderPass(cmd);
     }
 
     /// <summary>
-    ///     <para>销毁全部帧缓冲、纹理池、管线、布局、着色器模块与渲染通道缓存。</para>
-    ///     <para>Destroys all framebuffers, the texture pool, pipelines, layouts, shader modules, and the render-pass cache.</para>
+    ///     <para>销毁全部帧缓冲、纹理池、蓝噪声纹理、管线、布局、着色器模块与渲染通道缓存。</para>
+    ///     <para>Destroys all framebuffers, the texture pool, the blue-noise texture, pipelines, layouts, shader modules, and the render-pass cache.</para>
     /// </summary>
     public void Dispose()
     {
@@ -452,6 +551,10 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         DestroySourceResources();
         _texturePool.Dispose();
 
+        // 蓝噪声纹理的描述符集依赖单纹理描述符集布局，必须在该布局销毁之前释放。
+        _blueNoiseTexture?.Dispose();
+        _blueNoiseTexture = null;
+
         if (_context.HasDevice)
         {
             VkDeviceApi deviceApi = _context.DeviceApi;
@@ -459,11 +562,13 @@ internal sealed unsafe class VulkanRenderer : IDisposable
             if (_presentPipeline.IsNotNull) deviceApi.vkDestroyPipeline(_presentPipeline);
             if (_scalePipeline.IsNotNull) deviceApi.vkDestroyPipeline(_scalePipeline);
             if (_hdrToneMapPipeline.IsNotNull) deviceApi.vkDestroyPipeline(_hdrToneMapPipeline);
+            if (_debandPipeline.IsNotNull) deviceApi.vkDestroyPipeline(_debandPipeline);
             if (_yuvPipeline.IsNotNull) deviceApi.vkDestroyPipeline(_yuvPipeline);
 
             if (_presentPipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(_presentPipelineLayout);
             if (_scalePipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(_scalePipelineLayout);
             if (_hdrToneMapPipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(_hdrToneMapPipelineLayout);
+            if (_debandPipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(_debandPipelineLayout);
             if (_yuvPipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(_yuvPipelineLayout);
 
             if (_yuvDescriptorSetLayout.IsNotNull) deviceApi.vkDestroyDescriptorSetLayout(_yuvDescriptorSetLayout);
@@ -473,6 +578,7 @@ internal sealed unsafe class VulkanRenderer : IDisposable
             if (_presentVideoFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_presentVideoFragmentModule);
             if (_scaleFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_scaleFragmentModule);
             if (_hdrToneMapFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_hdrToneMapFragmentModule);
+            if (_debandFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_debandFragmentModule);
             if (_yuvToRgbFragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(_yuvToRgbFragmentModule);
             if (_fullscreenVertexModule.IsNotNull) deviceApi.vkDestroyShaderModule(_fullscreenVertexModule);
         }
@@ -480,16 +586,19 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         _presentPipeline = VkPipeline.Null;
         _scalePipeline = VkPipeline.Null;
         _hdrToneMapPipeline = VkPipeline.Null;
+        _debandPipeline = VkPipeline.Null;
         _yuvPipeline = VkPipeline.Null;
         _presentPipelineLayout = VkPipelineLayout.Null;
         _scalePipelineLayout = VkPipelineLayout.Null;
         _hdrToneMapPipelineLayout = VkPipelineLayout.Null;
+        _debandPipelineLayout = VkPipelineLayout.Null;
         _yuvPipelineLayout = VkPipelineLayout.Null;
         _yuvDescriptorSetLayout = VkDescriptorSetLayout.Null;
         _singleTextureDescriptorSetLayout = VkDescriptorSetLayout.Null;
         _presentVideoFragmentModule = VkShaderModule.Null;
         _scaleFragmentModule = VkShaderModule.Null;
         _hdrToneMapFragmentModule = VkShaderModule.Null;
+        _debandFragmentModule = VkShaderModule.Null;
         _yuvToRgbFragmentModule = VkShaderModule.Null;
         _fullscreenVertexModule = VkShaderModule.Null;
 
@@ -569,6 +678,14 @@ internal sealed unsafe class VulkanRenderer : IDisposable
             _deviceApi.vkDestroyPipeline(_presentPipeline);
             _presentPipeline = VkPipeline.Null;
         }
+
+        // 抖动的量化步长与呈现目标的 UNORM 位深对应：居中偏移 [-0.5, 0.5) 乘以它后恰好落在半个量化步长之内。
+        _presentDitherScale = format switch
+        {
+            VkFormat.B8G8R8A8Unorm or VkFormat.R8G8B8A8Unorm => 1f / 255f,
+            VkFormat.A2B10G10R10UnormPack32 or VkFormat.A2R10G10B10UnormPack32 => 1f / 1023f,
+            _ => throw new NotSupportedException($"呈现格式 {format} 没有对应的抖动量化步长。"),
+        };
 
         _presentRenderPass = _renderPassCache.GetPresent(format);
         _presentPipeline = CreatePipeline(
@@ -708,6 +825,18 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         _deviceApi.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, pipelineLayout, 0, descriptorSets);
     }
 
+    // 呈现管线绑定两个描述符集：set 0 为当前帧槽的缩放输出，set 1 为常驻的蓝噪声抖动查找表。
+    private void BindPresentDescriptors(VkCommandBuffer cmd, int frameSlot)
+    {
+        _deviceApi.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Graphics, _presentPipeline);
+
+        Span<VkDescriptorSet> descriptorSets = stackalloc VkDescriptorSet[2];
+        descriptorSets[0] = _texturePool.GetTargetDescriptor(frameSlot);
+        descriptorSets[1] = _blueNoiseTexture!.DescriptorSet;
+
+        _deviceApi.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, _presentPipelineLayout, 0, descriptorSets);
+    }
+
     private VkShaderModule CreateShaderModule(ReadOnlySpan<byte> bytecode, string name)
     {
         VkResult result = _deviceApi.vkCreateShaderModule(bytecode, null, out VkShaderModule module);
@@ -779,6 +908,33 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         VkPipelineLayoutCreateInfo createInfo = new()
         {
             setLayoutCount = 1,
+            pSetLayouts = setLayouts,
+            pushConstantRangeCount = pushConstantSize > 0 ? 1u : 0u,
+            pPushConstantRanges = pushConstantSize > 0 ? &pushConstantRange : null,
+        };
+
+        VkResult result = _deviceApi.vkCreatePipelineLayout(in createInfo, out VkPipelineLayout pipelineLayout);
+        VulkanApi.CheckResult(result, "创建管线布局失败。");
+        return pipelineLayout;
+    }
+
+    private VkPipelineLayout CreatePipelineLayout(
+        VkDescriptorSetLayout setLayout0, VkDescriptorSetLayout setLayout1, uint pushConstantSize)
+    {
+        VkDescriptorSetLayout* setLayouts = stackalloc VkDescriptorSetLayout[2];
+        setLayouts[0] = setLayout0;
+        setLayouts[1] = setLayout1;
+
+        VkPushConstantRange pushConstantRange = new()
+        {
+            stageFlags = VkShaderStageFlags.Fragment,
+            offset = 0,
+            size = pushConstantSize,
+        };
+
+        VkPipelineLayoutCreateInfo createInfo = new()
+        {
+            setLayoutCount = 2,
             pSetLayouts = setLayouts,
             pushConstantRangeCount = pushConstantSize > 0 ? 1u : 0u,
             pPushConstantRanges = pushConstantSize > 0 ? &pushConstantRange : null,
@@ -912,6 +1068,18 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         public int Reserved;
     }
 
+    // 与 deband.frag 的同名 Push Constant 块逐分量对应，共 32 字节（vec2 × 2 + float × 2 + int + uint）。
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DebandPushConstants
+    {
+        public Vector2 SrcSize;       // 源纹理宽度、高度（像素）
+        public Vector2 InvSrcSize;    // 源纹理宽、高的倒数
+        public float Threshold;       // 归一化保边阈值
+        public float Range;           // 首轮基础采样半径（源像素单位）
+        public int Iterations;        // 单 Pass 内的多半径采样轮数
+        public uint Seed;             // 空间哈希种子
+    }
+
     // 与 hdr_tonemap.frag 的同名 Push Constant 块逐分量对应，共 80 字节（4 × vec4 + ivec4）。
     [StructLayout(LayoutKind.Sequential)]
     private struct HdrToneMapPushConstants
@@ -936,5 +1104,15 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         public int Reserved1;
         public int Reserved2;
         public int Reserved3;
+    }
+
+    // 与 present_video.frag 的同名 Push Constant 块逐分量对应，共 16 字节（float + int × 3）。
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PresentPushConstants
+    {
+        public float DitherScale;     // 抖动量化步长：8-bit UNORM 为 1.0 / 255.0，10-bit 为 1.0 / 1023.0
+        public int DitherEnabled;     // 0 = 关闭 / 1 = 启用蓝噪声抖动
+        public int Reserved0;         // 保留为 0
+        public int Reserved1;         // 保留为 0
     }
 }

@@ -77,8 +77,8 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
     ///     <para>Gets or sets the active video rendering pipeline options.</para>
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">
-    ///     <para>设置的 <see cref="VideoRenderOptions" /> 未通过 <see cref="VideoRenderOptions.Validate" />：缩放滤镜或目标传输函数不是已定义的有效值，或 <see cref="VideoRenderOptions.PeakNits" />、<see cref="VideoRenderOptions.TargetNits" /> 不是有限值或超出允许范围。</para>
-    ///     <para>The specified <see cref="VideoRenderOptions" /> fails <see cref="VideoRenderOptions.Validate" />: the scaling filter or target transfer function is not a defined valid value, or <see cref="VideoRenderOptions.PeakNits" /> / <see cref="VideoRenderOptions.TargetNits" /> is non-finite or outside its allowed range.</para>
+    ///     <para>设置的 <see cref="VideoRenderOptions" /> 未通过 <see cref="VideoRenderOptions.Validate" />：缩放滤镜或目标传输函数不是已定义的有效值，<see cref="VideoRenderOptions.PeakNits" />、<see cref="VideoRenderOptions.TargetNits" /> 不是有限值或超出允许范围，<see cref="VideoRenderOptions.DebandIterations" /> 超出 <c>[1, 4]</c>，或 <see cref="VideoRenderOptions.DebandThreshold" />、<see cref="VideoRenderOptions.DebandRange" /> 不是有限值或超出各自允许范围。</para>
+    ///     <para>The specified <see cref="VideoRenderOptions" /> fails <see cref="VideoRenderOptions.Validate" />: the scaling filter or target transfer function is not a defined valid value, <see cref="VideoRenderOptions.PeakNits" /> / <see cref="VideoRenderOptions.TargetNits" /> is non-finite or outside its allowed range, <see cref="VideoRenderOptions.DebandIterations" /> is outside <c>[1, 4]</c>, or <see cref="VideoRenderOptions.DebandThreshold" /> / <see cref="VideoRenderOptions.DebandRange" /> is non-finite or outside its allowed range.</para>
     /// </exception>
     public VideoRenderOptions RenderOptions
     {
@@ -320,6 +320,13 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
         if (swapchain is null || frameSync is null || renderer is null) return;
         if (_surface.IsNull || !_context.HasDevice) return;
 
+        // 设备被标记为不可用后可能仍有完成态未确认的在途工作：停止帧推进并锁死，等待宿主重新附着表面。
+        if (_context.IsDeviceUnusable)
+        {
+            _frameFailed = true;
+            return;
+        }
+
         if (_recreateRequested || _hasPendingResize)
         {
             if (!RecreateSwapchain(swapchain, renderer)) return;
@@ -538,11 +545,13 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
 
     private void EnsureDevice()
     {
-        if (_context.HasDevice && _context.IsDeviceCompatibleWith(_surface)) return;
+        // 已被标记为不可用的设备（丢失或在途资源完成态无法确认）不得复用：与不兼容新表面的设备一样整体重建。
+        if (_context.HasDevice && !_context.IsDeviceUnusable && _context.IsDeviceCompatibleWith(_surface)) return;
 
         if (_context.HasDevice)
         {
-            // 已有设备不支持新表面的呈现队列：先回收全部设备侧资源，再整体重建。
+            // ReleasePresentationResources 在设备不可用时已尝试销毁它；否则先回收全部设备侧资源再销毁逻辑设备。
+            // 完成态仍无法确认时 DestroyDevice 上抛，此时呈现资源已全部释放，设备与登记的在途资源留待下次释放。
             ReleasePresentationResources();
             _context.DestroyDevice();
         }
@@ -567,6 +576,10 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
 
         _frameSync = new VulkanFrameSync(_context);
         _renderer = new VulkanRenderer(_context, swapchain);
+
+        // 蓝噪声抖动查找表每次挂载只上传一次；放在 _renderer 登记之后，上传失败时由统一的释放路径销毁已创建的句柄。
+        _renderer.UploadStaticResources();
+
         _renderer.CreateSwapchainResources();
         _uploader.AttachDevice(_context, _renderer.YuvDescriptorSetLayout);
     }
@@ -632,6 +645,13 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
 
         _frameSync?.Dispose();
         _frameSync = null;
+
+        // 设备已被标记为不可用（丢失或在途资源完成态无法确认）：子对象全部释放后最后销毁逻辑设备，避免被后续挂载复用；仍无法确认时保留设备与登记的资源等待下次释放。
+        if (_context.HasDevice && _context.IsDeviceUnusable)
+        {
+            try { _context.DestroyDevice(); }
+            catch (InvalidOperationException exception) { _lastError = exception.Message; }
+        }
     }
 
     private void DestroySurface()

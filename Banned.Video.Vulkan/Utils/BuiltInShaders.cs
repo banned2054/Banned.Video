@@ -27,6 +27,7 @@ internal static class BuiltInShaders
     private static readonly byte[] s_fullscreenVertex = ReadResource(ResourcePrefix + "fullscreen.vert.spv");
     private static readonly byte[] s_yuvToRgbFragment = ReadResource(ResourcePrefix + "yuv_to_rgb.frag.spv");
     private static readonly byte[] s_hdrToneMapFragment = ReadResource(ResourcePrefix + "hdr_tonemap.frag.spv");
+    private static readonly byte[] s_debandFragment = ReadResource(ResourcePrefix + "deband.frag.spv");
     private static readonly byte[] s_scaleFragment = ReadResource(ResourcePrefix + "scale.frag.spv");
     private static readonly byte[] s_presentVideoFragment = ReadResource(ResourcePrefix + "present_video.frag.spv");
 
@@ -49,14 +50,20 @@ internal static class BuiltInShaders
     internal static ReadOnlySpan<byte> HdrToneMapFragment => s_hdrToneMapFragment;
 
     /// <summary>
+    ///     <para>获取去色带片元着色器的 SPIR-V 字节码。</para>
+    ///     <para>Gets the SPIR-V bytecode of the Deband fragment shader.</para>
+    /// </summary>
+    internal static ReadOnlySpan<byte> DebandFragment => s_debandFragment;
+
+    /// <summary>
     ///     <para>获取视频缩放片元着色器的 SPIR-V 字节码。</para>
     ///     <para>Gets the SPIR-V bytecode of the video scaling fragment shader.</para>
     /// </summary>
     internal static ReadOnlySpan<byte> ScaleFragment => s_scaleFragment;
 
     /// <summary>
-    ///     <para>获取最终视频呈现片元着色器的 SPIR-V 字节码。</para>
-    ///     <para>Gets the SPIR-V bytecode of the final video presentation fragment shader.</para>
+    ///     <para>获取最终视频呈现片元着色器（含蓝噪声抖动）的 SPIR-V 字节码。</para>
+    ///     <para>Gets the SPIR-V bytecode of the final video presentation fragment shader (with blue-noise dithering).</para>
     /// </summary>
     internal static ReadOnlySpan<byte> PresentVideoFragment => s_presentVideoFragment;
 
