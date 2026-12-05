@@ -155,6 +155,27 @@ internal sealed class SelfTestRunner
     private CapturedImage? _hdrPqBaselineCapture;
     private CapturedImage? _hdrPqPeak1000Capture;
 
+    // 画质验收跨步骤保存的截图与计数：校验在同一拍内同步执行，等不到切换后的新帧，对照所需的上一状态截图必须留到后续步骤。
+    private CapturedImage? _m4DitherOffCapture;
+    private CapturedImage? _m4DebandOffCapture;
+    private CapturedImage? _m4DebandOnCapture;
+    private CapturedImage? _m4TemporalStaticCapture;
+    private CapturedImage? _m4TemporalParityFirstCapture;
+    private CapturedImage? _m4HdrBandedOffCapture;
+    private long _m4PresentedAtSwitch;
+    private long _m4PresentedAtDebandOnCapture;
+    private long _m4PresentedAtTemporalStatic;
+    private long _m4PresentedAtTemporalParityFirst;
+    private long _m4PresentedAtTemporalParitySecond;
+    private double _m4BandedJumpOff = double.NaN;
+    private double _m4BandedRmseOff = double.NaN;
+    private double _m4BandedJumpOn = double.NaN;
+    private double _m4BandedRmseOn = double.NaN;
+    // 中区阶梯度量登记时的截图尺寸：等待窗口尺寸落定的步骤之间若发生尺寸变化，后续对照不再可比。
+    private int _m4BandedCaptureWidth;
+    private int _m4BandedCaptureHeight;
+    private bool _m4SteadyStatsReset;
+
     private int _stepIndex;
     private int _waitTicksRemaining;
     private bool _stepStarted;
@@ -210,7 +231,11 @@ internal sealed class SelfTestRunner
     ///     <para>停止自动化验收状态机定时器。</para>
     ///     <para>Stops the automated self-test state machine timer.</para>
     /// </summary>
-    public void Stop() => _timer.Stop();
+    public void Stop()
+    {
+        _timer.Stop();
+        _window.SetRenderPaused(false);
+    }
 
     private void BuildSteps()
     {
@@ -330,6 +355,10 @@ internal sealed class SelfTestRunner
 
         // 7. HDR 转 SDR：PQ 阶梯精度与滚降、BT.2390 开关、Peak / Target / Override 响应、HLG、输出 OETF、HDR 稳态零分配
         AppendHdrSteps();
+
+        // 8. 画质核心：抖动对照、Deband 对照、阈值响应、细线文字保持、静止帧时间稳定性、HDR 全管线与稳态零分配
+        AppendM4Steps();
+
     }
 
     // HDR 验收步骤。每个场景的定义（结果项名、测试图、帧侧预期、调优取值）全部是常量：既用于下发配置，
@@ -679,6 +708,7 @@ internal sealed class SelfTestRunner
         }
         catch (Exception exception)
         {
+            _window.SetRenderPaused(false);
             RecordResult($"UnhandledException_Step{_stepIndex}", false, $"{exception.GetType().Name}: {exception.Message}");
             CompleteAndWriteReport();
         }
@@ -1955,6 +1985,1813 @@ internal sealed class SelfTestRunner
         return true;
     }
 
+    // ===== 画质核心（Deband 与蓝噪声抖动）验收 =====
+
+    private const int DarkChartWidth  = 1280;
+    private const int DarkChartHeight = 720;
+
+    // SDR 暗场图顶区最左侧精确黑的源列数：Y(x) = round(64 + 876·(32/255)·x/1279) 在 x ≤ 5 时恒为 64，x = 6 起为 65。
+    private const int DarkExactBlackSourceColumns = 6;
+
+    // 抖动图案自检采用的平铺相位（屏幕像素）。
+    private static readonly int[] DitherPatternPhases = [0, 37];
+
+    // 画质验收预置窗口（逻辑单位）：100% 缩放下视频区高约 680、内容宽约 1210（150% 下约 1180×664），缩放比接近 1:1，
+    // Catmull-Rom 缩放不会把 2 LSB 的阶跃与 1 px 细线预先抹平。
+    private const double M4WindowWidth  = 1400.0;
+    private const double M4WindowHeight = 1000.0;
+
+    // 画质截图步骤的固定等待（拍）：呈现证据由就绪门控保证，这里只留给界面布局与合成器刷新。
+    private const int M4CaptureWaitTicks = 8;
+
+    // 静止帧时间稳定性对照：无重提交连续推进至少 20 帧；奇偶帧标记取右下角 24×24 源像素，
+    // 像素对比时避开右下角 96×96 源像素（与标记留足 72 px 隔离，大于 2 轮 Deband 最大半径 32 px 与缩放抽头）。
+    private const int M4TemporalCrawlMinFrames     = 20;
+    private const int M4TemporalMarkerSourceSize   = 24;
+    private const int M4TemporalMarkerExcludeSize  = 96;
+    private const int M4TemporalStepSettleTicks    = 6;
+    private const double M4TemporalBrightMarkerMin = 180.0;
+    private const double M4TemporalDarkMarkerMax   = 25.0;
+
+    // 蓝噪声平铺周期（屏幕像素）。行块高度取它的整数倍：任意连续 64 行对每个平铺行恰好各采样一次，
+    // 列均值残差只取决于列相位，与行块起点无关。
+    private const int DitherTilePeriod = BlueNoiseLut.Size;
+
+    // 顶区局部块宽度（屏幕列）：8 列 × 一个平铺周期的行数。
+    private const int DitherPatchWidth = 8;
+
+    // 分区上下边界的避让量（物理像素）：Catmull-Rom 竖向抽头最远伸入相邻分区 2 源像素，缩放比接近 1 时留 4 行即可隔离。
+    private const int DarkRegionMarginPx = 4;
+
+    // 细线文字 ROI 相对名义矩形的外扩量（物理像素）。
+    private const int DarkTextRoiPadPx = 3;
+
+    // Deband 验收取值：2 轮、阈值 0.016、半径 16 px（最大采样半径 32 px）；低阈值对照取 0.004，低于 2 LSB 阶跃 2/255。
+    private const int   M4DebandIterations   = 2;
+    private const float M4DebandThreshold    = 0.016f;
+    private const float M4DebandRange        = 16f;
+    private const float M4DebandLowThreshold = 0.004f;
+
+    // 中区轮廓 ROI 的源列范围 [64, 1216)：距左右边至少 2 倍最大采样半径，避开 CLAMP_TO_EDGE 的边缘偏移。
+    private const int M4BandedSourceInset = 64;
+
+    // 抖动对照阈值（LSB）。关闭抖动时，同一列绝大多数像素落为单一码值（列内标准差 0），但在恰好踩中 k + 0.5 半整数舍入边界的列上，
+    // Catmull-Rom 垂直权重求和的 ±1 ULP 浮点差异或不同实现的 UNORM 舍入规则会让该列分落相邻两码（二值列标准差至多 0.5）；
+    // 未抖动时的列均值 RMSE 落在量化误差量级（理论上界 1/√12 ≈ 0.289）。因此判据只要求关闭时每列起伏属于单/双码量化（≤ 0.5），
+    // 且列均值 RMSE 落在该量级区间；真正要证明的是开启抖动后残差显著下降。
+    private const double M4DitherOffMaxColumnStd  = 0.5001;
+    private const double M4DitherOffColumnRmseMin = 0.15;
+    private const double M4DitherOffColumnRmseMax = 0.45;
+
+    // 开启抖动：有垂直起伏的列占比下限 50%，列均值 RMSE 与块均值 RMSE 相对关闭时的比值上限。
+    private const double M4DitheredColumnStd      = 0.05;
+    private const double M4DitheredColumnFraction = 0.5;
+    private const double M4DitherColumnRmseRatio  = 0.65;
+    private const double M4DitherPatchRmseMax     = 0.08;
+    private const double M4DitherPatchRmseRatio   = 0.5;
+
+    // 开启抖动时的中性灰：通道互差不超过 1 个码值，出现互差的像素不超过 1%。中性色度在 GPU 上以浮点求差，
+    // 舍入误差在个别的进位边界上会让单通道差 1 码；系统性偏色会让远超 1% 的像素带互差，仍然会被检出。
+    private const int    M4GrayMaxChannelSpread    = 1;
+    private const double M4GraySpreadPixelFraction = 1e-2;
+
+    // Deband 对照阈值（LSB）：关闭时相邻列最大跃变落在 [1.2, 2.6]（理想 2，下界证明输入确实是硬阶梯），
+    // 轮廓相对理想斜坡的 RMSE 落在 [0.35, 2.0]（理论 1/√12 ≈ 0.577），开启后同时受比值与绝对上限约束。
+    private const double M4BandedJumpOffMin  = 1.2;
+    private const double M4BandedJumpOffMax  = 2.6;
+    private const double M4BandedRmseOffMin  = 0.35;
+    private const double M4BandedRmseOffMax  = 2.0;
+    private const double M4BandedJumpOnRatio = 0.5;
+    private const double M4BandedRmseOnRatio = 0.6;
+    private const double M4BandedRmseOnMax   = 0.8;
+
+    // 阈值响应：低阈值 0.004 的跃变相对关闭时的下限比例，默认阈值 0.016 相对低阈值的跃变与 RMSE 比值上限。
+    private const double M4LowThresholdJumpRatio = 0.7;
+    private const double M4ThresholdJumpRatio    = 0.5;
+    private const double M4ThresholdRmseRatio    = 0.6;
+
+    // HDR 暗场图对照（输出端 LSB）：关闭与开启 Deband 均受绝对 RMSE 上限与比值约束，防止关闭侧严重偏亮或开启侧整体变黑时误报通过。
+    private const double M4HdrBandedJumpOffMin  = 0.8;
+    private const double M4HdrBandedRmseOffMin  = 0.15;
+    private const double M4HdrBandedRmseOffMax  = 3.0;
+    private const double M4HdrBandedJumpOnRatio = 0.5;
+    private const double M4HdrBandedRmseOnRatio = 0.85;
+    private const double M4HdrBandedRmseOnMax   = 1.0;
+
+    // 细线文字保持：ROI 内笔画像素数下限、拉普拉斯锐度保留率下限、笔画峰值衰减上限（LSB）。
+    // 缩放比接近 1 而不等于 1 时，1 px 竖笔画只有落回整数相位的那几列才保住 ±2 LSB 内的峰值，像素数随亚像素相位与
+    // 缩放比在十几到几百之间起伏，下限只取 10；ROI 是否确实含文字另由“通道最大值达到笔画码值”保证，它不随相位变化。
+    private const int    M4TextMinStrokePixels    = 10;
+    private const int    M4TextStrokeToleranceLsb = 2;
+    private const double M4TextSharpnessRetention = 0.95;
+    private const int    M4TextPeakDecayMax       = 2;
+
+    // SDR 暗场图：1280×720、BT.709 矩阵与原色、sRGB、Limited，不带 HDR 静态元数据，色调映射阶段不介入。
+    private static readonly M4Scene M4SdrDarkScene = new(SandboxPattern.DarkGradientChart,
+                                                         new VideoFrameDescriptor(DarkChartWidth, DarkChartHeight, PixelFormat.Yuv420P10Le, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Srgb, ColorRange.Limited),
+                                                         HdrBaselineOptions,
+                                                         UsesDescriptorTemplate: false);
+
+    // PQ 暗场图：内容按 PQ 模式生成，描述符经模板声明 BT.2020 矩阵与原色、PQ 传输函数与静态元数据（母版峰值与 MaxCLL 均为 10000 nits）。
+    private static readonly M4Scene M4PqDarkScene = new(SandboxPattern.DarkGradientChart,
+                                                        new VideoFrameDescriptor(DarkChartWidth, DarkChartHeight, PixelFormat.Yuv420P10Le, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited,
+                                                                                new HdrMetadata(10000f, 0f, 10000f, 400f)),
+                                                        HdrBaselineOptions,
+                                                        UsesDescriptorTemplate: true);
+
+    // PQ 阶梯图：帧侧预期沿用既有常量（BT.2020 / PQ / Limited，MaxCLL 与母版峰值均为 10000 nits）；
+    // 静态元数据四项都参与断言，MaxFALL 取合成测试图推荐描述符给出的固定值。
+    private static readonly M4Scene M4PqStepScene = new(SandboxPattern.PqStepChart,
+                                                        PqStepChartFrame.ToDescriptor() with { HdrMetadata = SyntheticTestBench.CreatePqStepChartDescriptor(PixelFormat.Yuv420P10Le).HdrMetadata },
+                                                        HdrBaselineOptions,
+                                                        UsesDescriptorTemplate: false);
+
+    // 画质状态。Deband 关闭且抖动开启的状态兼作抖动对照的开启侧与 Deband 对照的关闭侧。
+    private static readonly SandboxQualityOptions M4DitherOffQuality    = new(false, M4DebandIterations, M4DebandThreshold, M4DebandRange, false);
+    private static readonly SandboxQualityOptions M4DebandOffQuality    = new(false, M4DebandIterations, M4DebandThreshold, M4DebandRange, true);
+    private static readonly SandboxQualityOptions M4DebandOnQuality     = new(true, M4DebandIterations, M4DebandThreshold, M4DebandRange, true);
+    private static readonly SandboxQualityOptions M4LowThresholdQuality = new(true, M4DebandIterations, M4DebandLowThreshold, M4DebandRange, true);
+
+    // 画质验收步骤。状态切换与截图必须拆成不同步骤：校验在同一拍内同步执行，等不到切换后的新帧，
+    // 因此每个截图步骤都以“切换后已呈现足够帧数”为就绪门控，对照所需的上一状态截图保存在字段中。
+    private void AppendM4Steps()
+    {
+        // 纯逻辑自检不依赖窗口状态。
+        _steps.Add(new TestStep("M4MetricHelperRules", 0, () => { }, VerifyM4MetricHelperRules));
+        _steps.Add(new TestStep("M4StateGuardRules", 0, () => { }, VerifyM4StateGuardRules));
+
+        // 窗口放大到内容缩放比接近 1:1，并等尺寸落位与呈现推进。该准备步骤不产生报告行：
+        // 尺寸不足时后续守卫的 ROI 前提不成立，相应各行按失败记录。
+        _steps.Add(new TestStep("M4Presize", 12,
+                                () =>
+                                {
+                                    SetWindowSizeSafe(M4WindowWidth, M4WindowHeight);
+                                    _m4PresentedAtSwitch = _window.Engine.PresentedFrameCount;
+                                },
+                                () => { },
+                                () => M4WindowSizeSettled() && M4ScenePresented()));
+
+        // 抖动对照：SDR 暗场图，Deband 关闭，色调映射不介入。
+        _steps.Add(new TestStep("M4DitherOff", M4CaptureWaitTicks, () => ApplyM4Scene(M4SdrDarkScene, M4DitherOffQuality), VerifyM4DitherOff, M4ScenePresented));
+
+        // 抖动开启后的状态同时是 Deband 对照的关闭侧（Deband 关、抖动开）：同一张截图两用。
+        _steps.Add(new TestStep("M4DitherOn", M4CaptureWaitTicks, () => SwitchM4Quality(M4DebandOffQuality), VerifyM4DitherOn, M4ScenePresented));
+
+        // Deband 开启后的截图供阶梯对照与细线文字保持使用，也是阈值响应的默认阈值侧。
+        _steps.Add(new TestStep("M4DebandOn", M4CaptureWaitTicks, () => SwitchM4Quality(M4DebandOnQuality), VerifyM4DebandOn, M4ScenePresented));
+
+        // 静止帧时间稳定性：
+        // 1) 先在无重提交状态下连续推进 ≥ 20 帧截静帧（验证跳过上传路径零蠕变）；
+        // 2) 暂停自动渲染，分别单步呈交“亮角标帧 N”与严格连续的“暗角标帧 N+1”，用截图内可见角标证实 BitBlt 实际抓到了奇偶两帧，再比对非角标区 maxDiff == 0。
+        _steps.Add(new TestStep("M4TemporalCrawlStatic", 0, () => { }, CaptureM4TemporalStaticAndStepBrightMarker,
+                                () => HasPresentedSinceSwitch(_m4PresentedAtDebandOnCapture, _window.Engine.PresentedFrameCount, M4TemporalCrawlMinFrames)));
+        _steps.Add(new TestStep("M4TemporalCrawlParityFirst", M4TemporalStepSettleTicks, () => { }, CaptureM4TemporalBrightAndStepDarkMarker));
+        _steps.Add(new TestStep("M4TemporalCrawl", M4TemporalStepSettleTicks, () => { }, VerifyM4TemporalCrawl));
+
+        // 阈值响应的低阈值侧。
+        _steps.Add(new TestStep("M4LowThreshold", M4CaptureWaitTicks, () => SwitchM4Quality(M4LowThresholdQuality), VerifyM4LowThreshold, M4ScenePresented));
+        _steps.Add(new TestStep("M4QualityResetAfterSdr", 0, ResetM4Quality, () => { }));
+
+        // HDR 全管线中的 Deband：PQ 暗场图，色调映射介入。
+        _steps.Add(new TestStep("M4PqDarkDebandOff", M4CaptureWaitTicks, () => ApplyM4Scene(M4PqDarkScene, M4DebandOffQuality), VerifyM4PqDarkDebandOff, M4ScenePresented));
+        _steps.Add(new TestStep("M4PqDarkDebandOn", M4CaptureWaitTicks, () => SwitchM4Quality(M4DebandOnQuality), VerifyM4PqDarkDebandOn, M4ScenePresented));
+        _steps.Add(new TestStep("M4QualityResetAfterPqDark", 0, ResetM4Quality, () => { }));
+
+        // 全管线精度：PQ 阶梯图，Deband、色调映射与抖动全开。
+        _steps.Add(new TestStep("M4PqStepFullPipeline", M4CaptureWaitTicks, () => ApplyM4Scene(M4PqStepScene, M4DebandOnQuality), VerifyM4PqStepFullPipeline, M4ScenePresented));
+
+        // 稳态零分配与验证层：分配统计只在表面重建时清零，先微调窗口尺寸，再在该配置下等稳态帧。
+        _steps.Add(new TestStep("M4SteadyResize", 12, ResizeForAllocationReset, () => { }));
+        _steps.Add(new TestStep("M4FullPipelineSteadyStateAndValidation", 0,
+                                () =>
+                                {
+                                    ApplyM4Scene(M4PqStepScene, M4DebandOnQuality);
+                                    // 表面重建后统计清零并进入预热，此时稳态帧数应为 0；否则说明未触发重建，后续零分配结论不成立。
+                                    _m4SteadyStatsReset = _window.SteadyStateFrames == 0;
+                                },
+                                VerifyM4FullPipelineSteadyStateAndValidation,
+                                () => _window.SteadyStateFrames >= SteadyStateTargetFrames));
+        _steps.Add(new TestStep("M4QualityResetAtEnd", 0, ResetM4Quality, () => { }));
+    }
+
+    // 下发画质场景（帧侧状态连同画质选项一并交给入口），并记下切换时刻引擎的已呈现帧计数：
+    // 该计数只在呈现成功时递增且永不清零，切换后每加一即表示又有一帧按当前配置完成呈现。
+    private void ApplyM4Scene(M4Scene scene, SandboxQualityOptions quality)
+    {
+        // PQ 暗场图的传输函数与静态元数据只由描述符模板携带；其余场景按测试图的推荐描述符取传输函数，原色显式给出。
+        VideoFrameDescriptor? descriptorTemplate = scene.UsesDescriptorTemplate
+            ? SyntheticTestBench.CreateDarkGradientChartDescriptor(scene.Frame.PixelFormat, scene.Frame.TransferFunction)
+            : null;
+        _window.ApplyConfiguration(scene.Pattern, scene.Frame.PixelFormat, scene.Frame.ColorMatrix, scene.Frame.ColorRange, ScalingFilter.CatmullRom, false,
+                                   scene.Hdr, scene.UsesDescriptorTemplate ? null : scene.Frame.ColorPrimaries, quality, descriptorTemplate);
+        _m4PresentedAtSwitch = _window.Engine.PresentedFrameCount;
+    }
+
+    // 只切换画质选项（不重新提交帧），并记下切换时刻的已呈现帧计数。
+    private void SwitchM4Quality(SandboxQualityOptions quality)
+    {
+        _window.ApplyQualityOptions(quality);
+        _m4PresentedAtSwitch = _window.Engine.PresentedFrameCount;
+    }
+
+    // Deband 开启的场景结束后复位画质状态：既有回归项假定 Deband 关闭、抖动开启。
+    private void ResetM4Quality() => _window.ApplyQualityOptions(SandboxQualityOptions.Default);
+
+    // 切换后已呈现足够帧数：所有画质截图步骤共用的就绪门控。
+    private bool M4ScenePresented() =>
+        HasPresentedSinceSwitch(_m4PresentedAtSwitch, _window.Engine.PresentedFrameCount, MinPresentedFramesAfterSwitch);
+
+    // 窗口客户区已落到 SetWindowSizeSafe 写入的尺寸：宽高各自与请求值换算的物理像素相差不超过 2 px。
+    private bool M4WindowSizeSettled()
+    {
+        double width  = _window.Width;
+        double height = _window.Height;
+        if (double.IsNaN(width) || double.IsNaN(height) || !_window.TryGetWindowScreenRect(out _, out int clientWidth, out int clientHeight))
+            return false;
+
+        double scaling = _window.RenderScaling > 0 ? _window.RenderScaling : 1.0;
+        return Math.Abs(clientWidth - width * scaling) <= 2 &&
+               Math.Abs(clientHeight - height * scaling) <= 2;
+    }
+
+    // ===== 画质场景守卫 =====
+
+    // 守卫逐字段断言的全部字段名（帧侧 11 项、调优 5 项、缩放滤镜 1 项、画质 5 项）；纯逻辑自检按它逐项注入漂移，确认没有漏掉任何字段。
+    private static readonly string[] M4GuardedFieldNames =
+    [
+        "width", "height", "pixelFormat", "colorMatrix", "colorPrimaries", "transfer", "range",
+        "masteringDisplayMaxLuminance", "masteringDisplayMinLuminance", "maxContentLightLevel", "maxFrameAverageLightLevel",
+        "peakNits", "targetNits", "targetTransfer", "toneMappingEnabled", "overrideContentPeakNits",
+        "scalingFilter",
+        "debandEnabled", "debandIterations", "debandThreshold", "debandRange", "ditherEnabled",
+    ];
+
+    // 画质场景守卫判定（纯函数）：活的帧描述符与渲染选项对照场景常量逐字段断言，核对上传路径、引擎初始化与截图 ROI 前提，
+    // 判定切换后的呈现证据，并把该行声称覆盖的两个分支前提写成断言。期望值一律取自场景常量，不取自任何活对象。
+    private static M4SceneGuardResult EvaluateM4SceneGuard(
+        VideoFrameDescriptor liveFrame, VideoRenderOptions liveOptions, string uploadPath,
+        long presentedAtSwitch, long presentedNow, bool requirePresentation, bool engineInitialized, bool roiReady,
+        M4Scene scene, SandboxQualityOptions quality, bool expectDebandPass, bool expectToneMapPass)
+    {
+        StringBuilder differences = new();
+        int           mismatchCount = CompareM4SceneState(liveFrame, liveOptions, scene, quality, differences);
+        if (!engineInitialized)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "engineInitialized", true, false);
+        if (!roiReady)
+        {
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "darkChartRoi", "top and middle regions each hold a 64-row block", "view too small");
+        }
+
+        // 分支前提由同一份活状态推导：行名声称覆盖的 (deband.NeedsPass, toneMap.NeedsPass) 组合必须确实成立。
+        DebandParameters     deband  = ColorPipelineMath.ComputeDebandParameters(liveOptions);
+        HdrToneMapParameters toneMap = ColorPipelineMath.ComputeHdrToneMapParameters(liveFrame, liveOptions);
+        if (deband.NeedsPass != expectDebandPass)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "deband.NeedsPass", expectDebandPass, deband.NeedsPass);
+        if (toneMap.NeedsPass != expectToneMapPass)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "toneMap.NeedsPass", expectToneMapPass, toneMap.NeedsPass);
+
+        return new M4SceneGuardResult(new HdrSceneGuardResult(mismatchCount, differences.ToString(), presentedNow - presentedAtSwitch,
+                                                              !requirePresentation || HasPresentedSinceSwitch(presentedAtSwitch, presentedNow, MinPresentedFramesAfterSwitch),
+                                                              MatchesUploadPath(uploadPath, scene.Frame.PixelFormat),
+                                                              uploadPath),
+                                      deband.NeedsPass,
+                                      toneMap.NeedsPass);
+    }
+
+    // 逐字段比较活渲染状态与画质场景预期；不一致的字段按“字段: expected=预期 actual=实际”追加到 differences，返回不一致的字段数。
+    // HDR 静态元数据四项全部参与：SDR 场景要求四项均为 0，PQ 场景要求与场景常量逐项相等。
+    private static int CompareM4SceneState(
+        VideoFrameDescriptor liveFrame, VideoRenderOptions liveOptions, M4Scene scene, SandboxQualityOptions quality, StringBuilder differences)
+    {
+        VideoFrameDescriptor expected         = scene.Frame;
+        HdrMetadata          expectedMetadata = expected.HdrMetadata;
+        HdrMetadata          liveMetadata     = liveFrame.HdrMetadata;
+        SandboxHdrOptions    hdr              = scene.Hdr;
+        int                  mismatchCount    = 0;
+
+        if (liveFrame.Width != expected.Width)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "width", expected.Width, liveFrame.Width);
+        if (liveFrame.Height != expected.Height)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "height", expected.Height, liveFrame.Height);
+        if (liveFrame.PixelFormat != expected.PixelFormat)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "pixelFormat", expected.PixelFormat, liveFrame.PixelFormat);
+        if (liveFrame.ColorMatrix != expected.ColorMatrix)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "colorMatrix", expected.ColorMatrix, liveFrame.ColorMatrix);
+        if (liveFrame.ColorPrimaries != expected.ColorPrimaries)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "colorPrimaries", expected.ColorPrimaries, liveFrame.ColorPrimaries);
+        if (liveFrame.TransferFunction != expected.TransferFunction)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "transfer", expected.TransferFunction, liveFrame.TransferFunction);
+        if (liveFrame.ColorRange != expected.ColorRange)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "range", expected.ColorRange, liveFrame.ColorRange);
+        if (liveMetadata.MasteringDisplayMaxLuminance != expectedMetadata.MasteringDisplayMaxLuminance)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "masteringDisplayMaxLuminance", expectedMetadata.MasteringDisplayMaxLuminance, liveMetadata.MasteringDisplayMaxLuminance);
+        if (liveMetadata.MasteringDisplayMinLuminance != expectedMetadata.MasteringDisplayMinLuminance)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "masteringDisplayMinLuminance", expectedMetadata.MasteringDisplayMinLuminance, liveMetadata.MasteringDisplayMinLuminance);
+        if (liveMetadata.MaxContentLightLevel != expectedMetadata.MaxContentLightLevel)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "maxContentLightLevel", expectedMetadata.MaxContentLightLevel, liveMetadata.MaxContentLightLevel);
+        if (liveMetadata.MaxFrameAverageLightLevel != expectedMetadata.MaxFrameAverageLightLevel)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "maxFrameAverageLightLevel", expectedMetadata.MaxFrameAverageLightLevel, liveMetadata.MaxFrameAverageLightLevel);
+
+        if (liveOptions.PeakNits != hdr.PeakNits)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "peakNits", hdr.PeakNits, liveOptions.PeakNits);
+        if (liveOptions.TargetNits != hdr.TargetNits)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "targetNits", hdr.TargetNits, liveOptions.TargetNits);
+        if (liveOptions.TargetTransfer != hdr.TargetTransfer)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "targetTransfer", hdr.TargetTransfer, liveOptions.TargetTransfer);
+        if (liveOptions.ToneMappingEnabled != hdr.ToneMappingEnabled)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "toneMappingEnabled", hdr.ToneMappingEnabled, liveOptions.ToneMappingEnabled);
+        if (liveOptions.OverrideContentPeakNits != hdr.OverridePeakNits)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "overrideContentPeakNits", hdr.OverridePeakNits, liveOptions.OverrideContentPeakNits);
+        if (liveOptions.ScalingFilter != ScalingFilter.CatmullRom)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "scalingFilter", ScalingFilter.CatmullRom, liveOptions.ScalingFilter);
+
+        if (liveOptions.DebandEnabled != quality.DebandEnabled)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "debandEnabled", quality.DebandEnabled, liveOptions.DebandEnabled);
+        if (liveOptions.DebandIterations != quality.DebandIterations)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "debandIterations", quality.DebandIterations, liveOptions.DebandIterations);
+        if (liveOptions.DebandThreshold != quality.DebandThreshold)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "debandThreshold", quality.DebandThreshold, liveOptions.DebandThreshold);
+        if (liveOptions.DebandRange != quality.DebandRange)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "debandRange", quality.DebandRange, liveOptions.DebandRange);
+        if (liveOptions.DitherEnabled != quality.DitherEnabled)
+            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "ditherEnabled", quality.DitherEnabled, liveOptions.DitherEnabled);
+
+        return mismatchCount;
+    }
+
+    // 追加一条不一致项并返回更新后的不一致字段数。
+    private static int ReportM4Mismatch(StringBuilder differences, int mismatchCount, string field, object expectedValue, object actualValue)
+    {
+        if (mismatchCount++ > 0) differences.Append("; ");
+        differences.Append(field)
+                   .Append(": expected=").Append(Convert.ToString(expectedValue, CultureInfo.InvariantCulture))
+                   .Append(" actual=").Append(Convert.ToString(actualValue, CultureInfo.InvariantCulture));
+        return mismatchCount;
+    }
+
+    // 读取活对象做画质场景守卫并记录独立的守卫行，返回判定结果；调用方在 MaySample 为 false 时把该场景的检查项按未评估记为失败且不采样。
+    private M4SceneGuardResult VerifyM4StateGuard(
+        string resultName, M4Scene scene, SandboxQualityOptions quality,
+        bool expectDebandPass, bool expectToneMapPass, bool requirePresentation, bool requireDarkChartRoi)
+    {
+        long presentedAtSwitch    = _m4PresentedAtSwitch;
+        long presentedNow         = _window.Engine.PresentedFrameCount;
+        bool roiReady             = !requireDarkChartRoi || M4DarkChartRoiReady();
+        M4SceneGuardResult result = EvaluateM4SceneGuard(_window.LastSubmittedDescriptor, _window.Engine.RenderOptions, _window.Engine.Diagnostics.ActiveUploadPath,
+                                                         presentedAtSwitch, presentedNow, requirePresentation, _window.Engine.IsInitialized, roiReady,
+                                                         scene, quality, expectDebandPass, expectToneMapPass);
+
+        string presentation = requirePresentation
+            ? $"presentedAtSwitch={presentedAtSwitch}, presentedNow={presentedNow} (need >= {MinPresentedFramesAfterSwitch} since the switch)"
+            : $"presentedAtSwitch={presentedAtSwitch}, presentedNow={presentedNow} (not required)";
+        _window.TryGetVideoViewScreenRect(out _, out int viewWidth, out int viewHeight);
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "mismatchedFields={0}{1}, {2}, presentedSinceSwitch={3}, engineHoldsSceneFrame={4}, uploadPath=\"{5}\", deband.NeedsPass={6} (expected {7}), toneMap.NeedsPass={8} (expected {9}), view={10}x{11}",
+                          result.Guard.MismatchCount,
+                          result.Guard.MismatchCount == 0 ? string.Empty : " [" + result.Guard.Differences + "]",
+                          presentation,
+                          result.Guard.PresentedSinceSwitch,
+                          result.Guard.EngineHoldsSceneFrame,
+                          result.Guard.UploadPath,
+                          result.DebandNeedsPass,
+                          expectDebandPass,
+                          result.ToneMapNeedsPass,
+                          expectToneMapPass,
+                          viewWidth,
+                          viewHeight);
+
+        RecordResult(resultName, result.MaySample, detail);
+        return result;
+    }
+
+    // 截图 ROI 前提：视频控件矩形有效，且按 16:9 内容矩形换算后顶区与中区各自放得下一个 64 行块。
+    private bool M4DarkChartRoiReady()
+    {
+        if (!_window.TryGetVideoViewScreenRect(out _, out int viewWidth, out int viewHeight))
+            return false;
+
+        DarkCaptureGeometry geometry = GetDarkCaptureGeometry(viewWidth, viewHeight);
+        return TryGetDarkTopRoi(geometry, viewWidth, out _, out _, out _, out _) &&
+               TryGetDarkBandedRoi(geometry, viewWidth, out _, out _, out _, out _);
+    }
+
+    // 由场景常量重建画质场景对应的渲染选项，供纯逻辑自检使用，不读取任何活对象。
+    private static VideoRenderOptions BuildM4RenderOptions(M4Scene scene, SandboxQualityOptions quality) =>
+        BuildHdrRenderOptions(scene.Hdr) with
+        {
+            DebandEnabled    = quality.DebandEnabled,
+            DebandIterations = quality.DebandIterations,
+            DebandThreshold  = quality.DebandThreshold,
+            DebandRange      = quality.DebandRange,
+            DitherEnabled    = quality.DitherEnabled,
+        };
+
+    // ===== 暗场图几何与参考值 =====
+
+    // 顶区与中区占帧高的比例（由合成测试图的分区公式给出）。
+    private static readonly double DarkTopRegionFraction    = SyntheticTestBench.GetDarkGradientTopHeight(DarkChartHeight) / (double)DarkChartHeight;
+    private static readonly double DarkBandedRegionFraction = SyntheticTestBench.GetDarkBandedHeight(DarkChartHeight) / (double)DarkChartHeight;
+
+    // 列范围换算的容差：内容矩形与缩放比来自截图尺寸的实数运算，抵消乘除带来的 1e-12 量级误差，避免边界列被浮点噪声挤出。
+    private const double DarkColumnEpsilon = 1e-6;
+
+    // 截图里 16:9 内容矩形的物理像素位置与尺寸。
+    private static DarkCaptureGeometry GetDarkCaptureGeometry(int viewWidth, int viewHeight)
+    {
+        Vector4 rect = ColorPipelineMath.ComputeLetterboxRect(DarkChartWidth, DarkChartHeight, viewWidth, viewHeight);
+        return new DarkCaptureGeometry(rect.X * viewWidth, rect.Y * viewHeight, (rect.Z - rect.X) * viewWidth, (rect.W - rect.Y) * viewHeight);
+    }
+
+    // 分区内部行块：上下各避让 DarkRegionMarginPx 后能放下的最大 64 整数倍行数，起点对齐物理像素。
+    private static bool TryGetDarkRegionRows(double regionTop, double regionBottom, out int rowStart, out int rowCount)
+    {
+        rowStart = (int)Math.Ceiling(regionTop + DarkRegionMarginPx);
+        int last = (int)Math.Floor(regionBottom - DarkRegionMarginPx);
+        rowCount = Math.Max(0, last - rowStart) / DitherTilePeriod * DitherTilePeriod;
+        return rowCount > 0;
+    }
+
+    // 顶区内部 ROI：行块加上像素中心落在内容矩形内的全部屏幕列。
+    private static bool TryGetDarkTopRoi(
+        in DarkCaptureGeometry geometry, int imageWidth, out int columnStart, out int columnCount, out int rowStart, out int rowCount)
+    {
+        GetDarkContentColumns(geometry, imageWidth, out columnStart, out columnCount);
+        return TryGetDarkRegionRows(geometry.ContentY, geometry.ContentY + DarkTopRegionFraction * geometry.ContentHeight, out rowStart, out rowCount) &&
+               columnCount > 0;
+    }
+
+    // 中区内部 ROI：源列 [64, 1216) 对应的屏幕列，行块取法与顶区相同。
+    private static bool TryGetDarkBandedRoi(
+        in DarkCaptureGeometry geometry, int imageWidth, out int columnStart, out int columnCount, out int rowStart, out int rowCount)
+    {
+        GetDarkSourceColumns(geometry, M4BandedSourceInset, DarkChartWidth - M4BandedSourceInset, out columnStart, out columnCount);
+        double regionTop = geometry.ContentY + DarkTopRegionFraction * geometry.ContentHeight;
+        return TryGetDarkRegionRows(regionTop, regionTop + DarkBandedRegionFraction * geometry.ContentHeight, out rowStart, out rowCount) &&
+               columnCount > 0;
+    }
+
+    // 像素中心落在内容矩形内的屏幕列 [ceil(cx − 0.5), ceil(cx + cw − 0.5))，钳位在截图宽度内。
+    private static void GetDarkContentColumns(in DarkCaptureGeometry geometry, int imageWidth, out int columnStart, out int columnCount)
+    {
+        int first = Math.Clamp((int)Math.Ceiling(geometry.ContentX - 0.5 - DarkColumnEpsilon), 0, imageWidth);
+        int last  = Math.Clamp((int)Math.Ceiling(geometry.ContentX + geometry.ContentWidth - 0.5 - DarkColumnEpsilon), first, imageWidth);
+        columnStart = first;
+        columnCount = last - first;
+    }
+
+    // 源坐标落在 [sourceX0, sourceX1) 内的屏幕列：列中心 x + 0.5 对应源坐标 (x + 0.5 − cx) / scale − 0.5。
+    private static void GetDarkSourceColumns(
+        in DarkCaptureGeometry geometry, int sourceX0, int sourceX1, out int columnStart, out int columnCount)
+    {
+        columnStart = (int)Math.Ceiling(geometry.ContentX + (sourceX0 + 0.5) * geometry.ScaleX - 0.5 - DarkColumnEpsilon);
+        int last    = (int)Math.Ceiling(geometry.ContentX + (sourceX1 + 0.5) * geometry.ScaleX - 0.5 - DarkColumnEpsilon);
+        columnCount = Math.Max(0, last - columnStart);
+    }
+
+    // 源矩形覆盖的屏幕像素范围并各向外扩展 pad 像素，钳位在内容矩形内。
+    private static (int X, int Y, int Width, int Height) MapDarkSourceRect(
+        in DarkCaptureGeometry geometry, int sourceX, int sourceY, int sourceWidth, int sourceHeight, int pad)
+    {
+        double scaleY = geometry.ContentHeight / DarkChartHeight;
+        int left      = (int)Math.Floor(geometry.ContentX + sourceX * geometry.ScaleX) - pad;
+        int top       = (int)Math.Floor(geometry.ContentY + sourceY * scaleY) - pad;
+        int right     = (int)Math.Ceiling(geometry.ContentX + (sourceX + sourceWidth) * geometry.ScaleX) + pad;
+        int bottom    = (int)Math.Ceiling(geometry.ContentY + (sourceY + sourceHeight) * scaleY) + pad;
+
+        left   = Math.Max(left, (int)Math.Ceiling(geometry.ContentX - 0.5 - DarkColumnEpsilon));
+        top    = Math.Max(top, (int)Math.Ceiling(geometry.ContentY - 0.5 - DarkColumnEpsilon));
+        right  = Math.Min(right, (int)Math.Ceiling(geometry.ContentX + geometry.ContentWidth - 0.5 - DarkColumnEpsilon));
+        bottom = Math.Min(bottom, (int)Math.Ceiling(geometry.ContentY + geometry.ContentHeight - 0.5 - DarkColumnEpsilon));
+        return (left, top, Math.Max(0, right - left), Math.Max(0, bottom - top));
+    }
+
+    // 与 GPU 采样相同的解码链：非线性 RGB 码 → 10-bit Y'CbCr 码 → 归一化 → 矩阵变换，取 R 通道并换算为 8-bit LSB。
+    private static float DecodeDarkGrayLsb(float codeValue, VideoFrameDescriptor frame, in YuvToRgbTransform transform)
+    {
+        (ushort y, ushort cb, ushort cr) = ColorPipelineMath.RgbToYuvCode(codeValue, codeValue, codeValue, frame.ColorMatrix, frame.ColorRange, frame.BitDepth);
+        Vector3 sample = new(
+            ColorPipelineMath.Normalize10BitSample(y, frame.PixelFormat),
+            ColorPipelineMath.Normalize10BitSample(cb, frame.PixelFormat),
+            ColorPipelineMath.Normalize10BitSample(cr, frame.PixelFormat));
+        return transform.Transform(sample).X * 255f;
+    }
+
+    // 逐源列的解码参考值（LSB）；buildColumnValue 给出该源列的非线性码值。
+    private static float[] BuildDarkDecodedColumns(VideoFrameDescriptor frame, Func<int, float> buildColumnValue)
+    {
+        YuvToRgbTransform transform = ColorPipelineMath.ComputeYuvToRgbMatrix(frame.ColorMatrix, frame.ColorRange, frame.BitDepth);
+        float[] columns = new float[frame.Width];
+        for (int x = 0; x < columns.Length; x++)
+            columns[x] = DecodeDarkGrayLsb(buildColumnValue(x), frame, in transform);
+
+        return columns;
+    }
+
+    // 把逐源列的参考值按列中心映射线性插值到屏幕列；源坐标越过两端的钳位到端列。
+    private static void InterpolateDarkColumns(
+        ReadOnlySpan<float> columnValues, in DarkCaptureGeometry geometry, int columnStart, int columnCount, Span<float> destination)
+    {
+        int last = columnValues.Length - 1;
+        for (int i = 0; i < columnCount; i++)
+        {
+            double sourceX  = (columnStart + i + 0.5 - geometry.ContentX) / geometry.ScaleX - 0.5;
+            int    index    = Math.Clamp((int)Math.Floor(sourceX), 0, last);
+            int    next     = Math.Min(index + 1, last);
+            double fraction = Math.Clamp(sourceX - index, 0.0, 1.0);
+            destination[i]  = (float)(columnValues[index] * (1.0 - fraction) + columnValues[next] * fraction);
+        }
+    }
+
+    // 四个 Catmull-Rom 竖向抽头（基准列及其后三列）全部落在精确黑源列 [0, exactBlackSourceColumns) 内的屏幕列数。
+    private static int CountExactBlackColumns(in DarkCaptureGeometry geometry, int columnStart, int exactBlackSourceColumns)
+    {
+        // 最远抽头 base + 2 不越过 N − 1，等价于列中心 x + 0.5 < cx + (N − 1.5)·scale。
+        int last = (int)Math.Ceiling(geometry.ContentX + (exactBlackSourceColumns - 1.5) * geometry.ScaleX - 0.5 - DarkColumnEpsilon);
+        return Math.Max(0, last - columnStart);
+    }
+
+    // PQ 暗场图中区理想斜坡经色调映射后的逐源列参考值（输出端 LSB）：PQ 码值 → 色调映射 → 目标 OETF。
+    private static float[] BuildDarkToneMappedBandedIdealColumns(M4Scene scene, SandboxQualityOptions quality)
+    {
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(scene.Frame, BuildM4RenderOptions(scene, quality));
+        float[] columns = new float[DarkChartWidth];
+        for (int x = 0; x < columns.Length; x++)
+        {
+            float pqCode = SyntheticTestBench.GetDarkBandedIdealValue(x, DarkChartWidth, TransferFunction.Pq);
+            columns[x]   = ColorPipelineMath.TransformHdrToSdr(new Vector3(pqCode), in parameters).X * 255f;
+        }
+
+        return columns;
+    }
+
+    // ===== 暗场图度量 =====
+
+    // 顶区抖动度量（LSB）：逐列统计垂直标准差与列均值残差，再按 8 列 × 一个平铺周期的块统计块均值残差。
+    // 残差取像素码值相对同列参考值之差；行块高度是平铺周期的整数倍，块均值因此只取决于列相位。
+    // 列级统计覆盖 ROI 的全部列，块级统计只取完整的 8 列组（列数不是 8 的整数倍时尾部落单的列不参与块均值）。
+    private static DarkDitherMetrics MeasureDarkTopDither(
+        CapturedImage image, ReadOnlySpan<float> reference, int columnStart, int rowStart, int columnCount, int rowCount)
+    {
+        int stride = image.Width * 4;
+        double maxColumnStd        = 0;
+        int    columnsWithVariance = 0;
+        double columnSumSquares    = 0;
+        double patchSumSquares     = 0;
+        double patchMeanMaxAbs     = 0;
+        int    patchCount          = 0;
+
+        // 列均值先整列算出：列级统计覆盖全部列，块级统计按滚动 8 列缓冲累加，尾部落单的列不参与块均值。
+        Span<double> patchBuffer = stackalloc double[DitherPatchWidth];
+        int    patchFilled       = 0;
+        for (int i = 0; i < columnCount; i++)
+        {
+            int x = columnStart + i;
+            int rowOffset = rowStart * stride;
+            double sum = 0;
+            double sumSquares = 0;
+            for (int y = 0; y < rowCount; y++)
+            {
+                double residual = image.BgraPixels[rowOffset + x * 4 + 2] - reference[i];
+                sum += residual;
+                sumSquares += residual * residual;
+                rowOffset += stride;
+            }
+
+            double mean = sum / rowCount;
+            double std  = Math.Sqrt(Math.Max(0.0, sumSquares / rowCount - mean * mean));
+            maxColumnStd = Math.Max(maxColumnStd, std);
+            if (std > M4DitheredColumnStd) columnsWithVariance++;
+            columnSumSquares += mean * mean;
+
+            patchBuffer[patchFilled++] = mean;
+            if (patchFilled < DitherPatchWidth) continue;
+
+            double patchSum = 0;
+            for (int dx = 0; dx < DitherPatchWidth; dx++)
+                patchSum += patchBuffer[dx];
+
+            double patchMean = patchSum / DitherPatchWidth;
+            patchSumSquares += patchMean * patchMean;
+            patchMeanMaxAbs = Math.Max(patchMeanMaxAbs, Math.Abs(patchMean));
+            patchCount++;
+            patchFilled = 0;
+        }
+
+        // 没有可比的列或块时取无穷大，使依赖它的断言失败而不是因 0 值通过。
+        double columnRmse = columnCount > 0 ? Math.Sqrt(columnSumSquares / columnCount) : double.MaxValue;
+        double patchRmse  = patchCount > 0 ? Math.Sqrt(patchSumSquares / patchCount) : double.MaxValue;
+        return new DarkDitherMetrics(maxColumnStd, columnsWithVariance, columnCount, columnRmse, patchRmse, patchMeanMaxAbs);
+    }
+
+    // 区域内像素三通道互差的最大值，以及互差非零的像素数。
+    private static (int MaxSpread, int PixelsWithSpread) MeasureChannelSpread(CapturedImage image, int columnStart, int rowStart, int columnCount, int rowCount)
+    {
+        int stride = image.Width * 4;
+        int maxSpread = 0;
+        int pixelsWithSpread = 0;
+        for (int y = rowStart; y < rowStart + rowCount; y++)
+        {
+            int rowOffset = y * stride;
+            for (int x = columnStart; x < columnStart + columnCount; x++)
+            {
+                int idx = rowOffset + x * 4;
+                int b = image.BgraPixels[idx];
+                int g = image.BgraPixels[idx + 1];
+                int r = image.BgraPixels[idx + 2];
+                int spread = Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b));
+                if (spread > maxSpread) maxSpread = spread;
+                if (spread > 0) pixelsWithSpread++;
+            }
+        }
+
+        return (maxSpread, pixelsWithSpread);
+    }
+
+    // 自 columnStart 起连续“整列所有像素三通道全为 0”的前导列数。
+    private static int CountLeadingBlackColumns(CapturedImage image, int columnStart, int rowStart, int rowCount)
+    {
+        int stride = image.Width * 4;
+        int count = 0;
+        for (int x = columnStart; x < image.Width; x++)
+        {
+            bool black = true;
+            for (int y = rowStart; y < rowStart + rowCount && black; y++)
+            {
+                int idx = y * stride + x * 4;
+                black = (image.BgraPixels[idx] | image.BgraPixels[idx + 1] | image.BgraPixels[idx + 2]) == 0;
+            }
+
+            if (!black) break;
+            count++;
+        }
+
+        return count;
+    }
+
+    // 中区逐列均值轮廓（R 通道码值）。
+    private static void MeasureDarkColumnProfile(CapturedImage image, int columnStart, int rowStart, int columnCount, int rowCount, Span<double> profile)
+    {
+        int stride = image.Width * 4;
+        for (int i = 0; i < columnCount; i++)
+        {
+            long sum = 0;
+            int rowOffset = rowStart * stride + (columnStart + i) * 4 + 2;
+            for (int y = 0; y < rowCount; y++)
+            {
+                sum += image.BgraPixels[rowOffset];
+                rowOffset += stride;
+            }
+
+            profile[i] = (double)sum / rowCount;
+        }
+    }
+
+    // 中区轮廓度量：相邻列最大跃变，以及轮廓相对理想斜坡参考值的 RMSE。
+    private static DarkBandedMetrics MeasureDarkBanded(
+        CapturedImage image, ReadOnlySpan<float> reference, int columnStart, int rowStart, int columnCount, int rowCount)
+    {
+        double[] profile = new double[columnCount];
+        MeasureDarkColumnProfile(image, columnStart, rowStart, columnCount, rowCount, profile);
+        return new DarkBandedMetrics(MeasureProfileMaxJump(profile), MeasureProfileRmse(profile, reference));
+    }
+
+    // 轮廓相邻列的最大绝对跃变。
+    private static double MeasureProfileMaxJump(ReadOnlySpan<double> profile)
+    {
+        double maxJump = 0;
+        for (int i = 1; i < profile.Length; i++)
+            maxJump = Math.Max(maxJump, Math.Abs(profile[i] - profile[i - 1]));
+
+        return maxJump;
+    }
+
+    // 轮廓相对参考值的均方根误差；没有可比的列时为无穷大，使依赖它的断言失败。
+    private static double MeasureProfileRmse(ReadOnlySpan<double> profile, ReadOnlySpan<float> reference)
+    {
+        int count = Math.Min(profile.Length, reference.Length);
+        if (count == 0) return double.MaxValue;
+
+        double sumSquares = 0;
+        for (int i = 0; i < count; i++)
+        {
+            double diff = profile[i] - reference[i];
+            sumSquares += diff * diff;
+        }
+
+        return Math.Sqrt(sumSquares / count);
+    }
+
+    // 细线文字 ROI 度量：值落在笔画码值 ±2 LSB 内的像素数、拉普拉斯锐度、通道最大值。
+    private static DarkTextMetrics MeasureDarkText(CapturedImage image, int x0, int y0, int width, int height, int strokeCode) =>
+        new(CountPixelsNearValue(image, x0, y0, x0 + width, y0 + height, strokeCode, M4TextStrokeToleranceLsb),
+            ComputeLaplacianEnergy(image, x0, y0, x0 + width, y0 + height),
+            SampleRegionMaxChannel(image, x0, y0, x0 + width, y0 + height));
+
+    // 区域内三通道最大值落在 [value − tolerance, value + tolerance] 的像素数。
+    private static int CountPixelsNearValue(CapturedImage image, int x0, int y0, int x1, int y1, int value, int tolerance)
+    {
+        int stride = image.Width * 4;
+        int firstY = Math.Clamp(y0, 0, image.Height);
+        int lastY  = Math.Clamp(y1, firstY, image.Height);
+        int firstX = Math.Clamp(x0, 0, image.Width);
+        int lastX  = Math.Clamp(x1, firstX, image.Width);
+        int count  = 0;
+        for (int y = firstY; y < lastY; y++)
+        {
+            int rowOffset = y * stride;
+            for (int x = firstX; x < lastX; x++)
+            {
+                int idx = rowOffset + x * 4;
+                int max = Math.Max(image.BgraPixels[idx + 2], Math.Max(image.BgraPixels[idx + 1], image.BgraPixels[idx]));
+                if (Math.Abs(max - value) <= tolerance) count++;
+            }
+        }
+
+        return count;
+    }
+
+    // ===== 画质验收：抖动对照 =====
+
+    // 关闭抖动的对照截图：守卫通过才截图，并留给开启抖动后的步骤比较。
+    private void VerifyM4DitherOff()
+    {
+        M4SceneGuardResult guard =
+            VerifyM4StateGuard("Dither_DarkGradient_OffVsOn_OffStateGuard", M4SdrDarkScene, M4DitherOffQuality,
+                               expectDebandPass: false, expectToneMapPass: false, requirePresentation: true, requireDarkChartRoi: true);
+        _m4DitherOffCapture = guard.MaySample ? CaptureVideoView() : null;
+    }
+
+    // 抖动开启后的同一活状态（Deband 关、抖动开）同时是 Deband 对照的关闭侧：三个守卫行都针对它记录，截图两用。
+    private void VerifyM4DitherOn()
+    {
+        const string ditherResultName = "Dither_DarkGradient_OffVsOn";
+        M4SceneGuardResult ditherGuard = VerifyM4StateGuard(ditherResultName + "_OnStateGuard", M4SdrDarkScene, M4DebandOffQuality, false, false, true, true);
+        VerifyM4StateGuard("Deband_BandedGradient_OffVsOn_OffStateGuard", M4SdrDarkScene, M4DebandOffQuality, false, false, true, true);
+        VerifyM4StateGuard("Deband_FineTextPreservation_OffStateGuard", M4SdrDarkScene, M4DebandOffQuality, false, false, true, true);
+
+        if (!ditherGuard.MaySample)
+        {
+            _m4DebandOffCapture = null;
+            RecordResult(ditherResultName, false, $"not evaluated: {ditherGuard.SkipReason}");
+            return;
+        }
+
+        CapturedImage onCapture = CaptureVideoView();
+        _m4DebandOffCapture = onCapture;
+
+        // 关闭抖动的对照截图由上一步保存；缺失或尺寸不同（窗口在两步之间被改动）时无法比较。
+        if (_m4DitherOffCapture is not { } offCapture ||
+            offCapture.Width != onCapture.Width ||
+            offCapture.Height != onCapture.Height)
+        {
+            RecordResult(ditherResultName, false, "not evaluated: dither-off capture is unavailable or has a different size");
+            return;
+        }
+
+        DarkCaptureGeometry geometry = GetDarkCaptureGeometry(onCapture.Width, onCapture.Height);
+        if (!TryGetDarkTopRoi(geometry, onCapture.Width, out int columnStart, out int columnCount, out int rowStart, out int rowCount))
+        {
+            RecordResult(ditherResultName, false, "not evaluated: top-region ROI is empty");
+            return;
+        }
+
+        float[] topColumns = BuildDarkDecodedColumns(M4SdrDarkScene.Frame, x => SyntheticTestBench.GetDarkGradientTopValue(x, DarkChartWidth, TransferFunction.Srgb));
+        float[] reference  = new float[columnCount];
+        InterpolateDarkColumns(topColumns, geometry, columnStart, columnCount, reference);
+
+        DarkDitherMetrics off = MeasureDarkTopDither(offCapture, reference, columnStart, rowStart, columnCount, rowCount);
+        DarkDitherMetrics on  = MeasureDarkTopDither(onCapture, reference, columnStart, rowStart, columnCount, rowCount);
+        (int offMaxSpread, int offPixelsWithSpread) = MeasureChannelSpread(offCapture, columnStart, rowStart, columnCount, rowCount);
+        (int onMaxSpread, int onPixelsWithSpread)   = MeasureChannelSpread(onCapture, columnStart, rowStart, columnCount, rowCount);
+        int    blackOff            = CountLeadingBlackColumns(offCapture, columnStart, rowStart, rowCount);
+        int    blackOn             = CountLeadingBlackColumns(onCapture, columnStart, rowStart, rowCount);
+        int    exactBlackColumns   = CountExactBlackColumns(geometry, columnStart, CountLeadingZeroColumns(topColumns));
+        double varianceFraction     = (double)on.ColumnsWithVariance / on.ColumnCount;
+        int    pixelCount          = columnCount * rowCount;
+        int    maxPixelsWithSpread = (int)(pixelCount * M4GraySpreadPixelFraction);
+
+        // 关闭抖动：输出是硬阶梯（列内无起伏），列均值相对参考值留有量化误差；误差落在未抖动量化误差的理论量级，证明输入含分数电平。
+        bool offOk = off.MaxColumnStd < M4DitherOffMaxColumnStd &&
+                     off.ColumnRmse >= M4DitherOffColumnRmseMin &&
+                     off.ColumnRmse <= M4DitherOffColumnRmseMax;
+
+        // 开启抖动：多数列出现垂直起伏；列均值与块均值残差显著下降；最左侧精确黑不被抬亮；中性灰通道平衡。
+        // 精确黑：源图最左 6 列为精确黑，其后紧跟 0.29 LSB 的分数电平列。关闭抖动时这些分数电平列被就近舍入为 0，
+        // 因此关闭状态的全零前导列数（含精确黑与舍入后的分数电平列）不小于开启状态（抖动把分数电平列为 1，只剩精确黑的列）；
+        // 开启后仍全零的列必须至少覆盖全部抽头都落在精确黑源列内的那些列，保证最左端没有黑电平抬升。
+        bool onOk = varianceFraction >= M4DitheredColumnFraction &&
+                    on.ColumnRmse < off.ColumnRmse * M4DitherColumnRmseRatio &&
+                    on.PatchRmse < M4DitherPatchRmseMax &&
+                    on.PatchRmse < off.PatchRmse * M4DitherPatchRmseRatio &&
+                    blackOn >= 1 &&
+                    blackOn >= exactBlackColumns &&
+                    blackOff >= blackOn &&
+                    onMaxSpread <= M4GrayMaxChannelSpread &&
+                    onPixelsWithSpread <= maxPixelsWithSpread;
+
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "ditherOff: maxColumnStd={0:F4} (expected < {1}), colRmse={2:F4} (expected {3}..{4}), patchRmse={5:F4}, leadingBlackColumns={6}, maxChannelSpread={7}, pixelsWithSpread={8}; " +
+                          "ditherOn: columnsWithStdOver{9}={10}/{11} ({12:P1}, expected >= {13:P0}), colRmse={14:F4} (ratio {15:F3} expected < {16}), " +
+                          "patchRmse={17:F4} (expected < {18} and ratio < {19}, ratio {20:F3}, patchMeanMaxAbs={21:F4}), leadingBlackColumns={22} (expected >= 1 and >= {23} exact-black columns), " +
+                          "maxChannelSpread={24} (expected <= {25}), pixelsWithSpread={26}/{27} (expected <= {28}); roi=columns[{29}..{30}) rows[{31}..{32}), " +
+                          "view={33}x{34}, content={37:F2}x{38:F2} at ({35:F2},{36:F2}), scaleX={39:F5}",
+                          off.MaxColumnStd,
+                          M4DitherOffMaxColumnStd,
+                          off.ColumnRmse,
+                          M4DitherOffColumnRmseMin,
+                          M4DitherOffColumnRmseMax,
+                          off.PatchRmse,
+                          blackOff,
+                          offMaxSpread,
+                          offPixelsWithSpread,
+                          M4DitheredColumnStd,
+                          on.ColumnsWithVariance,
+                          on.ColumnCount,
+                          varianceFraction,
+                          M4DitheredColumnFraction,
+                          on.ColumnRmse,
+                          on.ColumnRmse / off.ColumnRmse,
+                          M4DitherColumnRmseRatio,
+                          on.PatchRmse,
+                          M4DitherPatchRmseMax,
+                          M4DitherPatchRmseRatio,
+                          on.PatchRmse / off.PatchRmse,
+                          on.PatchMeanMaxAbs,
+                          blackOn,
+                          exactBlackColumns,
+                          onMaxSpread,
+                          M4GrayMaxChannelSpread,
+                          onPixelsWithSpread,
+                          pixelCount,
+                          maxPixelsWithSpread,
+                          columnStart,
+                          columnStart + columnCount,
+                          rowStart,
+                          rowStart + rowCount,
+                          onCapture.Width,
+                          onCapture.Height,
+                          geometry.ContentX,
+                          geometry.ContentY,
+                          geometry.ContentWidth,
+                          geometry.ContentHeight,
+                          geometry.ScaleX);
+
+        RecordResult(ditherResultName, offOk && onOk, detail);
+    }
+
+    // 逐源列参考值中从头起连续为精确 0 的列数（顶区最左侧的精确黑源列）。
+    private static int CountLeadingZeroColumns(ReadOnlySpan<float> columns)
+    {
+        int count = 0;
+        while (count < columns.Length && columns[count] == 0f)
+            count++;
+
+        return count;
+    }
+
+    // ===== 画质验收：Deband 对照、细线文字保持、阈值响应、静止帧时间稳定性 =====
+
+    private const string M4DebandOffCaptureUnavailable = "not evaluated: deband-off capture is unavailable";
+
+    // Deband 开启（抖动开、默认阈值）：同一活状态的三个守卫行分别属于阶梯对照、细线文字保持与阈值响应的默认阈值侧；
+    // 截图与上一步保存的关闭侧截图比较。
+    private void VerifyM4DebandOn()
+    {
+        const string bandedName = "Deband_BandedGradient_OffVsOn";
+        const string textName   = "Deband_FineTextPreservation";
+        M4SceneGuardResult bandedGuard = VerifyM4StateGuard(bandedName + "_OnStateGuard", M4SdrDarkScene, M4DebandOnQuality, true, false, true, true);
+        M4SceneGuardResult textGuard   = VerifyM4StateGuard(textName + "_OnStateGuard", M4SdrDarkScene, M4DebandOnQuality, true, false, true, true);
+        VerifyM4StateGuard("Deband_ThresholdResponse_DefaultThresholdStateGuard", M4SdrDarkScene, M4DebandOnQuality, true, false, true, true);
+
+        _m4BandedJumpOn    = double.NaN;
+        _m4BandedRmseOn    = double.NaN;
+        _m4DebandOnCapture = null;
+        if (!bandedGuard.MaySample)
+        {
+            RecordResult(bandedName, false, $"not evaluated: {bandedGuard.SkipReason}");
+            RecordResult(textName, false, $"not evaluated: {textGuard.SkipReason}");
+            return;
+        }
+
+        if (_m4DebandOffCapture is not { } offCapture)
+        {
+            RecordResult(bandedName, false, M4DebandOffCaptureUnavailable);
+            RecordResult(textName, false, M4DebandOffCaptureUnavailable);
+            return;
+        }
+
+        CapturedImage onCapture = CaptureVideoView();
+        _m4DebandOnCapture = onCapture;
+        // 静止帧对照以这次截图时的已呈现帧计数为起点。
+        _m4PresentedAtDebandOnCapture = _window.Engine.PresentedFrameCount;
+        if (offCapture.Width != onCapture.Width || offCapture.Height != onCapture.Height)
+        {
+            RecordResult(bandedName, false, "not evaluated: captures differ in size");
+            RecordResult(textName, false, "not evaluated: captures differ in size");
+            return;
+        }
+
+        DarkCaptureGeometry geometry = GetDarkCaptureGeometry(onCapture.Width, onCapture.Height);
+        VerifyM4BandedGradient(offCapture, onCapture, geometry, bandedName);
+        VerifyM4FineText(offCapture, onCapture, geometry, textName);
+    }
+
+    // 中区阶梯对照：关闭时相邻列最大跃变接近 2 LSB 且轮廓相对理想斜坡有明显误差；开启后两者都显著下降。
+    private void VerifyM4BandedGradient(CapturedImage offCapture, CapturedImage onCapture, in DarkCaptureGeometry geometry, string resultName)
+    {
+        if (!TryGetDarkBandedRoi(geometry, onCapture.Width, out int columnStart, out int columnCount, out int rowStart, out int rowCount))
+        {
+            RecordResult(resultName, false, "not evaluated: middle-region ROI is empty");
+            return;
+        }
+
+        float[] idealColumns = BuildDarkDecodedColumns(M4SdrDarkScene.Frame, x => SyntheticTestBench.GetDarkBandedIdealValue(x, DarkChartWidth, TransferFunction.Srgb));
+        float[] reference    = new float[columnCount];
+        InterpolateDarkColumns(idealColumns, geometry, columnStart, columnCount, reference);
+
+        DarkBandedMetrics off = MeasureDarkBanded(offCapture, reference, columnStart, rowStart, columnCount, rowCount);
+        DarkBandedMetrics on  = MeasureDarkBanded(onCapture, reference, columnStart, rowStart, columnCount, rowCount);
+        _m4BandedJumpOff = off.MaxJump;
+        _m4BandedRmseOff = off.Rmse;
+        _m4BandedJumpOn = on.MaxJump;
+        _m4BandedRmseOn = on.Rmse;
+        _m4BandedCaptureWidth  = onCapture.Width;
+        _m4BandedCaptureHeight = onCapture.Height;
+
+        bool offOk = off.MaxJump >= M4BandedJumpOffMin &&
+                     off.MaxJump <= M4BandedJumpOffMax &&
+                     off.Rmse >= M4BandedRmseOffMin &&
+                     off.Rmse <= M4BandedRmseOffMax;
+        bool onOk = on.MaxJump < off.MaxJump * M4BandedJumpOnRatio &&
+                     on.Rmse < off.Rmse * M4BandedRmseOnRatio &&
+                     on.Rmse <= M4BandedRmseOnMax;
+
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "debandOff: jump={0:F4} LSB (expected {1}..{2}), rmse={3:F4} LSB (expected {4}..{18}); " +
+                          "debandOn(2/0.016/16): jump={5:F4} LSB (ratio {6:F3} expected < {7}), rmse={8:F4} LSB (ratio {9:F3} expected < {10}, abs <= {19}); " +
+                          "roi=sourceColumns[{11}..{12}) -> screenColumns[{13}..{14}) rows[{15}..{16}), scaleX={17:F5}",
+                          off.MaxJump,
+                          M4BandedJumpOffMin,
+                          M4BandedJumpOffMax,
+                          off.Rmse,
+                          M4BandedRmseOffMin,
+                          on.MaxJump,
+                          on.MaxJump / off.MaxJump,
+                          M4BandedJumpOnRatio,
+                          on.Rmse,
+                          on.Rmse / off.Rmse,
+                          M4BandedRmseOnRatio,
+                          M4BandedSourceInset,
+                          DarkChartWidth - M4BandedSourceInset,
+                          columnStart,
+                          columnStart + columnCount,
+                          rowStart,
+                          rowStart + rowCount,
+                          geometry.ScaleX,
+                          M4BandedRmseOffMax,
+                          M4BandedRmseOnMax);
+
+        RecordResult(resultName, offOk && onOk, detail);
+    }
+
+    // 细线文字保持：高对比与中等对比 1 px 文字各自的外扩 ROI 内，关闭侧必须确实含笔画，开启后拉普拉斯锐度与笔画峰值基本不变。
+    private void VerifyM4FineText(CapturedImage offCapture, CapturedImage onCapture, in DarkCaptureGeometry geometry, string resultName)
+    {
+        (int x, int y, int width, int height) = SyntheticTestBench.GetDarkTextRegion(DarkChartWidth, DarkChartHeight, SyntheticTestBench.DarkTextElement.HighContrast1Px);
+        (int roiX, int roiY, int roiWidth, int roiHeight) = MapDarkSourceRect(geometry, x, y, width, height, DarkTextRoiPadPx);
+        int highContrastCode = (int)MathF.Round(SyntheticTestBench.GetDarkTextStrokeValue(SyntheticTestBench.DarkTextElement.HighContrast1Px) * 255f);
+        DarkTextComparison highContrast = new("highContrast1Px", highContrastCode,
+                                               MeasureDarkText(offCapture, roiX, roiY, roiWidth, roiHeight, highContrastCode),
+                                               MeasureDarkText(onCapture, roiX, roiY, roiWidth, roiHeight, highContrastCode));
+
+        (x, y, width, height) = SyntheticTestBench.GetDarkTextRegion(DarkChartWidth, DarkChartHeight, SyntheticTestBench.DarkTextElement.MidContrast1Px);
+        (roiX, roiY, roiWidth, roiHeight) = MapDarkSourceRect(geometry, x, y, width, height, DarkTextRoiPadPx);
+        int midContrastCode = (int)MathF.Round(SyntheticTestBench.GetDarkTextStrokeValue(SyntheticTestBench.DarkTextElement.MidContrast1Px) * 255f);
+        DarkTextComparison midContrast = new("midContrast1Px", midContrastCode,
+                                             MeasureDarkText(offCapture, roiX, roiY, roiWidth, roiHeight, midContrastCode),
+                                             MeasureDarkText(onCapture, roiX, roiY, roiWidth, roiHeight, midContrastCode));
+
+        bool passed = highContrast.Passed && midContrast.Passed;
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "highContrast1Px: strokePixelsOff={0} (expected >= {1}), sharpnessOff={2:F2} on={3:F2} retention={4:F3} (expected >= {5}), maxChannelOff={6} on={7} decay={8} (expected <= {9}); " +
+                          "midContrast1Px: strokePixelsOff={10} (expected >= {1}), sharpnessOff={11:F2} on={12:F2} retention={13:F3} (expected >= {5}), maxChannelOff={14} on={15} decay={16} (expected <= {9}); " +
+                          "debandOn={18}/{19}/{20}, roiPad={17} px",
+                          highContrast.Off.StrokePixels,
+                          M4TextMinStrokePixels,
+                          highContrast.Off.LaplacianEnergy,
+                          highContrast.On.LaplacianEnergy,
+                          highContrast.Retention,
+                          M4TextSharpnessRetention,
+                          highContrast.Off.MaxChannel,
+                          highContrast.On.MaxChannel,
+                          highContrast.PeakDecay,
+                          M4TextPeakDecayMax,
+                          midContrast.Off.StrokePixels,
+                          midContrast.Off.LaplacianEnergy,
+                          midContrast.On.LaplacianEnergy,
+                          midContrast.Retention,
+                          midContrast.Off.MaxChannel,
+                          midContrast.On.MaxChannel,
+                          midContrast.PeakDecay,
+                          DarkTextRoiPadPx,
+                          M4DebandIterations,
+                          M4DebandThreshold,
+                          M4DebandRange);
+
+        RecordResult(resultName, passed, detail);
+    }
+
+    // 静止帧时间稳定性第一拍：先截连续无重提交 ≥ 20 帧后的静帧，随后暂停自动渲染并单步提交带亮角标的帧 N。
+    private void CaptureM4TemporalStaticAndStepBrightMarker()
+    {
+        _m4TemporalStaticCapture      = null;
+        _m4TemporalParityFirstCapture = null;
+        if (_m4DebandOnCapture is null)
+            return;
+
+        _m4PresentedAtTemporalStatic = _window.Engine.PresentedFrameCount;
+        _m4TemporalStaticCapture     = CaptureVideoView();
+
+        _window.SetRenderPaused(true);
+        _window.SubmitDarkGradientParityMarker(M4TemporalMarkerSourceSize, brightMarker: true);
+        _window.RenderSingleFrame();
+        _m4PresentedAtTemporalParityFirst = _window.Engine.PresentedFrameCount;
+    }
+
+    // 静止帧时间稳定性第二拍：等待 DWM 呈现亮角标帧 N 后截图，再单步提交带暗角标的连续帧 N+1。
+    private void CaptureM4TemporalBrightAndStepDarkMarker()
+    {
+        if (_m4TemporalStaticCapture is null)
+            return;
+
+        _m4TemporalParityFirstCapture = CaptureVideoView();
+
+        _window.SubmitDarkGradientParityMarker(M4TemporalMarkerSourceSize, brightMarker: false);
+        _window.RenderSingleFrame();
+        _m4PresentedAtTemporalParitySecond = _window.Engine.PresentedFrameCount;
+    }
+
+    // 静止帧时间稳定性验收：
+    // 1) 无重提交静态对照（baseline vs staticCapture，跨 ≥ 20 帧）全内容区 maxDiff == 0；
+    // 2) 严格连续奇偶两帧（frame N 亮角标 >= 180、frame N+1 暗角标 <= 25，由截图本身证实 BitBlt 实际采到两帧）在非角标区 maxDiff == 0。
+    private void VerifyM4TemporalCrawl()
+    {
+        const string resultName = "M4_StaticFrame_ZeroTemporalCrawl";
+        try
+        {
+            M4SceneGuardResult guard = VerifyM4StateGuard(resultName + "_StateGuard", M4SdrDarkScene, M4DebandOnQuality, true, false, true, true);
+            if (!guard.MaySample)
+            {
+                RecordResult(resultName, false, $"not evaluated: {guard.SkipReason}");
+                return;
+            }
+
+            if (_m4DebandOnCapture is not { } baseline)
+            {
+                RecordResult(resultName, false, "not evaluated: deband-on baseline capture is unavailable");
+                return;
+            }
+
+            if (_m4TemporalStaticCapture is not { } staticCapture || _m4TemporalParityFirstCapture is not { } parityBrightCapture)
+            {
+                RecordResult(resultName, false, "not evaluated: temporal-crawl intermediate captures are unavailable");
+                return;
+            }
+
+            CapturedImage parityDarkCapture = CaptureVideoView();
+            long          staticFrames      = _m4PresentedAtTemporalStatic - _m4PresentedAtDebandOnCapture;
+            long          parityStep        = _m4PresentedAtTemporalParitySecond - _m4PresentedAtTemporalParityFirst;
+            bool          oppositeParity    = parityStep == 1L && ((_m4PresentedAtTemporalParityFirst & 1L) != (_m4PresentedAtTemporalParitySecond & 1L));
+
+            DarkCaptureGeometry geometry = GetDarkCaptureGeometry(parityDarkCapture.Width, parityDarkCapture.Height);
+            int contentX0 = Math.Clamp((int)Math.Ceiling(geometry.ContentX - 0.5), 0, parityDarkCapture.Width);
+            int contentY0 = Math.Clamp((int)Math.Ceiling(geometry.ContentY - 0.5), 0, parityDarkCapture.Height);
+            int contentX1 = Math.Clamp((int)Math.Ceiling(geometry.ContentX + geometry.ContentWidth - 0.5), contentX0, parityDarkCapture.Width);
+            int contentY1 = Math.Clamp((int)Math.Ceiling(geometry.ContentY + geometry.ContentHeight - 0.5), contentY0, parityDarkCapture.Height);
+
+            // 右下角 96×96 源像素排除区：与 24×24 角标留出 72 px 隔离，确保 2 轮 Deband（最大半径 32 px）与缩放抽头均不触及角标。
+            int exclX = Math.Clamp((int)Math.Floor(geometry.ContentX + (DarkChartWidth - M4TemporalMarkerExcludeSize) * geometry.ScaleX), contentX0, contentX1);
+            int exclY = Math.Clamp((int)Math.Floor(geometry.ContentY + (DarkChartHeight - M4TemporalMarkerExcludeSize) * geometry.ScaleY), contentY0, contentY1);
+
+            // 角标采样子矩形：取右下角 24×24 源像素映射到屏幕后的内缩中心，避开外缘与角标边界插值带。
+            int markerX0 = Math.Clamp((int)Math.Ceiling(geometry.ContentX + (DarkChartWidth - M4TemporalMarkerSourceSize) * geometry.ScaleX) + 4, contentX0, contentX1);
+            int markerY0 = Math.Clamp((int)Math.Ceiling(geometry.ContentY + (DarkChartHeight - M4TemporalMarkerSourceSize) * geometry.ScaleY) + 4, contentY0, contentY1);
+            int markerX1 = Math.Clamp(contentX1 - 4, markerX0, contentX1);
+            int markerY1 = Math.Clamp(contentY1 - 4, markerY0, contentY1);
+            bool markerRoiValid = markerX1 > markerX0 && markerY1 > markerY0;
+
+            bool sameSizeStatic = baseline.Width == staticCapture.Width && baseline.Height == staticCapture.Height;
+            bool sameSizeBright = baseline.Width == parityBrightCapture.Width && baseline.Height == parityBrightCapture.Height;
+            bool sameSizeDark   = baseline.Width == parityDarkCapture.Width && baseline.Height == parityDarkCapture.Height;
+
+            double brightMarkerMean = sameSizeBright && sameSizeDark && markerRoiValid
+                ? ComputeRegionMeanLuma(parityBrightCapture, markerX0, markerY0, markerX1, markerY1)
+                : double.NaN;
+            double darkMarkerMean   = sameSizeDark && markerRoiValid
+                ? ComputeRegionMeanLuma(parityDarkCapture, markerX0, markerY0, markerX1, markerY1)
+                : double.NaN;
+            bool   markersVerified  = sameSizeBright && sameSizeDark && markerRoiValid &&
+                                      brightMarkerMean >= M4TemporalBrightMarkerMin &&
+                                      darkMarkerMean <= M4TemporalDarkMarkerMax;
+
+            int maxDiffStatic = sameSizeStatic
+                ? ComputeRegionMaxDiff(baseline, staticCapture, contentX0, contentY0, contentX1, contentY1)
+                : int.MaxValue;
+            int maxDiffParity = sameSizeBright && sameSizeDark
+                ? Math.Max(ComputeRegionMaxDiff(parityBrightCapture, parityDarkCapture, contentX0, contentY0, contentX1, exclY),
+                           ComputeRegionMaxDiff(parityBrightCapture, parityDarkCapture, contentX0, exclY, exclX, contentY1))
+                : int.MaxValue;
+            int maxDiffBaselineBright = sameSizeBright
+                ? Math.Max(ComputeRegionMaxDiff(baseline, parityBrightCapture, contentX0, contentY0, contentX1, exclY),
+                           ComputeRegionMaxDiff(baseline, parityBrightCapture, contentX0, exclY, exclX, contentY1))
+                : int.MaxValue;
+            int maxDiff = Math.Max(maxDiffStatic, Math.Max(maxDiffParity, maxDiffBaselineBright));
+
+            bool passed = sameSizeStatic && sameSizeBright && sameSizeDark &&
+                          staticFrames >= M4TemporalCrawlMinFrames &&
+                          oppositeParity &&
+                          markersVerified &&
+                          maxDiff == 0;
+
+            string detail =
+                string.Format(CultureInfo.InvariantCulture,
+                              "maxDiff={0} (static={1}, parityPair={2}, baseVsBright={3}, expected 0), staticFrames={4} (expected >= {5}), " +
+                              "parityFrames=[{6}->{7}] (step={8}, oppositeParity={9}), markerMean=[bright={10:F1} >= {11}, dark={12:F1} <= {13}], " +
+                              "contentRect=({14},{15})-({16},{17}), view={18}x{19}, deband=on/{20}/{21}/{22}, dither=on",
+                              maxDiff,
+                              maxDiffStatic,
+                              maxDiffParity,
+                              maxDiffBaselineBright,
+                              staticFrames,
+                              M4TemporalCrawlMinFrames,
+                              _m4PresentedAtTemporalParityFirst,
+                              _m4PresentedAtTemporalParitySecond,
+                              parityStep,
+                              oppositeParity,
+                              brightMarkerMean,
+                              M4TemporalBrightMarkerMin,
+                              darkMarkerMean,
+                              M4TemporalDarkMarkerMax,
+                              contentX0,
+                              contentY0,
+                              contentX1,
+                              contentY1,
+                              parityDarkCapture.Width,
+                              parityDarkCapture.Height,
+                              M4DebandIterations,
+                              M4DebandThreshold,
+                              M4DebandRange);
+
+            RecordResult(resultName, passed, detail);
+        }
+        finally
+        {
+            // 恢复无标记原图并重启自动帧调度，确保后续阈值响应步骤采到干净的暗场渐变图。
+            _window.ResubmitCurrentCleanFrame();
+            _window.SetRenderPaused(false);
+        }
+    }
+
+    private static double ComputeRegionMeanLuma(CapturedImage image, int x0, int y0, int x1, int y1)
+    {
+        int stride = image.Width * 4;
+        long sum = 0;
+        long count = 0;
+        for (int y = y0; y < y1; y++)
+        {
+            int rowOffset = y * stride;
+            for (int x = x0; x < x1; x++)
+            {
+                int offset = rowOffset + x * 4;
+                sum += image.BgraPixels[offset] + image.BgraPixels[offset + 1] + image.BgraPixels[offset + 2];
+                count += 3;
+            }
+        }
+
+        return count > 0 ? (double)sum / count : double.NaN;
+    }
+
+    // 阈值响应：低阈值 0.004 低于 2 LSB 阶跃，Deband 基本不平滑；默认阈值 0.016 的跃变与轮廓误差都明显更低。
+    private void VerifyM4LowThreshold()
+    {
+        const string resultName = "Deband_ThresholdResponse";
+        M4SceneGuardResult guard = VerifyM4StateGuard("Deband_ThresholdResponse_LowThresholdStateGuard", M4SdrDarkScene, M4LowThresholdQuality, true, false, true, true);
+        if (!guard.MaySample)
+        {
+            RecordResult(resultName, false, $"not evaluated: {guard.SkipReason}");
+            return;
+        }
+
+        // 关闭侧与默认阈值侧的阶梯度量来自前两步保存的实测值。
+        if (double.IsNaN(_m4BandedJumpOff) || double.IsNaN(_m4BandedJumpOn))
+        {
+            RecordResult(resultName, false, "not evaluated: deband-off or default-threshold staircase metrics are unavailable");
+            return;
+        }
+
+        CapturedImage capture = CaptureVideoView();
+        // 关闭侧与默认阈值侧的跃变、RMSE 是按它们各自截图尺寸算出的，低阈值截图必须与之一致才可比。
+        if (capture.Width != _m4BandedCaptureWidth || capture.Height != _m4BandedCaptureHeight)
+        {
+            RecordResult(resultName, false, $"not evaluated: capture size {capture.Width}x{capture.Height} differs from the {_m4BandedCaptureWidth}x{_m4BandedCaptureHeight} of the saved staircase metrics");
+            return;
+        }
+
+        DarkCaptureGeometry geometry = GetDarkCaptureGeometry(capture.Width, capture.Height);
+        if (!TryGetDarkBandedRoi(geometry, capture.Width, out int columnStart, out int columnCount, out int rowStart, out int rowCount))
+        {
+            RecordResult(resultName, false, "not evaluated: middle-region ROI is empty");
+            return;
+        }
+
+        float[] idealColumns = BuildDarkDecodedColumns(M4SdrDarkScene.Frame, x => SyntheticTestBench.GetDarkBandedIdealValue(x, DarkChartWidth, TransferFunction.Srgb));
+        float[] reference    = new float[columnCount];
+        InterpolateDarkColumns(idealColumns, geometry, columnStart, columnCount, reference);
+        DarkBandedMetrics low = MeasureDarkBanded(capture, reference, columnStart, rowStart, columnCount, rowCount);
+
+        bool passed = low.MaxJump >= _m4BandedJumpOff * M4LowThresholdJumpRatio &&
+                      _m4BandedJumpOn < low.MaxJump * M4ThresholdJumpRatio &&
+                      _m4BandedRmseOn < low.Rmse * M4ThresholdRmseRatio;
+
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "jump: off={0:F4}, threshold {1}: {2:F4} (expected >= {3:P0} of off = {4:F4}), threshold {5}: {6:F4} (ratio to low {7:F3} expected < {8}); " +
+                          "rmse: off={9:F4}, threshold {1}: {10:F4}, threshold {5}: {11:F4} (ratio to low {12:F3} expected < {13}); iterations={14}, range={15}",
+                          _m4BandedJumpOff,
+                          M4DebandLowThreshold,
+                          low.MaxJump,
+                          M4LowThresholdJumpRatio,
+                          _m4BandedJumpOff * M4LowThresholdJumpRatio,
+                          M4DebandThreshold,
+                          _m4BandedJumpOn,
+                          _m4BandedJumpOn / low.MaxJump,
+                          M4ThresholdJumpRatio,
+                          _m4BandedRmseOff,
+                          low.Rmse,
+                          _m4BandedRmseOn,
+                          _m4BandedRmseOn / low.Rmse,
+                          M4ThresholdRmseRatio,
+                          M4DebandIterations,
+                          M4DebandRange);
+
+        RecordResult(resultName, passed, detail);
+    }
+
+    // ===== 画质验收：HDR 全管线与稳态 =====
+
+    // PQ 暗场图、Deband 关闭的对照截图：守卫通过才截图，并留给开启 Deband 后的步骤比较。
+    private void VerifyM4PqDarkDebandOff()
+    {
+        M4SceneGuardResult guard =
+            VerifyM4StateGuard("M4_HdrPq_DebandBanded_OffVsOn_OffStateGuard", M4PqDarkScene, M4DebandOffQuality,
+                               expectDebandPass: false, expectToneMapPass: true, requirePresentation: true, requireDarkChartRoi: true);
+        _m4HdrBandedOffCapture = guard.MaySample ? CaptureVideoView() : null;
+    }
+
+    // HDR 全管线中的 Deband：中区阶梯在输出端的相邻列最大跃变，开启 Deband 后必须显著下降。
+    private void VerifyM4PqDarkDebandOn()
+    {
+        const string resultName = "M4_HdrPq_DebandBanded_OffVsOn";
+        M4SceneGuardResult guard = VerifyM4StateGuard(resultName + "_OnStateGuard", M4PqDarkScene, M4DebandOnQuality, true, true, true, true);
+        if (!guard.MaySample)
+        {
+            RecordResult(resultName, false, $"not evaluated: {guard.SkipReason}");
+            return;
+        }
+
+        if (_m4HdrBandedOffCapture is not { } offCapture)
+        {
+            RecordResult(resultName, false, "not evaluated: hdr deband-off capture is unavailable");
+            return;
+        }
+
+        CapturedImage onCapture = CaptureVideoView();
+        if (offCapture.Width != onCapture.Width || offCapture.Height != onCapture.Height)
+        {
+            RecordResult(resultName, false, "not evaluated: captures differ in size");
+            return;
+        }
+
+        DarkCaptureGeometry geometry = GetDarkCaptureGeometry(onCapture.Width, onCapture.Height);
+        if (!TryGetDarkBandedRoi(geometry, onCapture.Width, out int columnStart, out int columnCount, out int rowStart, out int rowCount))
+        {
+            RecordResult(resultName, false, "not evaluated: middle-region ROI is empty");
+            return;
+        }
+
+        // 参考值取理想斜坡经色调映射后的输出：Deband 位于色调映射之前，输出端的跃变是阶梯经色调映射拉伸后的幅度。
+        float[] idealColumns = BuildDarkToneMappedBandedIdealColumns(M4PqDarkScene, M4DebandOnQuality);
+        float[] reference    = new float[columnCount];
+        InterpolateDarkColumns(idealColumns, geometry, columnStart, columnCount, reference);
+
+        DarkBandedMetrics off = MeasureDarkBanded(offCapture, reference, columnStart, rowStart, columnCount, rowCount);
+        DarkBandedMetrics on = MeasureDarkBanded(onCapture, reference, columnStart, rowStart, columnCount, rowCount);
+
+        bool offOk = off.MaxJump >= M4HdrBandedJumpOffMin &&
+                     off.Rmse >= M4HdrBandedRmseOffMin &&
+                     off.Rmse <= M4HdrBandedRmseOffMax;
+        bool onOk = on.MaxJump < off.MaxJump * M4HdrBandedJumpOnRatio &&
+                    on.Rmse < off.Rmse * M4HdrBandedRmseOnRatio &&
+                    on.Rmse <= M4HdrBandedRmseOnMax;
+
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "debandOff: jump={0:F4} LSB (expected >= {1}), rmse={2:F4} LSB (expected {21}..{23}); debandOn({3}/{4}/{5}): jump={6:F4} LSB (ratio {7:F3} expected < {8}), rmse={9:F4} LSB (ratio {10:F3} expected < {22}, abs <= {24}); " +
+                          "peak={11} -> target={12} nits, toneMap={13}, roi=screenColumns[{14}..{15}) rows[{16}..{17}), view={18}x{19}, scaleX={20:F5}",
+                          off.MaxJump,
+                          M4HdrBandedJumpOffMin,
+                          off.Rmse,
+                          M4DebandIterations,
+                          M4DebandThreshold,
+                          M4DebandRange,
+                          on.MaxJump,
+                          on.MaxJump / off.MaxJump,
+                          M4HdrBandedJumpOnRatio,
+                          on.Rmse,
+                          on.Rmse / off.Rmse,
+                          M4PqDarkScene.Hdr.PeakNits,
+                          M4PqDarkScene.Hdr.TargetNits,
+                          M4PqDarkScene.Hdr.ToneMappingEnabled,
+                          columnStart,
+                          columnStart + columnCount,
+                          rowStart,
+                          rowStart + rowCount,
+                          onCapture.Width,
+                          onCapture.Height,
+                          geometry.ScaleX,
+                          M4HdrBandedRmseOffMin,
+                          M4HdrBandedRmseOnRatio,
+                          M4HdrBandedRmseOffMax,
+                          M4HdrBandedRmseOnMax);
+
+        RecordResult(resultName, offOk && onOk, detail);
+    }
+
+    // 全管线精度：Deband、色调映射与抖动全开时，PQ 阶梯图 14 阶灰阶仍与既有 CPU 参考一致。
+    private void VerifyM4PqStepFullPipeline()
+    {
+        const string resultName = "M4_FullPipeline_PqStepAccuracy";
+        M4SceneGuardResult guard = VerifyM4StateGuard(resultName + "_StateGuard", M4PqStepScene, M4DebandOnQuality, true, true, true, false);
+        if (!guard.MaySample)
+        {
+            RecordResult(resultName, false, $"not evaluated: {guard.SkipReason}");
+            return;
+        }
+
+        CapturedImage capture  = CaptureVideoView();
+        GrayCode[]    measured  = MeasureHdrStepGrays(capture, SyntheticTestBench.PqStepCount);
+        int[]         reference = ComputePqReferenceCodes(PqStepChartFrame, HdrBaselineOptions);
+        (int maxDiff, int channelSpread) = MeasureGrayAccuracy(measured, reference, 0, measured.Length - 1);
+        bool monotonic              = IsMonotonicRamp(ToMeanCodes(measured), reference);
+        bool topPairDistinguishable = AreTopHighlightStepsDistinguishable(measured, reference);
+
+        bool passed = maxDiff <= HdrGrayTolerance &&
+                      channelSpread <= HdrGrayChannelSpreadTolerance &&
+                      monotonic &&
+                      topPairDistinguishable;
+
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "deband=on/{0}/{1}/{2}, dither=on, uploadPath=\"{3}\", maxDiff={4} (tolerance {5}), maxChannelSpread={6} (tolerance {7}), monotonic={8}, topPairDistinguishable={9}, " +
+                          "view={10}x{11}, steps(nits=measured/ref)=[{12}]",
+                          M4DebandIterations,
+                          M4DebandThreshold,
+                          M4DebandRange,
+                          _window.Engine.Diagnostics.ActiveUploadPath,
+                          maxDiff,
+                          HdrGrayTolerance,
+                          channelSpread,
+                          HdrGrayChannelSpreadTolerance,
+                          monotonic,
+                          topPairDistinguishable,
+                          capture.Width,
+                          capture.Height,
+                          FormatStepComparison(SyntheticTestBench.PqStepLuminances, measured, reference));
+
+        RecordResult(resultName, passed, detail);
+    }
+
+    // 全管线的验证层与稳态零分配：守卫通过（不要求呈现证据）后按既有判据给出两项结论。
+    private void VerifyM4FullPipelineSteadyStateAndValidation()
+    {
+        const string guardName = "M4_FullPipeline_SteadyStateAndValidation_StateGuard";
+        M4SceneGuardResult guard = VerifyM4StateGuard(guardName, M4PqStepScene, M4DebandOnQuality, true, true, false, false);
+        if (!guard.MaySample)
+        {
+            RecordResult("M4_FullPipeline_ValidationLayer", false, $"not evaluated: {guard.SkipReason}");
+            RecordResult("M4_FullPipeline_SteadyStateZeroAlloc", false, $"not evaluated: {guard.SkipReason}");
+            return;
+        }
+
+        string context =
+            string.Format(CultureInfo.InvariantCulture,
+                          ", pattern={0}, transfer={1}->{2}, peak={3} -> target={4} nits, toneMap={5}, deband={6}/{7}/{8}/{9}, dither={10}, statsResetAfterResize={11}",
+                          M4PqStepScene.Pattern,
+                          M4PqStepScene.Frame.TransferFunction,
+                          M4PqStepScene.Hdr.TargetTransfer,
+                          M4PqStepScene.Hdr.PeakNits,
+                          M4PqStepScene.Hdr.TargetNits,
+                          M4PqStepScene.Hdr.ToneMappingEnabled,
+                          M4DebandOnQuality.DebandEnabled,
+                          M4DebandOnQuality.DebandIterations,
+                          M4DebandOnQuality.DebandThreshold,
+                          M4DebandOnQuality.DebandRange,
+                          M4DebandOnQuality.DitherEnabled,
+                          _m4SteadyStatsReset);
+        VerifySteadyStateAndValidation("M4_FullPipeline_ValidationLayer", "M4_FullPipeline_SteadyStateZeroAlloc", context, _m4SteadyStatsReset);
+    }
+
+    // ===== 画质验收：纯逻辑自检 =====
+
+    // 度量辅助函数的构造输入验证（不依赖 GPU）：期望值全部来自解析式或独立手算，不由被测函数自身产生。
+    private void VerifyM4MetricHelperRules()
+    {
+        VerifyM4StaircaseRules();
+        VerifyM4DitherPatternRules();
+        VerifyM4LaplacianRules();
+        VerifyM4GeometryRules();
+    }
+
+    // 理想阶梯与未抖动分数电平：跃变恰为 2 LSB；轮廓相对理想斜坡的 RMSE 等于逐像素残差平方和的闭式；未抖动图案的列 / 块均值残差等于解析值。
+    private void VerifyM4StaircaseRules()
+    {
+        // 每列填 2·min(bar, 63 − bar)：与中区阶梯的真值一致，但不经 10-bit 量化，跃变恰好是 2 LSB。
+        CapturedImage staircase = BuildDarkGrayImage(DarkChartWidth, DitherTilePeriod, 0);
+        for (int x = 0; x < DarkChartWidth; x++)
+        {
+            int bar = SyntheticTestBench.GetDarkBandedBarIndex(x, DarkChartWidth);
+            FillDarkGrayColumn(staircase, x, 2 * Math.Min(bar, SyntheticTestBench.DarkBandedStepCount - 1 - bar));
+        }
+
+        // 理想斜坡按公开公式直接写出：2·max(0, min(x, 1280 − x)·64/1280 − 0.5)。
+        const int firstColumn = M4BandedSourceInset;
+        const int columnCount = DarkChartWidth - 2 * M4BandedSourceInset;
+        float[] ideal = new float[columnCount];
+        for (int i = 0; i < ideal.Length; i++)
+        {
+            int x = firstColumn + i;
+            ideal[i] = (float)(2 * Math.Max(0.0, Math.Min(x, DarkChartWidth - x) * 64 / (double)DarkChartWidth - 0.5));
+        }
+
+        double[] profile = new double[columnCount];
+        MeasureDarkColumnProfile(staircase, firstColumn, 0, columnCount, DitherTilePeriod, profile);
+        double staircaseRmse = MeasureProfileRmse(profile, ideal);
+
+        // 残差平方和（LSB²）：完整竖条内 20 列为 4·Σ_{j=0..19}(0.5 − j/20)² = 4·670/400 = 6.7；条 3 只取 j = 4..19（4·376/400），
+        // 条 60 只取 j = 0..15（4·440/400）；中间 56 条完整。
+        double expectedStaircaseRmse = Math.Sqrt((56 * 6.7 + 4 * 376 / 400.0 + 4 * 440 / 400.0) / columnCount);
+
+        // 未抖动的分数电平：列 x 的电平 (x mod 8)/8，输出为就近舍入的整数码值，残差 0、−1/8、−2/8、−3/8、+4/8、+3/8、+2/8、+1/8，
+        // 每周期残差平方和 44/64 = 11/16、残差和 1/2。
+        CapturedImage fractional = BuildDarkGrayImage(DitherTilePeriod, DitherTilePeriod, 0);
+        float[] level = new float[DitherTilePeriod];
+        for (int x = 0; x < DitherTilePeriod; x++)
+        {
+            level[x] = (x % 8) / 8f;
+            FillDarkGrayColumn(fractional, x, (int)MathF.Round(level[x], MidpointRounding.AwayFromZero));
+        }
+
+        DarkDitherMetrics undithered = MeasureDarkTopDither(fractional, level, 0, 0, DitherTilePeriod, DitherTilePeriod);
+
+        // 通道互差：整图中性灰，只有一个像素的 B 通道高 1。
+        CapturedImage offNeutral = BuildDarkGrayImage(8, 64, 10);
+        offNeutral.BgraPixels[3 * 4] = 11;
+        (int offNeutralMaxSpread, int offNeutralPixels) = MeasureChannelSpread(offNeutral, 0, 0, 8, 64);
+
+        RecordRuleTable("SelfCheck_M4_MetricHelpers_Rules",
+        [
+            new RuleCase("ideal staircase: adjacent-column jump is exactly 2 LSB", true, MeasureProfileMaxJump(profile) == 2.0),
+            new RuleCase($"ideal staircase: RMSE vs the ideal ramp equals sqrt(383.36/1152) = {expectedStaircaseRmse:F6}", true, Math.Abs(staircaseRmse - expectedStaircaseRmse) < 1e-6),
+            new RuleCase("undithered fractional levels: column RMSE equals sqrt(11/128) = 0.293060", true, Math.Abs(undithered.ColumnRmse - Math.Sqrt(11.0 / 128.0)) < 1e-9),
+            new RuleCase("undithered fractional levels: 8x64 patch RMSE equals 1/16 = 0.0625", true, Math.Abs(undithered.PatchRmse - 1.0 / 16.0) < 1e-9),
+            new RuleCase("undithered fractional levels: patch mean residual never exceeds 1/16", true, Math.Abs(undithered.PatchMeanMaxAbs - 1.0 / 16.0) < 1e-9),
+            new RuleCase("undithered fractional levels: every column is flat (max column std 0)", true, undithered.MaxColumnStd < 1e-12 && undithered.ColumnsWithVariance == 0),
+            new RuleCase("profile max jump of [0,2,4,3] is 2", true, MeasureProfileMaxJump([0.0, 2.0, 4.0, 3.0]) == 2.0),
+            new RuleCase("profile RMSE of [3,5] vs [0,4] is sqrt(5)", true, Math.Abs(MeasureProfileRmse([3.0, 5.0], [0f, 4f]) - Math.Sqrt(5.0)) < 1e-12),
+            new RuleCase("profile RMSE without columns is not a number to compare against", true, MeasureProfileRmse([], []) == double.MaxValue),
+            new RuleCase("channel spread counts a single off-neutral pixel (max 1, count 1)", true, offNeutralMaxSpread == 1 && offNeutralPixels == 1),
+        ]);
+    }
+
+    // 蓝噪声抖动图案：按指定平铺相位，用公开的秩表与偏移公式独立推出每列进位数，列 / 块均值残差必须与度量结果一致。
+    private void VerifyM4DitherPatternRules()
+    {
+        // 电平 f = 10 + 1/8（LSB）：像素在 d ≥ 0.5 − 1/8 = 0.375 时进位，即 rank + 0.5 ≥ (1 − 1/8)·4096，rank ≥ 3584；
+        // 秩表是 0..4095 的排列，这样的纹素恰有 512 个，平均每列 8 个。列均值残差 = (进位数 − 8)/64，
+        // 8 列块的均值残差 = (块内进位数 − 64)/512。
+        const float levelLsb             = 10.125f;
+        const int   roundUpRankFloor     = 3584;
+        const int   expectedUpsPerColumn = 8;
+        ReadOnlySpan<ushort> ranks = BlueNoiseLut.Ranks64x64;
+        StringBuilder failures = new();
+        int caseCount = 0;
+        // 每列进位数在遍历相位时复用同一块栈缓冲：放在循环外分配，循环内清零。
+        Span<int> ups = stackalloc int[DitherTilePeriod];
+        foreach (int phase in DitherPatternPhases)
+        {
+            ups.Clear();
+            for (int column = 0; column < DitherTilePeriod; column++)
+            {
+                int count = 0;
+                for (int row = 0; row < DitherTilePeriod; row++)
+                {
+                    if (ranks[((row + phase) & 63) * DitherTilePeriod + ((column + phase) & 63)] >= roundUpRankFloor) count++;
+                }
+
+                ups[column] = count;
+            }
+
+            double columnSumSquares = 0;
+            double patchSumSquares  = 0;
+            for (int column = 0; column < DitherTilePeriod; column++)
+            {
+                double residual = (ups[column] - expectedUpsPerColumn) / 64.0;
+                columnSumSquares += residual * residual;
+            }
+
+            for (int patch = 0; patch < DitherTilePeriod / DitherPatchWidth; patch++)
+            {
+                int sum = 0;
+                for (int dx = 0; dx < DitherPatchWidth; dx++)
+                    sum += ups[patch * DitherPatchWidth + dx];
+
+                double residual = (sum - expectedUpsPerColumn * DitherPatchWidth) / (64.0 * DitherPatchWidth);
+                patchSumSquares += residual * residual;
+            }
+
+            double expectedColumnRmse = Math.Sqrt(columnSumSquares / DitherTilePeriod);
+            double expectedPatchRmse  = Math.Sqrt(patchSumSquares / (DitherTilePeriod / DitherPatchWidth));
+            float[] reference = new float[DitherTilePeriod];
+            Array.Fill(reference, levelLsb);
+            DarkDitherMetrics measured = MeasureDarkTopDither(BuildDitherPatternImage(levelLsb, phase), reference, 0, 0, DitherTilePeriod, DitherTilePeriod);
+            caseCount++;
+
+            if (Math.Abs(measured.ColumnRmse - expectedColumnRmse) < 1e-9 &&
+                Math.Abs(measured.PatchRmse - expectedPatchRmse) < 1e-9 &&
+                measured.MaxColumnStd > M4DitheredColumnStd &&
+                measured.ColumnsWithVariance == DitherTilePeriod)
+                continue;
+
+            failures.Append($"phase={phase}: columnRmse={measured.ColumnRmse:F6} expected {expectedColumnRmse:F6}, patchRmse={measured.PatchRmse:F6} expected {expectedPatchRmse:F6}, columnsWithVariance={measured.ColumnsWithVariance}; ");
+        }
+
+        RecordResult("SelfCheck_M4_DitherPattern_HandComputed", failures.Length == 0,
+                     failures.Length == 0 ? $"{caseCount} phases: column / patch mean residuals match the rank-table count" : $"violated=[{failures}]");
+    }
+
+    // 用蓝噪声按指定平铺相位抖动后的中性灰图案：屏幕列 c、行 r 对应纹素 (c + phase, r + phase)，输出为就近舍入的 8-bit 码值。
+    private static CapturedImage BuildDitherPatternImage(float levelLsb, int phase)
+    {
+        CapturedImage image = BuildDarkGrayImage(DitherTilePeriod, DitherTilePeriod, 0);
+        for (int y = 0; y < DitherTilePeriod; y++)
+        {
+            for (int x = 0; x < DitherTilePeriod; x++)
+            {
+                Vector3 dithered = BlueNoiseLut.ApplyOrderedDither(new Vector3(levelLsb / 255f), x + phase, y + phase);
+                SetDarkGrayPixel(image, x, y, (byte)MathF.Round(dithered.X * 255f, MidpointRounding.AwayFromZero));
+            }
+        }
+
+        return image;
+    }
+
+    // 拉普拉斯锐度：16×8 图在 12 的底上画一条 1 px 亮线（y = 4，x = 4..11，值 220）。内部像素共 14×6 = 84 个，
+    // 线两端 2 个像素各 624、线内 6 个像素各 416、线上下 16 个与两端外侧 2 个像素各 208，能量 = 7488/84。
+    // 同一份手算能量再驱动细线保持判据的正负例：两侧一致才通过，锐度、峰值或笔画像素任一项退化都必须失败。
+    private void VerifyM4LaplacianRules()
+    {
+        const int expectedSum  = 2 * 624 + 6 * 416 + 18 * 208;
+        const int strokeCode   = 220;
+        const int strokePixels = 12;
+        CapturedImage flat = BuildDarkGrayImage(16, 8, 12);
+        CapturedImage line = BuildDarkGrayImage(16, 8, 12);
+        for (int x = 4; x <= 11; x++)
+            SetDarkGrayPixel(line, x, 4, strokeCode);
+
+        double flatEnergy         = ComputeLaplacianEnergy(flat, 0, 0, 16, 8);
+        double lineEnergy         = ComputeLaplacianEnergy(line, 0, 0, 16, 8);
+        double expectedLineEnergy = expectedSum / 84.0;
+
+        DarkTextMetrics sharp      = new(strokePixels, expectedLineEnergy, strokeCode);
+        DarkTextComparison kept    = new("sharp", strokeCode, sharp, sharp);
+        DarkTextComparison blurred = new("sharp", strokeCode, sharp,
+                                         new DarkTextMetrics(strokePixels, expectedLineEnergy * 0.94, strokeCode));
+        DarkTextComparison dimmed  = new("sharp", strokeCode, sharp,
+                                         new DarkTextMetrics(strokePixels, expectedLineEnergy, strokeCode - 3));
+        DarkTextComparison sparse  = new("sharp", strokeCode, new DarkTextMetrics(9, expectedLineEnergy, strokeCode), sharp);
+
+        RecordRuleTable("SelfCheck_M4_LaplacianRules",
+        [
+            new RuleCase($"1 px line energy equals {expectedSum}/84 = {expectedLineEnergy:F4}", true, Math.Abs(lineEnergy - expectedLineEnergy) < 1e-6),
+            new RuleCase("flat background energy is 0", true, flatEnergy < 1e-9),
+            new RuleCase("equal sharpness and peak on both sides passes with retention 1", true, kept.Passed && kept.Retention == 1.0),
+            new RuleCase("sharpness retention 0.94 is rejected", true, !blurred.Passed && Math.Abs(blurred.Retention - 0.94) < 1e-12),
+            new RuleCase("a 3 LSB peak decay is rejected", true, dimmed.PeakDecay == 3 && !dimmed.Passed),
+            new RuleCase("9 stroke pixels in the off-side ROI is rejected", true, !sparse.Passed),
+        ]);
+    }
+
+    // 像素计数与几何换算：全零列、笔画像素、解码参考值、行块、列范围、参考值插值、文字矩形映射与精确黑列数，期望值均由公式手算。
+    private void VerifyM4GeometryRules()
+    {
+        // 列 0..2 为精确黑，其余列为 1；把 (2, 10) 抬为 1 后连续全零列只剩 2。
+        CapturedImage blackColumns = BuildDarkGrayImage(16, 64, 1);
+        for (int x = 0; x < 3; x++)
+            FillDarkGrayColumn(blackColumns, x, 0);
+
+        int leadingBlack = CountLeadingBlackColumns(blackColumns, 0, 0, 64);
+        SetDarkGrayPixel(blackColumns, 2, 10, 1);
+        int leadingBlackAfterLift = CountLeadingBlackColumns(blackColumns, 0, 0, 64);
+
+        CapturedImage nearValue = BuildDarkGrayImage(4, 1, 0);
+        SetDarkGrayPixel(nearValue, 0, 0, 46);
+        SetDarkGrayPixel(nearValue, 1, 0, 48);
+        SetDarkGrayPixel(nearValue, 2, 0, 50);
+        SetDarkGrayPixel(nearValue, 3, 0, 51);
+
+        // SDR 暗场图顶区：Y(x) = round(64 + 876·(32/255)·x/1279)，x ≤ 5 时为 64，x = 6 时上到 65。
+        float[] topColumns = BuildDarkDecodedColumns(M4SdrDarkScene.Frame, x => SyntheticTestBench.GetDarkGradientTopValue(x, DarkChartWidth, TransferFunction.Srgb));
+
+        // 行块：[0, 272) 避让后为 [4, 268)，放 4 个周期；[272, 509.5) 避让后为 [276, 505]，放 3 个周期；[0, 60) 放不下。
+        bool rowsTop      = TryGetDarkRegionRows(0, 272, out int topRowStart, out int topRowCount) && topRowStart == 4 && topRowCount == 256;
+        bool rowsMiddle   = TryGetDarkRegionRows(272, 509.5, out int middleRowStart, out int middleRowCount) && middleRowStart == 276 && middleRowCount == 192;
+        bool rowsTooSmall = !TryGetDarkRegionRows(0, 60, out _, out _);
+
+        DarkCaptureGeometry letterbox = new(85.56, 0, 1208.89, 680);
+        GetDarkContentColumns(letterbox, 1380, out int contentStart, out int contentCount);
+
+        // 缩放比 0.5：源列 [64, 1216) 对应列中心 [cx + 64.5·0.5, cx + 1216.5·0.5)，即 [132, 708)。
+        DarkCaptureGeometry half = new(100, 50, 640, 360);
+        GetDarkSourceColumns(half, M4BandedSourceInset, DarkChartWidth - M4BandedSourceInset, out int sourceStart, out int sourceCount);
+
+        float[] columns = [0f, 10f, 20f];
+        float[] interpolated = new float[5];
+        InterpolateDarkColumns(columns, new DarkCaptureGeometry(10, 0, DarkChartWidth, DarkChartHeight), 9, 5, interpolated);
+
+        (int roiX, int roiY, int roiWidth, int roiHeight) = MapDarkSourceRect(half, 8, 548, 341, 7, DarkTextRoiPadPx);
+
+        // 6 个精确黑源列、缩放比 0.5：列 100（抽头 −1..2）与 101（抽头 1..4）全黑，列 102 的抽头到 6。
+        int exactBlack = CountExactBlackColumns(half, 100, 6);
+
+        RecordRuleTable("SelfCheck_M4_HelperGeometryRules",
+        [
+            new RuleCase("leading all-black columns counted (3)", true, leadingBlack == 3),
+            new RuleCase("a single lifted pixel ends the black run (2)", true, leadingBlackAfterLift == 2),
+            new RuleCase("pixels within ±2 of 48 among [46,48,50,51] counted (3)", true, CountPixelsNearValue(nearValue, 0, 0, 4, 1, 48, 2) == 3),
+            new RuleCase($"SDR dark chart top ramp starts with exactly {DarkExactBlackSourceColumns} all-black source columns", true, CountLeadingZeroColumns(topColumns) == DarkExactBlackSourceColumns),
+            new RuleCase("rows [0,272) -> start 4, 256 rows", true, rowsTop),
+            new RuleCase("rows [272,509.5) -> start 276, 192 rows", true, rowsMiddle),
+            new RuleCase("rows [0,60) hold no 64-row block", true, rowsTooSmall),
+            new RuleCase("content columns of cx=85.56 cw=1208.89 in 1380 px -> [86, 1294)", true, contentStart == 86 && contentCount == 1208),
+            new RuleCase("source columns [64,1216) at scale 0.5 -> [132, 708)", true, sourceStart == 132 && sourceCount == 576),
+            new RuleCase("reference interpolation clamps at both ends -> [0,0,10,20,20]", true, interpolated[0] == 0f && interpolated[1] == 0f && interpolated[2] == 10f && interpolated[3] == 20f && interpolated[4] == 20f),
+            new RuleCase("text rect (8,548,341,7) + 3 px at cx=100 scale 0.5 -> (101,321) 177x10", true, roiX == 101 && roiY == 321 && roiWidth == 177 && roiHeight == 10),
+            new RuleCase("exact-black screen columns for 6 black source columns at scale 0.5 -> 2", true, exactBlack == 2),
+        ]);
+    }
+
+    // 构造中性灰测试图：每个像素三通道同为 backgroundCode，alpha 置 255。
+    private static CapturedImage BuildDarkGrayImage(int width, int height, int backgroundCode)
+    {
+        CapturedImage image = new(width, height, new byte[width * height * 4]);
+        for (int i = 0; i < image.BgraPixels.Length; i += 4)
+        {
+            image.BgraPixels[i]     = (byte)backgroundCode;
+            image.BgraPixels[i + 1] = (byte)backgroundCode;
+            image.BgraPixels[i + 2] = (byte)backgroundCode;
+            image.BgraPixels[i + 3] = 255;
+        }
+
+        return image;
+    }
+
+    // 把一整列写成同一中性灰码值。
+    private static void FillDarkGrayColumn(CapturedImage image, int x, int code)
+    {
+        for (int y = 0; y < image.Height; y++)
+            SetDarkGrayPixel(image, x, y, code);
+    }
+
+    // 写入单个中性灰像素。
+    private static void SetDarkGrayPixel(CapturedImage image, int x, int y, int code)
+    {
+        int idx = (y * image.Width + x) * 4;
+        image.BgraPixels[idx]     = (byte)code;
+        image.BgraPixels[idx + 1] = (byte)code;
+        image.BgraPixels[idx + 2] = (byte)code;
+        image.BgraPixels[idx + 3] = 255;
+    }
+
+    // 画质场景守卫的纯逻辑自检：正负例确认守卫接受逐字段一致且分支前提成立的活状态，并拒绝字段漂移、分支前提不符、
+    // 呈现证据不足、上传路径不符、引擎未初始化与截图 ROI 不足。期望全部由场景常量构造，不依赖窗口状态。
+    private void VerifyM4StateGuardRules()
+    {
+        // 以 PQ 暗场图、Deband 开启的场景为基准：HDR 元数据非零，各字段的漂移都是真实变化。
+        M4Scene               scene   = M4PqDarkScene;
+        SandboxQualityOptions quality = M4DebandOnQuality;
+        VideoRenderOptions    options = BuildM4RenderOptions(scene, quality);
+
+        // 正例：活状态与场景常量完全一致。
+        M4SceneGuardResult exact = EvaluateM4SceneGuard(scene.Frame, options, "R16_UNORM", 500, 503, true, true, true, scene, quality, true, true);
+        RecordResult("SelfCheck_M4_StateGuard_ExactMatchAccepted", exact.MaySample, $"maySample={exact.MaySample}, mismatchedFields={exact.Guard.MismatchCount}, deband.NeedsPass={exact.DebandNeedsPass}, toneMap.NeedsPass={exact.ToneMapNeedsPass}");
+
+        VerifyEveryM4GuardedFieldDetectsDrift(scene, quality);
+
+        VideoRenderOptions   sdrOnOptions  = BuildM4RenderOptions(M4SdrDarkScene, M4DebandOnQuality);
+        VideoRenderOptions   sdrOffOptions = BuildM4RenderOptions(M4SdrDarkScene, M4DitherOffQuality);
+        VideoRenderOptions   pqOffOptions  = BuildM4RenderOptions(M4PqDarkScene, M4DebandOffQuality);
+        VideoFrameDescriptor sdrFrame      = M4SdrDarkScene.Frame;
+        VideoFrameDescriptor pqFrame       = scene.Frame;
+
+        // 负例：行的分支前提写错——SDR 场景声称色调映射介入，或 Deband 开启 / 关闭的状态互相对调。
+        M4SceneGuardResult sdrAsToneMapped = EvaluateM4SceneGuard(sdrFrame, sdrOffOptions, "R16_UNORM", 500, 503, true, true, true, M4SdrDarkScene, M4DitherOffQuality, false, true);
+        M4SceneGuardResult onAsDebandOff   = EvaluateM4SceneGuard(pqFrame, options, "R16_UNORM", 500, 503, true, true, true, scene, quality, false, true);
+        M4SceneGuardResult offAsDebandOn   = EvaluateM4SceneGuard(pqFrame, pqOffOptions, "R16_UNORM", 500, 503, true, true, true, scene, M4DebandOffQuality, true, true);
+
+        // 负例：帧描述符与选项都已切换，但切换后只呈交了 2 帧。
+        M4SceneGuardResult notPresented = EvaluateM4SceneGuard(pqFrame, options, "R16_UNORM", 500, 502, true, true, true, scene, quality, true, true);
+
+        // 负例：10-bit 帧却走 8-bit 上传路径。
+        M4SceneGuardResult wrongUploadPath = EvaluateM4SceneGuard(pqFrame, options, "R8_UNORM", 500, 503, true, true, true, scene, quality, true, true);
+
+        // 负例：窗口太小放不下 64 行块，或引擎尚未初始化。
+        M4SceneGuardResult roiTooSmall    = EvaluateM4SceneGuard(pqFrame, options, "R16_UNORM", 500, 503, true, true, false, scene, quality, true, true);
+        M4SceneGuardResult notInitialized = EvaluateM4SceneGuard(pqFrame, options, "R16_UNORM", 500, 503, true, false, true, scene, quality, true, true);
+
+        // 正例：稳态场景不要求呈现证据，计数与切换时刻相同也允许采样，但状态仍须逐字段一致。
+        M4SceneGuardResult presentationNotRequired = EvaluateM4SceneGuard(pqFrame, options, "R16_UNORM", 500, 500, false, true, true, scene, quality, true, true);
+
+        // 其余三种 (deband.NeedsPass, toneMap.NeedsPass) 组合的活状态都被接受，且两个实际值如实带出。
+        M4SceneGuardResult sdrOff = EvaluateM4SceneGuard(sdrFrame, sdrOffOptions, "R16_UNORM", 500, 503, true, true, true, M4SdrDarkScene, M4DitherOffQuality, false, false);
+        M4SceneGuardResult sdrOn  = EvaluateM4SceneGuard(sdrFrame, sdrOnOptions, "R16_UNORM", 500, 503, true, true, true, M4SdrDarkScene, M4DebandOnQuality, true, false);
+        M4SceneGuardResult pqOff  = EvaluateM4SceneGuard(pqFrame, pqOffOptions, "R16_UNORM", 500, 503, true, true, true, scene, M4DebandOffQuality, false, true);
+
+        RecordRuleTable("SelfCheck_M4_StateGuard_Rules",
+        [
+            new RuleCase("SDR scene claiming tone-map pass rejected on toneMap.NeedsPass only", true, !sdrAsToneMapped.MaySample && sdrAsToneMapped.Guard.MismatchCount == 1 && sdrAsToneMapped.Guard.Differences.Contains("toneMap.NeedsPass: expected=True actual=False", StringComparison.Ordinal)),
+            new RuleCase("deband-on state claiming deband off rejected on deband.NeedsPass only", true, !onAsDebandOff.MaySample && onAsDebandOff.Guard.MismatchCount == 1 && onAsDebandOff.Guard.Differences.Contains("deband.NeedsPass: expected=False actual=True", StringComparison.Ordinal)),
+            new RuleCase("deband-off state claiming deband on rejected on deband.NeedsPass only", true, !offAsDebandOn.MaySample && offAsDebandOn.Guard.MismatchCount == 1 && offAsDebandOn.Guard.Differences.Contains("deband.NeedsPass: expected=True actual=False", StringComparison.Ordinal)),
+            new RuleCase("only 2 frames since the switch not sampled", true, !notPresented.MaySample && notPresented.Guard.PresentedDelta == 2 && notPresented.Guard.MismatchCount == 0),
+            new RuleCase("8-bit upload path for a 10-bit frame not sampled", true, !wrongUploadPath.MaySample && !wrongUploadPath.Guard.EngineHoldsSceneFrame && wrongUploadPath.Guard.MismatchCount == 0),
+            new RuleCase("view too small for the ROIs rejected on darkChartRoi", true, !roiTooSmall.MaySample && roiTooSmall.Guard.Differences.Contains("darkChartRoi:", StringComparison.Ordinal)),
+            new RuleCase("engine not initialized rejected on engineInitialized", true, !notInitialized.MaySample && notInitialized.Guard.Differences.Contains("engineInitialized:", StringComparison.Ordinal)),
+            new RuleCase("steady-state guard without presentation evidence may sample", true, presentationNotRequired.MaySample),
+            new RuleCase("branch premises reported: (deband, toneMap) = (false, false) / (true, false) / (false, true) / (true, true)", true, !sdrOff.DebandNeedsPass && !sdrOff.ToneMapNeedsPass && sdrOff.MaySample && sdrOn.DebandNeedsPass && !sdrOn.ToneMapNeedsPass && sdrOn.MaySample && !pqOff.DebandNeedsPass && pqOff.ToneMapNeedsPass && pqOff.MaySample && exact.DebandNeedsPass && exact.ToneMapNeedsPass),
+        ]);
+    }
+
+    // 逐字段漂移自检：每个受控字段单独改变时必须恰好被检出该字段，确认守卫没有漏掉任何断言字段。
+    // Deband 开关的漂移同时改变了它自己的分支前提，期望前提随漂移值给出，使不一致项恰好只有该字段。
+    private void VerifyEveryM4GuardedFieldDetectsDrift(M4Scene scene, SandboxQualityOptions quality)
+    {
+        VideoFrameDescriptor frame   = scene.Frame;
+        VideoRenderOptions   options = BuildM4RenderOptions(scene, quality);
+        (VideoFrameDescriptor Frame, VideoRenderOptions Options, bool DebandPass)[] drifted =
+        [
+            (frame with { Width = frame.Width / 2 }, options, true),
+            (frame with { Height = frame.Height / 2 }, options, true),
+            (frame with { PixelFormat = PixelFormat.P010 }, options, true),
+            (frame with { ColorMatrix = ColorMatrix.Bt709 }, options, true),
+            (frame with { ColorPrimaries = ColorPrimaries.Bt709 }, options, true),
+            (frame with { TransferFunction = TransferFunction.Srgb }, options, true),
+            (frame with { ColorRange = ColorRange.Full }, options, true),
+            (frame with { HdrMetadata = frame.HdrMetadata with { MasteringDisplayMaxLuminance = 4000f } }, options, true),
+            (frame with { HdrMetadata = frame.HdrMetadata with { MasteringDisplayMinLuminance = 0.01f } }, options, true),
+            (frame with { HdrMetadata = frame.HdrMetadata with { MaxContentLightLevel = 4000f } }, options, true),
+            (frame with { HdrMetadata = frame.HdrMetadata with { MaxFrameAverageLightLevel = 0f } }, options, true),
+            (frame, options with { PeakNits = 1000f }, true),
+            (frame, options with { TargetNits = 100f }, true),
+            (frame, options with { TargetTransfer = TransferFunction.Bt1886 }, true),
+            (frame, options with { ToneMappingEnabled = false }, true),
+            (frame, options with { OverrideContentPeakNits = false }, true),
+            (frame, options with { ScalingFilter = ScalingFilter.Bilinear }, true),
+            (frame, options with { DebandEnabled = false }, false),
+            (frame, options with { DebandIterations = 1 }, true),
+            (frame, options with { DebandThreshold = M4DebandLowThreshold }, true),
+            (frame, options with { DebandRange = 8f }, true),
+            (frame, options with { DitherEnabled = false }, true),
+        ];
+
+        StringBuilder undetected = new();
+        for (int i = 0; i < drifted.Length && i < M4GuardedFieldNames.Length; i++)
+        {
+            M4SceneGuardResult drift    = EvaluateM4SceneGuard(drifted[i].Frame, drifted[i].Options, "R16_UNORM", 500, 519, true, true, true, scene, quality, drifted[i].DebandPass, true);
+            bool                detected = drift.Guard.MismatchCount == 1 && drift.Guard.Differences.StartsWith(M4GuardedFieldNames[i] + ":", StringComparison.Ordinal);
+            if (detected) continue;
+
+            if (undetected.Length > 0) undetected.Append("; ");
+            undetected.Append(M4GuardedFieldNames[i]).Append("->[").Append(drift.Guard.Differences).Append(']');
+        }
+
+        bool passed = drifted.Length == M4GuardedFieldNames.Length && undetected.Length == 0;
+        RecordResult("SelfCheck_M4_StateGuard_EveryFieldGuarded", passed,
+                     passed ? $"all {drifted.Length} guarded fields detect their own drift" : $"tableSize={drifted.Length}, guardedFields={M4GuardedFieldNames.Length}, undetected=[{undetected}]");
+    }
+
     private CapturedImage CaptureVideoView()
     {
         if (!_window.TryGetVideoViewScreenRect(out PixelPoint topLeft, out int width, out int height))
@@ -2776,4 +4613,63 @@ internal sealed class SelfTestRunner
 
     // 纯逻辑规则表的用例：描述、预期结果与被测函数的实际结果。
     private readonly record struct RuleCase(string Text, bool Expected, bool Actual);
+
+    // 画质验收场景：测试图、帧侧预期（含 HDR 静态元数据）、调优取值，以及下发配置时是否经描述符模板携带 PQ 传输函数与元数据。
+    private readonly record struct M4Scene(
+        SandboxPattern       Pattern,
+        VideoFrameDescriptor Frame,
+        SandboxHdrOptions    Hdr,
+        bool                 UsesDescriptorTemplate);
+
+    // 画质场景守卫的判定结果：通用守卫结论之外，附带两个分支前提的实际取值，供守卫行写出。
+    private readonly record struct M4SceneGuardResult(HdrSceneGuardResult Guard, bool DebandNeedsPass, bool ToneMapNeedsPass)
+    {
+        // 活状态与场景预期逐字段一致、分支前提成立、呈现证据成立且引擎持有该场景位深的帧时，才允许采样。
+        public bool MaySample => Guard.MaySample;
+
+        // 不允许采样时的原因（含分支前提不符的说明）。
+        public string SkipReason => Guard.SkipReason;
+    }
+
+    // 截图里 16:9 内容矩形的物理像素位置与尺寸。
+    private readonly record struct DarkCaptureGeometry(double ContentX, double ContentY, double ContentWidth, double ContentHeight)
+    {
+        // 水平与垂直缩放比（屏幕像素 / 源像素）。
+        public double ScaleX => ContentWidth / DarkChartWidth;
+        public double ScaleY => ContentHeight / DarkChartHeight;
+    }
+
+    // 顶区抖动度量（单位 LSB，像素码值相对参考值之差）。
+    private readonly record struct DarkDitherMetrics(
+        double MaxColumnStd,
+        int    ColumnsWithVariance,
+        int    ColumnCount,
+        double ColumnRmse,
+        double PatchRmse,
+        double PatchMeanMaxAbs);
+
+    // 中区列均值轮廓度量（单位 LSB）。
+    private readonly record struct DarkBandedMetrics(double MaxJump, double Rmse);
+
+    // 细线文字 ROI 的开关对照：拉普拉斯锐度保留率与笔画峰值衰减都由两侧度量直接得出。
+    private readonly record struct DarkTextComparison(string Name, int StrokeCode, DarkTextMetrics Off, DarkTextMetrics On)
+    {
+        // 关闭侧 ROI 的通道最大值到达笔画码值（容许 2 LSB）：ROI 里确实有文字，而不是纯背景。
+        public bool ReachesStroke => Off.MaxChannel >= StrokeCode - M4TextStrokeToleranceLsb;
+
+        // 开启后的拉普拉斯锐度相对关闭时的比值；关闭侧能量为 0 时取 0，使断言失败。
+        public double Retention => Off.LaplacianEnergy > 0 ? On.LaplacianEnergy / Off.LaplacianEnergy : 0;
+
+        // 笔画通道最大值在开启后的衰减量（LSB）。
+        public int PeakDecay => Off.MaxChannel - On.MaxChannel;
+
+        // 关闭侧 ROI 确实含文字，且开启后锐度与峰值都在容差内。
+        public bool Passed => ReachesStroke &&
+                              Off.StrokePixels >= M4TextMinStrokePixels &&
+                              Retention >= M4TextSharpnessRetention &&
+                              PeakDecay <= M4TextPeakDecayMax;
+    }
+
+    // 细线文字 ROI 度量：笔画像素数、拉普拉斯锐度、通道最大值。
+    private readonly record struct DarkTextMetrics(int StrokePixels, double LaplacianEnergy, int MaxChannel);
 }
