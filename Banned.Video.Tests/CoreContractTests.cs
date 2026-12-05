@@ -372,12 +372,14 @@ public sealed class CoreContractTests
     /// <summary>
     ///     <para>
     ///         验证全零实例 <c>default(VideoRenderOptions)</c> 通过校验并保持引入 HDR 选项之前的含义：
-    ///         缩放滤镜为枚举值 0 对应的 <see cref="ScalingFilter.Bilinear" />，目标传输函数为 sRGB，峰值亮度与色调映射开关为未设置的零值。
+    ///         缩放滤镜为枚举值 0 对应的 <see cref="ScalingFilter.Bilinear" />，目标传输函数为 sRGB，峰值亮度与色调映射开关为未设置的零值；
+    ///         Deband 与蓝噪声抖动字段同为零值：两个开关关闭，Deband 轮数、阈值与半径为 0。
     ///     </para>
     ///     <para>
     ///         Verifies the all-zero <c>default(VideoRenderOptions)</c> instance passes validation and keeps the meaning it had before the HDR options existed:
     ///         the scaling filter is <see cref="ScalingFilter.Bilinear" /> (the enumeration value 0), the target transfer is sRGB, and the peak luminances
-    ///         and the tone mapping switch hold their unset zero values.
+    ///         and the tone mapping switch hold their unset zero values; the Deband and blue-noise dithering fields are zero as well: both switches are off,
+    ///         and the Deband iteration count, threshold, and range are 0.
     ///     </para>
     /// </summary>
     [Test]
@@ -394,19 +396,58 @@ public sealed class CoreContractTests
         Assert.That(unset.ToneMappingEnabled, Is.False);
         Assert.That(unset.OverrideContentPeakNits, Is.False);
 
+        // Deband 与抖动开关为 false，Deband 数值字段为 0（只在整体等于 default 时被豁免校验）。
+        Assert.That(unset.DebandEnabled, Is.False);
+        Assert.That(unset.DebandIterations, Is.Zero);
+        Assert.That(unset.DebandThreshold, Is.Zero);
+        Assert.That(unset.DebandRange, Is.Zero);
+        Assert.That(unset.DitherEnabled, Is.False);
+
         Assert.That(() => unset.Validate(), Throws.Nothing);
         Assert.That(() => (unset with { }).Validate(), Throws.Nothing);
     }
 
     /// <summary>
     ///     <para>
+    ///         验证经构造函数或 <see cref="VideoRenderOptions.Default" /> 得到的 <see cref="VideoRenderOptions" /> 携带去色带与抖动的画质推荐值：
+    ///         Deband 默认关闭、轮数 1、阈值 0.016、半径 16，蓝噪声抖动默认开启，且全部实例通过校验。
+    ///     </para>
+    ///     <para>
+    ///         Verifies a <see cref="VideoRenderOptions" /> obtained through a constructor or <see cref="VideoRenderOptions.Default" /> carries the recommended Deband and dithering quality defaults:
+    ///         Deband off with 1 iteration, a 0.016 threshold and a 16-pixel range, blue-noise dithering on, and that every instance passes validation.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void VideoRenderOptions_QualityDefaultsMatchRecommendedValues()
+    {
+        VideoRenderOptions[] defaults = [new VideoRenderOptions(), VideoRenderOptions.Default, new VideoRenderOptions(ScalingFilter.Bilinear)];
+
+        foreach (VideoRenderOptions options in defaults)
+        {
+            Assert.That(options.DebandEnabled, Is.False, $"{options.ScalingFilter}: DebandEnabled");
+            Assert.That(options.DebandIterations, Is.EqualTo(1), $"{options.ScalingFilter}: DebandIterations");
+            Assert.That(options.DebandThreshold, Is.EqualTo(0.016f), $"{options.ScalingFilter}: DebandThreshold");
+            Assert.That(options.DebandRange, Is.EqualTo(16f), $"{options.ScalingFilter}: DebandRange");
+            Assert.That(options.DitherEnabled, Is.True, $"{options.ScalingFilter}: DitherEnabled");
+            Assert.That(() => options.Validate(), Throws.Nothing, $"{options.ScalingFilter}: Validate");
+        }
+    }
+
+    /// <summary>
+    ///     <para>
     ///         验证校验豁免只针对整体等于 <c>default</c> 的实例：在 <c>default</c> 上只改动一个字段（含 NaN 与正负无穷大），
-    ///         或在经构造函数得到的实例上把峰值显式置 0，都不再等于 <c>default</c>，仍按文档区间被拒绝。
+    ///         或在经构造函数得到的实例上把峰值显式置 0，都不再等于 <c>default</c>，仍按文档区间被拒绝（先报既有字段 <see cref="VideoRenderOptions.PeakNits" />）。
+    ///         只把 <c>default</c> 的两个峰值（及任意旧有字段）换成合法值、保持 <see cref="VideoRenderOptions.DebandEnabled" /> 关闭且三个 Deband 数值字段全为 0 时向后兼容并通过校验；
+    ///         一旦同时启用 <see cref="VideoRenderOptions.DebandEnabled" />，仍因越界的 <see cref="VideoRenderOptions.DebandIterations" /> 被拒绝，补齐三个 Deband 数值字段后通过。
     ///     </para>
     ///     <para>
     ///         Verifies the validation exemption applies only to an instance equal to <c>default</c> as a whole: changing a single field on
     ///         <c>default</c> (including NaN and both infinities), or explicitly zeroing a peak on a constructed instance, no longer equals
-    ///         <c>default</c> and is still rejected against the documented ranges.
+    ///         <c>default</c> and is still rejected against the documented ranges (reporting the pre-existing <see cref="VideoRenderOptions.PeakNits" /> first).
+    ///         A <c>default</c> with only its two peaks (and any other pre-M4 fields) replaced by legal values while <see cref="VideoRenderOptions.DebandEnabled" />
+    ///         remains off and the three Deband numeric fields remain 0 stays backward-compatible and passes validation; enabling
+    ///         <see cref="VideoRenderOptions.DebandEnabled" /> still rejects the out-of-range <see cref="VideoRenderOptions.DebandIterations" />,
+    ///         passing once the three Deband numeric fields are completed.
     ///     </para>
     /// </summary>
     [Test]
@@ -426,13 +467,35 @@ public sealed class CoreContractTests
             ("default with TargetNits = NaN", default(VideoRenderOptions) with { TargetNits = float.NaN }, nameof(VideoRenderOptions.PeakNits)),
             ("default with TargetNits = +Infinity", default(VideoRenderOptions) with { TargetNits = float.PositiveInfinity }, nameof(VideoRenderOptions.PeakNits)),
             ("default with TargetNits = -Infinity", default(VideoRenderOptions) with { TargetNits = float.NegativeInfinity }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with DitherEnabled = true", default(VideoRenderOptions) with { DitherEnabled = true }, nameof(VideoRenderOptions.PeakNits)),
+            ("default with DebandIterations = 1", default(VideoRenderOptions) with { DebandIterations = 1 }, nameof(VideoRenderOptions.PeakNits)),
         ];
 
         foreach ((string description, VideoRenderOptions options, string expectedParamName) in cases)
             Assert.That(() => options.Validate(), ThrowsArgumentOutOfRange(expectedParamName), description);
 
-        // 对照：把 default 的零峰值换成合法值后，其余字段保持不变即可通过，说明被拒绝的原因只是越界的峰值而不是 Bilinear 或关闭的色调映射开关。
-        Assert.That(() => (default(VideoRenderOptions) with { PeakNits = 1000f, TargetNits = 203f }).Validate(), Throws.Nothing);
+        // 向后兼容：只把 default 的两个峰值（以及任意旧有字段）换成合法值、保持 Deband 关闭且三个新增 Deband 数值字段全为 0 时直接通过；
+        // 一旦启用 Deband 或显式设置了任意非零/非法 Deband 数值字段，仍按区间严格校验。
+        VideoRenderOptions peaksOnly = default(VideoRenderOptions) with { PeakNits = 1000f, TargetNits = 203f };
+        Assert.That(() => peaksOnly.Validate(), Throws.Nothing, "legacy default with only valid peaks");
+
+        VideoRenderOptions legacyWithHdrFlags = peaksOnly with
+        {
+            ScalingFilter           = ScalingFilter.CatmullRom,
+            TargetTransfer          = TransferFunction.Bt1886,
+            ToneMappingEnabled      = true,
+            OverrideContentPeakNits = true,
+        };
+        Assert.That(() => legacyWithHdrFlags.Validate(), Throws.Nothing, "legacy default with all pre-M4 fields set");
+
+        VideoRenderOptions partialDebandOnly = peaksOnly with { DebandIterations = 1 };
+        Assert.That(() => partialDebandOnly.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandThreshold)), "partial Deband numeric fields while disabled");
+
+        VideoRenderOptions debandEnabledWithoutParams = peaksOnly with { DebandEnabled = true };
+        Assert.That(() => debandEnabledWithoutParams.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandIterations)), "deband enabled with 0/0/0 numeric fields");
+
+        VideoRenderOptions numericFieldsCompleted = debandEnabledWithoutParams with { DebandIterations = 1, DebandThreshold = 0.016f, DebandRange = 16f };
+        Assert.That(() => numericFieldsCompleted.Validate(), Throws.Nothing);
     }
 
     /// <summary>
@@ -829,13 +892,122 @@ public sealed class CoreContractTests
     }
 
     /// <summary>
+    ///     <para>验证 <see cref="VideoRenderOptions.DebandIterations" /> 必须位于 <c>[1, 4]</c>（含端点），违反时抛出 <see cref="ArgumentOutOfRangeException" /> 并指向 <c>DebandIterations</c>。</para>
+    ///     <para>Verifies <see cref="VideoRenderOptions.DebandIterations" /> must be within <c>[1, 4]</c> inclusive, throwing an <see cref="ArgumentOutOfRangeException" /> naming <c>DebandIterations</c> otherwise.</para>
+    /// </summary>
+    /// <param name="debandIterations">
+    ///     <para>待测的 Deband 采样轮数。</para>
+    ///     <para>Deband iteration count under test.</para>
+    /// </param>
+    /// <param name="shouldThrow">
+    ///     <para>预期是否抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Whether an <see cref="ArgumentOutOfRangeException" /> is expected.</para>
+    /// </param>
+    [TestCase(1, false)]
+    [TestCase(4, false)]
+    [TestCase(0, true)]
+    [TestCase(5, true)]
+    [TestCase(-1, true)]
+    [TestCase(int.MaxValue, true)]
+    public void VideoRenderOptions_RequiresDebandIterationsWithinOneToFour(int debandIterations, bool shouldThrow)
+    {
+        VideoRenderOptions options = new() { DebandIterations = debandIterations };
+
+        Assert.That(() => options.Validate(),
+                    shouldThrow ? ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandIterations)) : Throws.Nothing,
+                    $"DebandIterations = {debandIterations}");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="VideoRenderOptions.DebandThreshold" /> 必须为有限值且位于 <c>[0.001, 0.25]</c>（含端点），违反时抛出 <see cref="ArgumentOutOfRangeException" /> 并指向 <c>DebandThreshold</c>。</para>
+    ///     <para>Verifies <see cref="VideoRenderOptions.DebandThreshold" /> must be finite and within <c>[0.001, 0.25]</c> inclusive, throwing an <see cref="ArgumentOutOfRangeException" /> naming <c>DebandThreshold</c> otherwise.</para>
+    /// </summary>
+    /// <param name="debandThreshold">
+    ///     <para>待测的 Deband 保边阈值。</para>
+    ///     <para>Deband edge-preserving threshold under test.</para>
+    /// </param>
+    /// <param name="shouldThrow">
+    ///     <para>预期是否抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Whether an <see cref="ArgumentOutOfRangeException" /> is expected.</para>
+    /// </param>
+    [TestCase(0.001f, false)]
+    [TestCase(0.25f, false)]
+    [TestCase(0f, true)]
+    [TestCase(-0.001f, true)]
+    [TestCase(0.0009f, true)]
+    [TestCase(0.2501f, true)]
+    [TestCase(float.NaN, true)]
+    [TestCase(float.PositiveInfinity, true)]
+    [TestCase(float.NegativeInfinity, true)]
+    public void VideoRenderOptions_RequiresDebandThresholdWithinOneThousandthToQuarter(float debandThreshold, bool shouldThrow)
+    {
+        VideoRenderOptions options = new() { DebandThreshold = debandThreshold };
+
+        Assert.That(() => options.Validate(),
+                    shouldThrow ? ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandThreshold)) : Throws.Nothing,
+                    $"DebandThreshold = {debandThreshold}");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="VideoRenderOptions.DebandRange" /> 必须为有限值且位于 <c>[1, 64]</c>（含端点），违反时抛出 <see cref="ArgumentOutOfRangeException" /> 并指向 <c>DebandRange</c>。</para>
+    ///     <para>Verifies <see cref="VideoRenderOptions.DebandRange" /> must be finite and within <c>[1, 64]</c> inclusive, throwing an <see cref="ArgumentOutOfRangeException" /> naming <c>DebandRange</c> otherwise.</para>
+    /// </summary>
+    /// <param name="debandRange">
+    ///     <para>待测的 Deband 基础采样半径（源像素）。</para>
+    ///     <para>Deband base sampling range in source pixels under test.</para>
+    /// </param>
+    /// <param name="shouldThrow">
+    ///     <para>预期是否抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Whether an <see cref="ArgumentOutOfRangeException" /> is expected.</para>
+    /// </param>
+    [TestCase(1f, false)]
+    [TestCase(64f, false)]
+    [TestCase(0f, true)]
+    [TestCase(-1f, true)]
+    [TestCase(0.999f, true)]
+    [TestCase(64.001f, true)]
+    [TestCase(float.NaN, true)]
+    [TestCase(float.PositiveInfinity, true)]
+    [TestCase(float.NegativeInfinity, true)]
+    public void VideoRenderOptions_RequiresDebandRangeWithinOneToSixtyFour(float debandRange, bool shouldThrow)
+    {
+        VideoRenderOptions options = new() { DebandRange = debandRange };
+
+        Assert.That(() => options.Validate(),
+                    shouldThrow ? ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandRange)) : Throws.Nothing,
+                    $"DebandRange = {debandRange}");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="VideoRenderOptions.DebandEnabled" /> 关闭不放宽数值字段校验：显式关闭 Deband 的实例，其轮数、阈值与半径仍必须落在文档区间内。</para>
+    ///     <para>Verifies a disabled <see cref="VideoRenderOptions.DebandEnabled" /> does not relax the numeric validation: an instance with Deband explicitly off must still keep its iteration count, threshold, and range within the documented ranges.</para>
+    /// </summary>
+    [Test]
+    public void VideoRenderOptions_DoesNotRelaxDebandValidationWhenDebandIsDisabled()
+    {
+        (string Description, VideoRenderOptions Options, string ExpectedParamName)[] cases =
+        [
+            ("constructed with DebandIterations = 0", new VideoRenderOptions { DebandIterations = 0 }, nameof(VideoRenderOptions.DebandIterations)),
+            ("disabled with DebandIterations = 5", new VideoRenderOptions { DebandEnabled = false, DebandIterations = 5 }, nameof(VideoRenderOptions.DebandIterations)),
+            ("disabled with DebandThreshold = 0", new VideoRenderOptions { DebandEnabled = false, DebandThreshold = 0f }, nameof(VideoRenderOptions.DebandThreshold)),
+            ("disabled with DebandThreshold = NaN", new VideoRenderOptions { DebandEnabled = false, DebandThreshold = float.NaN }, nameof(VideoRenderOptions.DebandThreshold)),
+            ("disabled with DebandRange = 0", new VideoRenderOptions { DebandEnabled = false, DebandRange = 0f }, nameof(VideoRenderOptions.DebandRange)),
+            ("disabled with DebandRange = +Infinity", new VideoRenderOptions { DebandEnabled = false, DebandRange = float.PositiveInfinity }, nameof(VideoRenderOptions.DebandRange)),
+        ];
+
+        foreach ((string description, VideoRenderOptions options, string expectedParamName) in cases)
+            Assert.That(() => options.Validate(), ThrowsArgumentOutOfRange(expectedParamName), description);
+    }
+
+    /// <summary>
     ///     <para>
-    ///         验证 <see cref="VideoRenderOptions.Validate" /> 的字段校验顺序：缩放滤镜、目标传输函数、源峰值、目标峰值，
-    ///         多个字段同时非法时报告最先校验的字段。
+    ///         验证 <see cref="VideoRenderOptions.Validate" /> 的字段校验顺序：缩放滤镜、目标传输函数、源峰值、目标峰值、Deband 轮数、Deband 阈值、Deband 半径，
+    ///         多个字段同时非法时报告最先校验的字段，最后一个字段修正后通过。
     ///     </para>
     ///     <para>
-    ///         Verifies the field validation order of <see cref="VideoRenderOptions.Validate" />: scaling filter, target transfer, source peak,
-    ///         then target peak, reporting the earliest validated field when several are invalid at once.
+    ///         Verifies the field validation order of <see cref="VideoRenderOptions.Validate" />: scaling filter, target transfer, source peak, target peak,
+    ///         Deband iterations, Deband threshold, then Deband range, reporting the earliest validated field when several are invalid at once
+    ///         and passing once the last one is repaired.
     ///     </para>
     /// </summary>
     [Test]
@@ -847,6 +1019,10 @@ public sealed class CoreContractTests
             TargetTransfer   = TransferFunction.Pq,
             PeakNits         = 10f,
             TargetNits       = 10f,
+            DebandEnabled    = true,
+            DebandIterations = 0,
+            DebandThreshold  = 0f,
+            DebandRange      = 0f,
         };
 
         Assert.That(() => allInvalid.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.ScalingFilter)));
@@ -859,6 +1035,71 @@ public sealed class CoreContractTests
 
         VideoRenderOptions targetOnly = peakFirst with { PeakNits = 1000f };
         Assert.That(() => targetOnly.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.TargetNits)));
+
+        // Deband 数值字段排在既有校验之后：依次修正后依次报告 DebandIterations、DebandThreshold、DebandRange。
+        VideoRenderOptions iterationsFirst = targetOnly with { TargetNits = 203f };
+        Assert.That(() => iterationsFirst.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandIterations)));
+
+        VideoRenderOptions thresholdFirst = iterationsFirst with { DebandIterations = 1 };
+        Assert.That(() => thresholdFirst.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandThreshold)));
+
+        VideoRenderOptions rangeOnly = thresholdFirst with { DebandThreshold = 0.016f };
+        Assert.That(() => rangeOnly.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandRange)));
+
+        VideoRenderOptions allValid = rangeOnly with { DebandRange = 16f };
+        Assert.That(() => allValid.Validate(), Throws.Nothing);
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="ColorPipelineMath.ComputeDebandParameters(VideoRenderOptions)" /> 在阶段被跳过时给出回退默认参数 <c>(false, 1, 0.016, 16)</c> 且不校验：
+    ///         全零 <c>default</c>、构造函数默认值与显式关闭 Deband 的实例结果相同，关闭实例自定义的数值字段不会被返回，
+    ///         数值字段越界的关闭实例经 <see cref="VideoRenderOptions.Validate" /> 会被拒绝，解析却照常给出回退默认参数。
+    ///     </para>
+    ///     <para>
+    ///         Verifies <see cref="ColorPipelineMath.ComputeDebandParameters(VideoRenderOptions)" /> yields the fallback defaults <c>(false, 1, 0.016, 16)</c> without validation when the stage is skipped:
+    ///         the all-zero <c>default</c>, the constructor defaults, and an instance with Deband explicitly off all resolve identically, custom numeric fields of a disabled instance
+    ///         are not returned, and a disabled instance with an out-of-range numeric field is rejected by <see cref="VideoRenderOptions.Validate" /> yet still resolves to the fallback defaults.
+    ///     </para>
+    /// </summary>
+    [Test]
+    public void ComputeDebandParameters_SkippedStageFallsBackToRecommendedValuesWithoutValidation()
+    {
+        DebandParameters expected = new(false, 1, 0.016f, 16f);
+
+        Assert.That(ColorPipelineMath.ComputeDebandParameters(default), Is.EqualTo(expected), "all-zero default");
+        Assert.That(ColorPipelineMath.ComputeDebandParameters(new VideoRenderOptions()), Is.EqualTo(expected), "constructor defaults");
+        Assert.That(ColorPipelineMath.ComputeDebandParameters(new VideoRenderOptions { DebandThreshold = 0.03f, DebandRange = 24f }), Is.EqualTo(expected),
+                    "Deband disabled: custom numeric fields are replaced by the fallback defaults");
+
+        VideoRenderOptions disabledAndOutOfRange = new VideoRenderOptions { DebandIterations = 9 };
+        Assert.That(() => disabledAndOutOfRange.Validate(), ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandIterations)), "the out-of-range disabled instance is invalid");
+        Assert.That(ColorPipelineMath.ComputeDebandParameters(disabledAndOutOfRange), Is.EqualTo(expected), "Deband disabled: out-of-range numeric fields are not validated");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="ColorPipelineMath.ComputeDebandParameters(VideoRenderOptions)" /> 在 Deband 开启时返回 <c>(true, 2, 0.008, 32)</c> 形式的已校验参数。</para>
+    ///     <para>Verifies <see cref="ColorPipelineMath.ComputeDebandParameters(VideoRenderOptions)" /> returns the validated parameters in the form <c>(true, 2, 0.008, 32)</c> when Deband is enabled.</para>
+    /// </summary>
+    [Test]
+    public void ComputeDebandParameters_EnabledStageReturnsTheValidatedOptions()
+    {
+        VideoRenderOptions enabled = new() { DebandEnabled = true, DebandIterations = 2, DebandThreshold = 0.008f, DebandRange = 32f };
+
+        Assert.That(ColorPipelineMath.ComputeDebandParameters(enabled), Is.EqualTo(new DebandParameters(true, 2, 0.008f, 32f)));
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="ColorPipelineMath.ComputeDebandParameters(VideoRenderOptions)" /> 在 Deband 开启时先执行校验：轮数越界的实例抛出指向 <c>DebandIterations</c> 的 <see cref="ArgumentOutOfRangeException" />，只置位开关的全零实例抛出指向 <c>PeakNits</c> 的 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Verifies <see cref="ColorPipelineMath.ComputeDebandParameters(VideoRenderOptions)" /> validates first when Deband is enabled: an out-of-range iteration count throws an <see cref="ArgumentOutOfRangeException" /> naming <c>DebandIterations</c>, and the all-zero instance with only the switch set throws one naming <c>PeakNits</c>.</para>
+    /// </summary>
+    [Test]
+    public void ComputeDebandParameters_EnabledStageRejectsInvalidOptions()
+    {
+        Assert.That(() => ColorPipelineMath.ComputeDebandParameters(new VideoRenderOptions { DebandEnabled = true, DebandIterations = 9 }),
+                    ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.DebandIterations)));
+        Assert.That(() => ColorPipelineMath.ComputeDebandParameters(default(VideoRenderOptions) with { DebandEnabled = true }),
+                    ThrowsArgumentOutOfRange(nameof(VideoRenderOptions.PeakNits)));
     }
 
     /// <summary>

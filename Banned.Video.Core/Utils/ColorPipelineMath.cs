@@ -4,8 +4,8 @@ using System.Numerics;
 namespace Banned.Video.Core.Utils;
 
 /// <summary>
-///     <para>视频色彩空间变换、HDR 传输函数与色调映射、色域映射、位深归一化、缩放核函数与平面拷贝的无状态数学工具。</para>
-///     <para>Stateless math utilities for video color space transforms, HDR transfer functions and tone mapping, gamut mapping, bit-depth normalization, scaling kernels, and plane copies.</para>
+///     <para>视频色彩空间变换、HDR 传输函数与色调映射、色域映射、位深归一化、缩放核函数、平面拷贝，以及单 Pass 多半径 Deband 的参数解析、PCG 空间哈希、对称采样偏移、保边评估、累积解析与 2D CPU 参考的无状态数学工具。</para>
+///     <para>Stateless math utilities for video color space transforms, HDR transfer functions and tone mapping, gamut mapping, bit-depth normalization, scaling kernels, plane copies, and single-pass multi-radius Deband: parameter resolution, PCG spatial hashing, symmetric sample offsets, edge-preserving evaluation, accumulation resolve, and the 2D CPU reference.</para>
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -811,7 +811,7 @@ public static class ColorPipelineMath
     ///         取 <see cref="VideoRenderOptions.TargetNits" />，仅跨色域或传输函数时灰阶不会被滚降改变。
     ///         HLG OOTF 的参考显示峰值与内容峰值独立解析：覆盖开关开启时取 <see cref="VideoRenderOptions.PeakNits" />，
     ///         否则取帧内大于 <c>0</c> 的母版最大亮度，均缺失时回退到 <see cref="VideoRenderOptions.PeakNits" />，不读取 MaxCLL；系统伽马只由它计算。
-    ///         全零实例 <c>default</c> 的各字段均表示未设置，在使用期等价于
+    ///         全零实例 <c>default</c> 的各字段均表示未设置，就色调映射参数而言在使用期等价于
     ///         <c>new VideoRenderOptions { ScalingFilter = ScalingFilter.Bilinear }</c>：PQ / HLG 源启用 BT.2390 滚降并按 <c>1000 -> 203</c> nits、sRGB 目标处理，
     ///         BT.709 + sRGB 源仍为直通。绕过校验的非法输入若峰值为非正，同样按未设置分别回退到 <c>1000</c> 与 <c>203</c> nits。
     ///         源与目标的色域及传输函数完全一致时 <see cref="HdrToneMapParameters.NeedsPass" /> 为 <see langword="false" />。
@@ -822,7 +822,7 @@ public static class ColorPipelineMath
     ///         <see cref="VideoRenderOptions.TargetNits" />, so a primaries- or transfer-only conversion never alters the gray ramp through roll-off.
     ///         The HLG OOTF reference display peak is resolved independently of the content peak: <see cref="VideoRenderOptions.PeakNits" /> when the override switch is on,
     ///         otherwise the positive mastering maximum luminance from the frame, falling back to <see cref="VideoRenderOptions.PeakNits" />; MaxCLL is never read,
-    ///         and the system gamma is derived from it alone. Every field of the all-zero <c>default</c> instance means unset, which at use time is equivalent to
+    ///         and the system gamma is derived from it alone. Every field of the all-zero <c>default</c> instance means unset, which at use time, as far as tone mapping parameters go, is equivalent to
     ///         <c>new VideoRenderOptions { ScalingFilter = ScalingFilter.Bilinear }</c>: PQ / HLG sources get the BT.2390 roll-off at <c>1000 -> 203</c> nits
     ///         with an sRGB target, while BT.709 + sRGB sources stay pass-through. An invalid input that bypasses validation and carries a non-positive
     ///         peak likewise counts as unset and falls back to <c>1000</c> and <c>203</c> nits respectively.
@@ -851,7 +851,7 @@ public static class ColorPipelineMath
         frame.Validate();
         options.Validate();
 
-        // 全零实例的各字段一律表示"未设置"，使用期取推荐默认值：等价于只保留 Bilinear 缩放的推荐选项，
+        // 就色调映射参数而言，全零实例的各字段一律表示"未设置"，使用期取推荐默认值：等价于只保留 Bilinear 缩放的推荐选项，
         // 因此 PQ / HLG 源启用 BT.2390 且为 1000 -> 203 nits，BT.709 + sRGB 源仍为直通。
         if (options == default)
             options = new VideoRenderOptions { ScalingFilter = ScalingFilter.Bilinear };
@@ -1300,4 +1300,510 @@ public static class ColorPipelineMath
             _                       => throw new ArgumentOutOfRangeException(nameof(targetTransfer), targetTransfer, "Target transfer must be sRGB or BT.1886."),
         };
     }
+
+    // Deband 阶段：空间确定性哈希、源像素坐标空间对称采样几何、三重保边评估与加权融合；CPU 参考与 Deband 着色器逐项一致。
+
+    /// <summary>
+    ///     <para>根据渲染选项解析 Deband 阶段参数。</para>
+    ///     <para>Resolves the Deband stage parameters from render options.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         判断一律基于传入的原始 <paramref name="options" />，共三种分支：全零实例 <c>default</c> 或 <see cref="VideoRenderOptions.DebandEnabled" />
+    ///         关闭时 <see cref="DebandParameters.NeedsPass" /> 为 <see langword="false" />，其余字段填充回退默认值 <c>1 / 0.016f / 16f</c> 且不执行校验；
+    ///         开启时先调用 <see cref="VideoRenderOptions.Validate" />，再原样返回已校验的轮数、阈值与半径。
+    ///         计算为纯值类型且成功路径零堆分配，可在每帧渲染热路径调用。
+    ///     </para>
+    ///     <para>
+    ///         The decision always uses the original <paramref name="options" /> and has three branches: for the all-zero <c>default</c> instance, or when
+    ///         <see cref="VideoRenderOptions.DebandEnabled" /> is off, <see cref="DebandParameters.NeedsPass" /> is <see langword="false" /> and the other fields
+    ///         hold the fallback defaults <c>1 / 0.016f / 16f</c> without validation; when enabled, <see cref="VideoRenderOptions.Validate" /> runs first and the
+    ///         validated iteration count, threshold, and radius are returned as is.
+    ///         The computation is pure value-type arithmetic with zero heap allocation on the success path and is safe to call on the per-frame hot path.
+    ///     </para>
+    /// </remarks>
+    /// <param name="options">
+    ///     <para>提供 Deband 开关与参数的渲染选项。</para>
+    ///     <para>Render options supplying the Deband switch and parameters.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>Deband 阶段参数；阶段被跳过时 <see cref="DebandParameters.NeedsPass" /> 为 <see langword="false" />。</para>
+    ///     <para>The Deband stage parameters; <see cref="DebandParameters.NeedsPass" /> is <see langword="false" /> when the stage is skipped.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><see cref="VideoRenderOptions.DebandEnabled" /> 开启且 <paramref name="options" /> 未通过 <see cref="VideoRenderOptions.Validate" /> 校验。</para>
+    ///     <para><see cref="VideoRenderOptions.DebandEnabled" /> is on and <paramref name="options" /> fails <see cref="VideoRenderOptions.Validate" />.</para>
+    /// </exception>
+    public static DebandParameters ComputeDebandParameters(VideoRenderOptions options)
+    {
+        // 回退默认值只用于填充被跳过的阶段，不校验：全零实例与显式关闭 Deband 的实例行为完全一致。
+        if (options == default || !options.DebandEnabled)
+            return new DebandParameters(false, 1, 0.016f, 16f);
+
+        options.Validate();
+        return new DebandParameters(true, options.DebandIterations, options.DebandThreshold, options.DebandRange);
+    }
+
+    /// <summary>
+    ///     <para>计算 PCG-RXS-M-XS-32 确定性整数哈希，为 Deband 采样位置提供不依赖三角函数精度的伪随机数。</para>
+    ///     <para>Computes the PCG-RXS-M-XS-32 deterministic integer hash that supplies the Deband sample positions with pseudo-random numbers independent of trigonometric precision.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         算法取自 M. E. O'Neill 的公开描述（Jarzynski &amp; Olano, JCGT 2020），全部乘加按模 2^32 回绕且不检查溢出，与 GLSL <c>uint</c> 运算逐位一致。
+    ///         返回值的低 24 位除以 2^24 得到可在 <c>float</c> 中无舍入误差表示的 <c>[0, 1)</c> 均匀随机数。
+    ///     </para>
+    ///     <para>
+    ///         The algorithm follows M. E. O'Neill's published description (Jarzynski &amp; Olano, JCGT 2020); every multiply and add wraps modulo 2^32 without
+    ///         overflow checking, bit-identical to GLSL <c>uint</c> arithmetic. The low 24 bits of the result divided by 2^24 give a uniform <c>[0, 1)</c> random
+    ///         number that a <c>float</c> represents without rounding error.
+    ///     </para>
+    /// </remarks>
+    /// <param name="value">
+    ///     <para>参与哈希的 32 位无符号整数。</para>
+    ///     <para>The 32-bit unsigned integer to hash.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>32 位无符号哈希值。</para>
+    ///     <para>The 32-bit unsigned hash value.</para>
+    /// </returns>
+    public static uint PcgHash(uint value)
+    {
+        unchecked
+        {
+            uint state = value * 747796405u + 2891336453u;
+            uint word = ((state >> (int)((state >> 28) + 4u)) ^ state) * 277803737u;
+            return (word >> 22) ^ word;
+        }
+    }
+
+    /// <summary>
+    ///     <para>按源像素坐标与轮次索引计算单轮 Deband 采样的空间确定性哈希。</para>
+    ///     <para>Computes the spatially deterministic hash of one Deband sampling iteration from the source pixel coordinates and the iteration index.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         哈希只取决于 <c>(x, y, iteration, seed)</c> 而与帧序号无关：默认种子 <c>0</c> 下静态帧的采样位置逐帧不变，不产生随时间蠕动的噪点。
+    ///         随机数按 <c>uR = (h0 &amp; 0x00FFFFFF) / 2^24</c> 与 <c>uTheta = (PcgHash(h0 ^ 0x9E3779B9) &amp; 0x00FFFFFF) / 2^24</c> 取出。
+    ///     </para>
+    ///     <para>
+    ///         The hash depends only on <c>(x, y, iteration, seed)</c> and never on the frame counter: with the default seed <c>0</c> the sample positions of a
+    ///         static frame stay identical from frame to frame, so no temporally crawling noise appears. The random numbers are taken as
+    ///         <c>uR = (h0 &amp; 0x00FFFFFF) / 2^24</c> and <c>uTheta = (PcgHash(h0 ^ 0x9E3779B9) &amp; 0x00FFFFFF) / 2^24</c>.
+    ///     </para>
+    /// </remarks>
+    /// <param name="x">
+    ///     <para>像素列索引。</para>
+    ///     <para>Pixel column index.</para>
+    /// </param>
+    /// <param name="y">
+    ///     <para>像素行索引。</para>
+    ///     <para>Pixel row index.</para>
+    /// </param>
+    /// <param name="iteration">
+    ///     <para>0 基轮次索引。</para>
+    ///     <para>Zero-based iteration index.</para>
+    /// </param>
+    /// <param name="seed">
+    ///     <para>空间哈希种子。</para>
+    ///     <para>Spatial hash seed.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>本轮的 32 位无符号哈希值 <c>h0</c>。</para>
+    ///     <para>The 32-bit unsigned hash value <c>h0</c> of this iteration.</para>
+    /// </returns>
+    public static uint ComputeDebandIterationHash(int x, int y, int iteration, uint seed)
+    {
+        unchecked
+        {
+            return PcgHash((uint)x + PcgHash((uint)y + PcgHash((uint)iteration * 1664525u + seed)));
+        }
+    }
+
+    /// <summary>
+    ///     <para>由两个均匀随机数计算一轮 Deband 采样的正交对称偏移向量（源像素坐标空间）。</para>
+    ///     <para>Computes the orthogonal symmetric offset vectors of one Deband sampling iteration in source pixel coordinates from two uniform random numbers.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         半径按面积均匀的圆盘分布取 <c>r = max(1, sqrt(uR) * maxRadius)</c>，角度取 <c>theta = uTheta * (PI / 2)</c>；
+    ///         <paramref name="delta1Px" /> 为 <c>(r * cos(theta), r * sin(theta))</c>，<paramref name="delta2Px" /> 为 <c>(-r * sin(theta), r * cos(theta))</c>，
+    ///         两者正交且等长（点积与模长差在 <c>float</c> 中精确为 0），模长为 <c>r</c>；<c>float</c> 三角函数的舍入使模长偏离
+    ///         <c>[1, maxRadius]</c> 边界不超过 1e-7，按区间断言时需自带容差。
+    ///     </para>
+    ///     <para>
+    ///         The radius follows the area-uniform disk distribution as <c>r = max(1, sqrt(uR) * maxRadius)</c> and the angle is <c>theta = uTheta * (PI / 2)</c>;
+    ///         <paramref name="delta1Px" /> is <c>(r * cos(theta), r * sin(theta))</c> and <paramref name="delta2Px" /> is <c>(-r * sin(theta), r * cos(theta))</c>,
+    ///         orthogonal and of equal length (the dot product and the length difference are exactly 0 in <c>float</c>) with magnitude <c>r</c>;
+    ///         rounding of the <c>float</c> trigonometric functions keeps the magnitude within 1e-7 of the <c>[1, maxRadius]</c> bounds,
+    ///         so callers asserting that interval must allow a tolerance.
+    ///     </para>
+    /// </remarks>
+    /// <param name="uR">
+    ///     <para>面积均匀圆盘半径的均匀随机数，位于 <c>[0, 1)</c>。</para>
+    ///     <para>Uniform random number in <c>[0, 1)</c> for the area-uniform disk radius.</para>
+    /// </param>
+    /// <param name="uTheta">
+    ///     <para>旋转角的均匀随机数，位于 <c>[0, 1)</c>，映射到 <c>[0, PI / 2)</c>。</para>
+    ///     <para>Uniform random number in <c>[0, 1)</c> for the rotation angle, mapped onto <c>[0, PI / 2)</c>.</para>
+    /// </param>
+    /// <param name="maxRadius">
+    ///     <para>本轮最大采样半径（源像素单位），即 <see cref="DebandParameters.Range" /> * (轮次 + 1)。</para>
+    ///     <para>Maximum sampling radius of this iteration in source pixels, i.e. <see cref="DebandParameters.Range" /> * (iteration + 1).</para>
+    /// </param>
+    /// <param name="delta1Px">
+    ///     <para>第一个偏移向量（源像素单位）。</para>
+    ///     <para>The first offset vector in source pixels.</para>
+    /// </param>
+    /// <param name="delta2Px">
+    ///     <para>与第一个偏移向量正交的第二个偏移向量（源像素单位）。</para>
+    ///     <para>The second offset vector in source pixels, orthogonal to the first.</para>
+    /// </param>
+    public static void ComputeDebandSampleOffsets(
+        float uR, float uTheta, float maxRadius, out Vector2 delta1Px, out Vector2 delta2Px)
+    {
+        float radius = MathF.Max(1f, MathF.Sqrt(uR) * maxRadius);
+        float theta = uTheta * (MathF.PI / 2f);
+        float cosTheta = MathF.Cos(theta);
+        float sinTheta = MathF.Sin(theta);
+
+        delta1Px = new Vector2(radius * cosTheta, radius * sinTheta);
+        delta2Px = new Vector2(-radius * sinTheta, radius * cosTheta);
+    }
+
+    /// <summary>
+    ///     <para>对一轮对称 4 点采样做三重保边评估，得到相对原始中心像素的差异度量、混合权重与样本均值。</para>
+    ///     <para>Evaluates one symmetric 4-tap sampling iteration with the triple edge-preserving metric, yielding the difference from the original center pixel, the blending weight, and the sample mean.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         令 <c>T = max(threshold, 1e-6)</c>，逐通道计算均值偏差 <c>|srcCenter - mean|</c>、对称对中点偏差
+    ///         <c>max(|(s0 + s1) / 2 - srcCenter|, |(s2 + s3) / 2 - srcCenter|)</c> 与最大单点偏差 <c>max(|srcCenter - sk|)</c>；
+    ///         <see cref="DebandIterationEvaluation.M" /> 为三者各取 RGB 最大值后分别除以 <c>T</c>、<c>T</c>、<c>2T</c> 的最大值，
+    ///         <see cref="DebandIterationEvaluation.Weight" /> 为 <c>1 - SmoothStep(0.5, 1, M)</c>：<see cref="DebandIterationEvaluation.M" /> 不大于 <c>0.5</c> 时
+    ///         精确为 <c>1</c>，不小于 <c>1</c> 时精确为 <c>0</c>。
+    ///     </para>
+    ///     <para>
+    ///         Let <c>T = max(threshold, 1e-6)</c>. Per channel the mean deviation <c>|srcCenter - mean|</c>, the symmetric midpoint deviation
+    ///         <c>max(|(s0 + s1) / 2 - srcCenter|, |(s2 + s3) / 2 - srcCenter|)</c>, and the maximum single-sample deviation <c>max(|srcCenter - sk|)</c> are computed;
+    ///         <see cref="DebandIterationEvaluation.M" /> is the largest of their per-channel maxima divided by <c>T</c>, <c>T</c>, and <c>2T</c> respectively, and
+    ///         <see cref="DebandIterationEvaluation.Weight" /> is <c>1 - SmoothStep(0.5, 1, M)</c>: exactly <c>1</c> while <see cref="DebandIterationEvaluation.M" />
+    ///         does not exceed <c>0.5</c> and exactly <c>0</c> from <c>1</c> onward.
+    ///     </para>
+    /// </remarks>
+    /// <param name="srcCenter">
+    ///     <para>不可变的原始中心像素，全部轮次的保边基准。</para>
+    ///     <para>The immutable original center pixel that every iteration is weighted against.</para>
+    /// </param>
+    /// <param name="sample0">
+    ///     <para>沿第一个偏移向量的正向样本。</para>
+    ///     <para>The sample in the positive direction of the first offset vector.</para>
+    /// </param>
+    /// <param name="sample1">
+    ///     <para>沿第一个偏移向量的反向样本。</para>
+    ///     <para>The sample in the negative direction of the first offset vector.</para>
+    /// </param>
+    /// <param name="sample2">
+    ///     <para>沿第二个偏移向量的正向样本。</para>
+    ///     <para>The sample in the positive direction of the second offset vector.</para>
+    /// </param>
+    /// <param name="sample3">
+    ///     <para>沿第二个偏移向量的反向样本。</para>
+    ///     <para>The sample in the negative direction of the second offset vector.</para>
+    /// </param>
+    /// <param name="threshold">
+    ///     <para>归一化保边阈值。</para>
+    ///     <para>Normalized edge-preserving threshold.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>本轮的差异度量、混合权重与样本均值。</para>
+    ///     <para>The difference metric, blending weight, and sample mean of this iteration.</para>
+    /// </returns>
+    public static DebandIterationEvaluation EvaluateDebandIteration(
+        in Vector3 srcCenter, in Vector3 sample0, in Vector3 sample1, in Vector3 sample2, in Vector3 sample3, float threshold)
+    {
+        // 阈值下限防止除零：公开区间最小为 0.001，下限只为容错未经校验的调用方。
+        float effectiveThreshold = MathF.Max(threshold, 1e-6f);
+
+        Vector3 mean = (sample0 + sample1 + sample2 + sample3) * 0.25f;
+
+        // 三重差异分别捕获孤立杂点、沿单一轴延伸的 1 px 细线与阶跃边缘；各取 RGB 最大值统一为标量，避免彩色细节的通道分离。
+        Vector3 deltaAvg = Vector3.Abs(srcCenter - mean);
+        Vector3 deltaMid = Vector3.Max(Vector3.Abs((sample0 + sample1) * 0.5f - srcCenter),
+                                       Vector3.Abs((sample2 + sample3) * 0.5f - srcCenter));
+        Vector3 deltaMax = Vector3.Max(Vector3.Max(Vector3.Abs(srcCenter - sample0), Vector3.Abs(srcCenter - sample1)),
+                                       Vector3.Max(Vector3.Abs(srcCenter - sample2), Vector3.Abs(srcCenter - sample3)));
+
+        float m = MathF.Max(MaxComponent(deltaAvg) / effectiveThreshold,
+                            MathF.Max(MaxComponent(deltaMid) / effectiveThreshold, MaxComponent(deltaMax) / (2f * effectiveThreshold)));
+
+        // SmoothStep 在端点处精确：m <= 0.5 时插值参数为 0 得权重 1，m >= 1 时插值参数为 1 得权重 0。
+        float smooth = Math.Clamp((m - 0.5f) / 0.5f, 0f, 1f);
+        float weight = 1f - smooth * smooth * (3f - 2f * smooth);
+
+        return new DebandIterationEvaluation(m, weight, mean);
+    }
+
+    /// <summary>
+    ///     <para>把一轮保边评估结果累加进跨轮次的加权累积量。</para>
+    ///     <para>Accumulates one edge-preserving evaluation into the cross-iteration weighted accumulators.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         依次执行 <c>accumColor += Weight * Mean</c>、<c>accumWeight += Weight</c>、<c>maxWeight = max(maxWeight, Weight)</c>；
+    ///         被拒收的轮次权重为 <c>0</c>，对累积量没有贡献。
+    ///     </para>
+    ///     <para>
+    ///         Performs <c>accumColor += Weight * Mean</c>, <c>accumWeight += Weight</c>, and <c>maxWeight = max(maxWeight, Weight)</c> in that order;
+    ///         a rejected iteration carries weight <c>0</c> and contributes nothing to the accumulators.
+    ///     </para>
+    /// </remarks>
+    /// <param name="accumColor">
+    ///     <para>跨轮次累积的加权颜色，调用前须初始化为零并跨轮次保留。</para>
+    ///     <para>Weighted color accumulated across iterations; initialize to zero before the first iteration and carry it across iterations.</para>
+    /// </param>
+    /// <param name="accumWeight">
+    ///     <para>跨轮次累积的权重和，调用前须初始化为零并跨轮次保留。</para>
+    ///     <para>Sum of weights accumulated across iterations; initialize to zero before the first iteration and carry it across iterations.</para>
+    /// </param>
+    /// <param name="maxWeight">
+    ///     <para>全部轮次出现过的最大权重，调用前须初始化为零并跨轮次保留。</para>
+    ///     <para>Largest weight seen over all iterations; initialize to zero before the first iteration and carry it across iterations.</para>
+    /// </param>
+    /// <param name="evaluation">
+    ///     <para>由 <see cref="EvaluateDebandIteration" /> 得到的单轮评估结果。</para>
+    ///     <para>The single-iteration evaluation produced by <see cref="EvaluateDebandIteration" />.</para>
+    /// </param>
+    public static void AccumulateDebandIteration(
+        ref Vector3 accumColor, ref float accumWeight, ref float maxWeight, in DebandIterationEvaluation evaluation)
+    {
+        accumColor += evaluation.Weight * evaluation.Mean;
+        accumWeight += evaluation.Weight;
+        maxWeight = MathF.Max(maxWeight, evaluation.Weight);
+    }
+
+    /// <summary>
+    ///     <para>由跨轮次加权累积量解出最终输出颜色。</para>
+    ///     <para>Resolves the final output color from the cross-iteration weighted accumulators.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         <paramref name="accumWeight" /> 大于 <c>1e-6</c> 时返回 <c>srcCenter * (1 - maxWeight) + (accumColor / accumWeight) * maxWeight</c>，
+    ///         否则原样返回 <paramref name="srcCenter" />：全部轮次被拒收时输出逐位等于输入。
+    ///     </para>
+    ///     <para>
+    ///         Returns <c>srcCenter * (1 - maxWeight) + (accumColor / accumWeight) * maxWeight</c> when <paramref name="accumWeight" /> exceeds <c>1e-6</c>,
+    ///         and <paramref name="srcCenter" /> unchanged otherwise, so a pixel rejected by every iteration is reproduced bit-for-bit.
+    ///     </para>
+    /// </remarks>
+    /// <param name="srcCenter">
+    ///     <para>不可变的原始中心像素。</para>
+    ///     <para>The immutable original center pixel.</para>
+    /// </param>
+    /// <param name="accumColor">
+    ///     <para>跨轮次累积的加权颜色。</para>
+    ///     <para>Weighted color accumulated across iterations.</para>
+    /// </param>
+    /// <param name="accumWeight">
+    ///     <para>跨轮次累积的权重和。</para>
+    ///     <para>Sum of weights accumulated across iterations.</para>
+    /// </param>
+    /// <param name="maxWeight">
+    ///     <para>全部轮次出现过的最大权重，决定与中心像素的混合比例。</para>
+    ///     <para>Largest weight seen over all iterations; it sets the blend ratio against the center pixel.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>最终输出颜色。</para>
+    ///     <para>The final output color.</para>
+    /// </returns>
+    public static Vector3 ResolveDeband(in Vector3 srcCenter, in Vector3 accumColor, float accumWeight, float maxWeight)
+    {
+        // 全部轮次被拒收时不做任何算术，输出逐位等于中心像素。
+        if (accumWeight <= 1e-6f)
+            return srcCenter;
+
+        return srcCenter * (1f - maxWeight) + (accumColor / accumWeight) * maxWeight;
+    }
+
+    /// <summary>
+    ///     <para>按 Vulkan 双线性过滤配合 <c>CLAMP_TO_EDGE</c> 寻址模式的语义，在行主序 RGB 图像的像素坐标 <c>(px, py)</c> 处采样。</para>
+    ///     <para>Samples the row-major RGB image at pixel coordinates <c>(px, py)</c> following the semantics of Vulkan linear filtering with the <c>CLAMP_TO_EDGE</c> address mode.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         纹素 <c>(i, j)</c> 的中心位于 <c>(i + 0.5, j + 0.5)</c>：先平移半个纹素并取整得到左上角纹素索引与分数权重，四个纹素索引分别钳制到
+    ///         <c>[0, width - 1]</c> 与 <c>[0, height - 1]</c>，再按 <c>(1-ty)·((1-tx)·c00 + tx·c10) + ty·((1-tx)·c01 + tx·c11)</c> 插值。
+    ///     </para>
+    ///     <para>
+    ///         Texel <c>(i, j)</c> is centered at <c>(i + 0.5, j + 0.5)</c>: the coordinate is shifted by half a texel and floored into the upper-left texel index
+    ///         and fractional weights, the four texel indices are clamped to <c>[0, width - 1]</c> and <c>[0, height - 1]</c>, and the result is interpolated as
+    ///         <c>(1-ty)·((1-tx)·c00 + tx·c10) + ty·((1-tx)·c01 + tx·c11)</c>.
+    ///     </para>
+    /// </remarks>
+    /// <param name="image">
+    ///     <para>行主序排列的 RGB 图像，长度至少为 <c>width * height</c>。</para>
+    ///     <para>Row-major RGB image whose length is at least <c>width * height</c>.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>图像宽度（像素），必须为正。</para>
+    ///     <para>Image width in pixels; must be positive.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>图像高度（像素），必须为正。</para>
+    ///     <para>Image height in pixels; must be positive.</para>
+    /// </param>
+    /// <param name="px">
+    ///     <para>采样位置的像素横坐标，纹素中心位于半整数处。</para>
+    ///     <para>Horizontal pixel coordinate of the sample position, with texel centers at half-integers.</para>
+    /// </param>
+    /// <param name="py">
+    ///     <para>采样位置的像素纵坐标，纹素中心位于半整数处。</para>
+    ///     <para>Vertical pixel coordinate of the sample position, with texel centers at half-integers.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>插值得到的 RGB 颜色。</para>
+    ///     <para>The interpolated RGB color.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="width" /> 或 <paramref name="height" /> 非正。</para>
+    ///     <para><paramref name="width" /> or <paramref name="height" /> is non-positive.</para>
+    /// </exception>
+    public static Vector3 SampleBilinearClampToEdge(ReadOnlySpan<Vector3> image, int width, int height, float px, float py)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+
+        // 纹素 (i, j) 的中心位于 (i + 0.5, j + 0.5)，与 Vulkan 双线性采样约定一致。
+        float fx = px - 0.5f;
+        float fy = py - 0.5f;
+        int x0 = (int)MathF.Floor(fx);
+        int y0 = (int)MathF.Floor(fy);
+        float tx = fx - x0;
+        float ty = fy - y0;
+
+        // 越界一侧的纹素索引钳取到边缘纹素，对应 CLAMP_TO_EDGE。
+        int x0Clamped = Math.Clamp(x0, 0, width - 1);
+        int x1Clamped = Math.Clamp(x0 + 1, 0, width - 1);
+        int y0Clamped = Math.Clamp(y0, 0, height - 1);
+        int y1Clamped = Math.Clamp(y0 + 1, 0, height - 1);
+
+        Vector3 c00 = image[y0Clamped * width + x0Clamped];
+        Vector3 c10 = image[y0Clamped * width + x1Clamped];
+        Vector3 c01 = image[y1Clamped * width + x0Clamped];
+        Vector3 c11 = image[y1Clamped * width + x1Clamped];
+
+        return (1f - ty) * ((1f - tx) * c00 + tx * c10) + ty * ((1f - tx) * c01 + tx * c11);
+    }
+
+    /// <summary>
+    ///     <para>在源分辨率 RGB 图像上执行完整的单 Pass 多半径随机对称 4 点采样 Deband，是 Deband 着色器的逐项 CPU 参考。</para>
+    ///     <para>Runs the complete single-pass multi-radius random symmetric 4-tap Deband on a source-resolution RGB image; it is the per-step CPU reference of the Deband shader.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         对每个像素，全部轮次都从 <paramref name="source" /> 取以像素中心 <c>(x + 0.5, y + 0.5)</c> 为原点、最大半径为
+    ///         <see cref="DebandParameters.Range" /> * (轮次 + 1) 的旋转正交对称 4 点，逐轮以原始中心像素做保边评估后按权重融合；
+    ///         越界采样钳取到边缘纹素，所有轮次均被拒收的像素输出逐位等于其输入。
+    ///         <see cref="DebandParameters.NeedsPass" /> 为 <see langword="false" /> 时逐元素复制 <c>width * height</c> 个像素后返回。
+    ///         逐像素计算不产生任何堆分配。
+    ///     </para>
+    ///     <para>
+    ///         For every pixel, each iteration takes four rotated orthogonal symmetric samples from <paramref name="source" /> about the pixel center
+    ///         <c>(x + 0.5, y + 0.5)</c> with the maximum radius <see cref="DebandParameters.Range" /> * (iteration + 1); every iteration is evaluated against the
+    ///         original center pixel and blended by weight. Out-of-range samples are clamped to the edge texels, and a pixel rejected by every iteration is
+    ///         reproduced bit-for-bit. When <see cref="DebandParameters.NeedsPass" /> is <see langword="false" />, the first <c>width * height</c> pixels are copied
+    ///         element by element. The per-pixel computation performs no heap allocation.
+    ///     </para>
+    /// </remarks>
+    /// <param name="source">
+    ///     <para>行主序排列的源图像，长度至少为 <c>width * height</c>，不得与 <paramref name="destination" /> 重叠。</para>
+    ///     <para>Row-major source image whose length is at least <c>width * height</c>; it must not overlap <paramref name="destination" />.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>图像宽度（像素），必须为正。</para>
+    ///     <para>Image width in pixels; must be positive.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>图像高度（像素），必须为正。</para>
+    ///     <para>Image height in pixels; must be positive.</para>
+    /// </param>
+    /// <param name="destination">
+    ///     <para>目标缓冲区，长度至少为 <c>width * height</c>，仅前 <c>width * height</c> 个元素被写入。</para>
+    ///     <para>Destination buffer whose length is at least <c>width * height</c>; only its first <c>width * height</c> elements are written.</para>
+    /// </param>
+    /// <param name="parameters">
+    ///     <para>由 <see cref="ComputeDebandParameters" /> 解析的阶段参数。</para>
+    ///     <para>Stage parameters resolved by <see cref="ComputeDebandParameters" />.</para>
+    /// </param>
+    /// <param name="seed">
+    ///     <para>空间哈希种子，默认 <c>0</c>。</para>
+    ///     <para>Spatial hash seed, <c>0</c> by default.</para>
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="width" /> 或 <paramref name="height" /> 非正。</para>
+    ///     <para><paramref name="width" /> or <paramref name="height" /> is non-positive.</para>
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    ///     <para><paramref name="source" /> 或 <paramref name="destination" /> 的长度小于 <c>width * height</c>。</para>
+    ///     <para>The length of <paramref name="source" /> or <paramref name="destination" /> is smaller than <c>width * height</c>.</para>
+    /// </exception>
+    public static void ApplyDeband(
+        ReadOnlySpan<Vector3> source, int width, int height, Span<Vector3> destination, in DebandParameters parameters, uint seed = 0u)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+
+        long pixelCount = (long)width * height;
+        if (source.Length < pixelCount)
+            throw new ArgumentException("The source buffer is smaller than width * height.", nameof(source));
+
+        if (destination.Length < pixelCount)
+            throw new ArgumentException("The destination buffer is smaller than width * height.", nameof(destination));
+
+        if (!parameters.NeedsPass)
+        {
+            source[..(int)pixelCount].CopyTo(destination);
+            return;
+        }
+
+        for (int y = 0; y < height; y++)
+        {
+            int rowOffset = y * width;
+            for (int x = 0; x < width; x++)
+            {
+                Vector3 srcCenter = source[rowOffset + x];
+                Vector3 accumColor = Vector3.Zero;
+                float accumWeight = 0f;
+                float maxWeight = 0f;
+
+                for (int iteration = 0; iteration < parameters.Iterations; iteration++)
+                {
+                    uint h0 = ComputeDebandIterationHash(x, y, iteration, seed);
+                    float uR = (h0 & 0x00FFFFFFu) / 16777216f;
+                    uint h1 = PcgHash(h0 ^ 0x9E3779B9u);
+                    float uTheta = (h1 & 0x00FFFFFFu) / 16777216f;
+
+                    // 各轮最大半径按轮次线性放大，让大半径轮次负责较宽的色带。
+                    float maxRadius = parameters.Range * (iteration + 1);
+                    ComputeDebandSampleOffsets(uR, uTheta, maxRadius, out Vector2 delta1Px, out Vector2 delta2Px);
+
+                    // 以当前像素中心为原点，在未经修改的输入上取旋转正交的对称 4 点。
+                    float px = x + 0.5f;
+                    float py = y + 0.5f;
+                    Vector3 sample0 = SampleBilinearClampToEdge(source, width, height, px + delta1Px.X, py + delta1Px.Y);
+                    Vector3 sample1 = SampleBilinearClampToEdge(source, width, height, px - delta1Px.X, py - delta1Px.Y);
+                    Vector3 sample2 = SampleBilinearClampToEdge(source, width, height, px + delta2Px.X, py + delta2Px.Y);
+                    Vector3 sample3 = SampleBilinearClampToEdge(source, width, height, px - delta2Px.X, py - delta2Px.Y);
+
+                    AccumulateDebandIteration(ref accumColor, ref accumWeight, ref maxWeight,
+                                              EvaluateDebandIteration(in srcCenter, in sample0, in sample1, in sample2, in sample3, parameters.Threshold));
+                }
+
+                destination[rowOffset + x] = ResolveDeband(in srcCenter, in accumColor, accumWeight, maxWeight);
+            }
+        }
+    }
+
+    // 逐通道差异取 RGB 最大值统一为标量度量，避免彩色细线的通道分离。
+    private static float MaxComponent(in Vector3 value) => MathF.Max(value.X, MathF.Max(value.Y, value.Z));
 }

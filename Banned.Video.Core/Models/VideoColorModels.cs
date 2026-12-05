@@ -328,3 +328,50 @@ public readonly record struct HdrToneMapParameters(
     Vector3          GamutRow1,
     Vector3          GamutRow2,
     float            HlgReferencePeakNits = 1000f);
+
+/// <summary>
+///     <para>CPU 侧解析后的 Deband 阶段参数，供单元测试参考实现与 GPU Push Constant 共享同一组数值。</para>
+///     <para>CPU-resolved Deband stage parameters, shared by the unit-test reference implementation and GPU push constants.</para>
+/// </summary>
+/// <param name="NeedsPass">
+///     <para>是否需要执行 Deband 阶段；<see cref="VideoRenderOptions.DebandEnabled" /> 关闭（含全零实例）时为 <see langword="false" />，阶段整段跳过。</para>
+///     <para>Whether the Deband stage must run; <see langword="false" /> when <see cref="VideoRenderOptions.DebandEnabled" /> is off (including the all-zero instance), skipping the stage entirely.</para>
+/// </param>
+/// <param name="Iterations">
+///     <para>单 Pass 内的多半径采样轮数，位于 <c>[1, 4]</c>；第 <c>i</c> 轮（0 基）的最大采样半径为 <paramref name="Range" /> * (i + 1) 源像素。阶段跳过时为回退默认值 <c>1</c>。</para>
+///     <para>Number of multi-radius sampling iterations within the single pass, within <c>[1, 4]</c>; iteration <c>i</c> (0-based) samples up to <paramref name="Range" /> * (i + 1) source pixels. Holds the fallback default of <c>1</c> when the stage is skipped.</para>
+/// </param>
+/// <param name="Threshold">
+///     <para>归一化信号域的保边阈值，位于 <c>[0.001, 0.25]</c>。阶段跳过时为回退默认值 <c>0.016f</c>。</para>
+///     <para>Edge-preserving threshold in the normalized signal domain, within <c>[0.001, 0.25]</c>. Holds the fallback default of <c>0.016f</c> when the stage is skipped.</para>
+/// </param>
+/// <param name="Range">
+///     <para>首轮基础采样最大半径（源像素单位），位于 <c>[1, 64]</c>。阶段跳过时为回退默认值 <c>16f</c>。</para>
+///     <para>Maximum sampling radius of the first iteration in source pixels, within <c>[1, 64]</c>. Holds the fallback default of <c>16f</c> when the stage is skipped.</para>
+/// </param>
+public readonly record struct DebandParameters(
+    bool  NeedsPass,
+    int   Iterations,
+    float Threshold,
+    float Range);
+
+/// <summary>
+///     <para>单轮 Deband 对称 4 点采样相对原始中心像素的保边评估结果。</para>
+///     <para>Edge-preserving evaluation of one Deband symmetric 4-tap sampling iteration against the original center pixel.</para>
+/// </summary>
+/// <param name="M">
+///     <para>归一化差异度量：均值偏差与对称对中点偏差各除以阈值、最大单点偏差除以两倍阈值后，取三者逐通道最大值中的最大者；不小于 <c>0.5</c> 时开始拒收，不小于 <c>1</c> 时完全拒收。</para>
+///     <para>Normalized difference metric: the mean deviation and the symmetric midpoint deviation are each divided by the threshold and the maximum single-sample deviation by twice the threshold; the result is the largest of their per-channel maxima. Rejection starts at <c>0.5</c> and is complete from <c>1</c>.</para>
+/// </param>
+/// <param name="Weight">
+///     <para>本轮混合权重，等于 <c>1 - SmoothStep(0.5, 1, M)</c>：<paramref name="M" /> 不大于 <c>0.5</c> 时为 <c>1</c>，不小于 <c>1</c> 时为 <c>0</c>。</para>
+///     <para>Blending weight of this iteration, equal to <c>1 - SmoothStep(0.5, 1, M)</c>: <c>1</c> when <paramref name="M" /> does not exceed <c>0.5</c> and <c>0</c> from <c>1</c>.</para>
+/// </param>
+/// <param name="Mean">
+///     <para>本轮对称 4 点采样的算术平均。</para>
+///     <para>Arithmetic mean of the four symmetric samples of this iteration.</para>
+/// </param>
+public readonly record struct DebandIterationEvaluation(
+    float   M,
+    float   Weight,
+    Vector3 Mean);

@@ -511,6 +511,9 @@ public readonly ref struct VideoFrameData
 ///         表示"未设置"，并保持 HDR 选项加入之前的含义：<see cref="ScalingFilter.Bilinear" /> 缩放与 sRGB 目标传输函数，
 ///         因此 BT.709 + sRGB 源的色调映射阶段被跳过（直通）。全零实例的零值字段由使用期回退：为 <c>0</c> 的
 ///         <see cref="PeakNits" /> 与 <see cref="TargetNits" /> 取推荐值 1000 / 203 nits。
+///         Deband 相关字段在全零实例中为关闭状态且不做使用期回退：<see cref="DebandEnabled" /> 与 <see cref="DitherEnabled" /> 均为
+///         <see langword="false" />（后者不同于 <see cref="Default" /> 的开启）；<see cref="DebandIterations" />、<see cref="DebandThreshold" /> 与
+///         <see cref="DebandRange" /> 为 <c>0</c>，仅在整体等于 <c>default</c> 的实例中被豁免校验，任何非全零实例都必须落在各自文档区间内。
 ///     </para>
 ///     <para>
 ///         Instances obtained through a constructor or <see cref="Default" /> carry the recommended values. The all-zero instance
@@ -518,6 +521,10 @@ public readonly ref struct VideoFrameData
 ///         existed: <see cref="ScalingFilter.Bilinear" /> scaling and an sRGB target transfer, so the tone mapping stage is skipped (pass-through)
 ///         for BT.709 + sRGB sources. Zero fields of the all-zero instance are resolved at use time: a <see cref="PeakNits" /> or
 ///         <see cref="TargetNits" /> of <c>0</c> falls back to the recommended 1000 / 203 nits.
+///         The Deband-related fields of the all-zero instance are off with no use-time fallback: <see cref="DebandEnabled" /> and
+///         <see cref="DitherEnabled" /> are both <see langword="false" /> (unlike the enabled dithering of <see cref="Default" />);
+///         <see cref="DebandIterations" />, <see cref="DebandThreshold" />, and <see cref="DebandRange" /> are <c>0</c>, exempt from validation only
+///         in an instance equal to <c>default</c> as a whole, while every non-default instance must keep them within their documented ranges.
 ///     </para>
 /// </remarks>
 public readonly record struct VideoRenderOptions
@@ -620,36 +627,122 @@ public readonly record struct VideoRenderOptions
 
     /// <summary>
     ///     <para>
+    ///         获取或初始化是否启用 Stage 2 单 Pass 多半径随机对称 4 点采样 Deband，经构造函数得到的实例默认关闭，
+    ///         全零实例 <c>default</c> 中为 <see langword="false" />。默认关闭以兼顾通用片源性能与原始胶片颗粒，动漫、色带片源按需实时开启；
+    ///         关闭时 Deband 阶段整段跳过。
+    ///     </para>
+    ///     <para>
+    ///         Gets or initializes whether the Stage 2 single-pass multi-radius random symmetric 4-tap Deband is enabled; constructed instances
+    ///         default to off and the all-zero <c>default</c> instance holds <see langword="false" />. It is off by default to preserve performance
+    ///         and original film grain for general sources and can be turned on at run time for anime or banded sources; when off, the Deband stage
+    ///         is skipped entirely.
+    ///     </para>
+    /// </summary>
+    public bool DebandEnabled { get; init; } = false;
+
+    /// <summary>
+    ///     <para>
+    ///         获取或初始化单 Pass 内的多半径采样轮数，允许范围 <c>[1, 4]</c>，经构造函数得到的实例默认 <c>1</c>；全零实例 <c>default</c> 中为
+    ///         <c>0</c>，仅在整体等于 <c>default</c> 时被豁免校验。第 <c>i</c> 轮（0 基）的最大采样半径为 <see cref="DebandRange" /> * (i + 1) 源像素；
+    ///         各轮次均以原始中心像素计算保边权重，通过检验的轮次按权重共同参与平均。
+    ///     </para>
+    ///     <para>
+    ///         Gets or initializes the number of multi-radius sampling iterations within the single pass, allowed within <c>[1, 4]</c> and defaulting
+    ///         to <c>1</c> for constructed instances; the all-zero <c>default</c> instance holds <c>0</c>, exempt from validation only as a whole.
+    ///         Iteration <c>i</c> (0-based) samples up to <see cref="DebandRange" /> * (i + 1) source pixels; every iteration is weighted against
+    ///         the original center pixel, and the accepted iterations share the averaged result by weight.
+    ///     </para>
+    /// </summary>
+    public int DebandIterations { get; init; } = 1;
+
+    /// <summary>
+    ///     <para>
+    ///         获取或初始化归一化信号域的保边阈值（默认约 <c>4.08 / 255</c>），允许范围 <c>[0.001, 0.25]</c>，经构造函数得到的实例默认
+    ///         <c>0.016f</c>；全零实例 <c>default</c> 中为 <c>0f</c>，仅在整体等于 <c>default</c> 时被豁免校验。值越大平滑越激进：
+    ///         与邻域的差异低于阈值视为色带予以平滑，显著高于阈值视为边缘细节予以保留。
+    ///     </para>
+    ///     <para>
+    ///         Gets or initializes the edge-preserving threshold in the normalized signal domain (about <c>4.08 / 255</c> by default), allowed within
+    ///         <c>[0.001, 0.25]</c> and defaulting to <c>0.016f</c> for constructed instances; the all-zero <c>default</c> instance holds <c>0f</c>,
+    ///         exempt from validation only as a whole. Larger values smooth more aggressively: neighborhood differences below the threshold count
+    ///         as banding and are smoothed, while differences well above it count as edge detail and are kept.
+    ///     </para>
+    /// </summary>
+    public float DebandThreshold { get; init; } = 0.016f;
+
+    /// <summary>
+    ///     <para>
+    ///         获取或初始化首轮基础采样最大半径（源像素单位），允许范围 <c>[1, 64]</c>，经构造函数得到的实例默认 <c>16f</c>；
+    ///         全零实例 <c>default</c> 中为 <c>0f</c>，仅在整体等于 <c>default</c> 时被豁免校验。第 <c>i</c> 轮（0 基）的最大采样半径为
+    ///         <see cref="DebandRange" /> * (i + 1)。
+    ///     </para>
+    ///     <para>
+    ///         Gets or initializes the maximum sampling radius of the first iteration in source pixels, allowed within <c>[1, 64]</c> and defaulting
+    ///         to <c>16f</c> for constructed instances; the all-zero <c>default</c> instance holds <c>0f</c>, exempt from validation only as a whole.
+    ///         Iteration <c>i</c> (0-based) samples up to <see cref="DebandRange" /> * (i + 1).
+    ///     </para>
+    /// </summary>
+    public float DebandRange { get; init; } = 16f;
+
+    /// <summary>
+    ///     <para>
+    ///         获取或初始化是否在 Stage 6 写入最终 UNORM 呈现目标前启用 64×64 蓝噪声有序抖动，经构造函数得到的实例默认开启；
+    ///         全零实例 <c>default</c> 中为 <see langword="false" />，不做使用期回退，以延续"未设置"语义。
+    ///     </para>
+    ///     <para>
+    ///         Gets or initializes whether 64×64 blue-noise ordered dithering is applied in Stage 6 before writing the final UNORM presentation
+    ///         target; constructed instances default to on, while the all-zero <c>default</c> instance holds <see langword="false" /> with no
+    ///         use-time fallback, keeping the "unset" semantics.
+    ///     </para>
+    /// </summary>
+    public bool DitherEnabled { get; init; } = true;
+
+    /// <summary>
+    ///     <para>
     ///         校验渲染选项。恰好等于 <c>default</c> 的全零实例表示"未设置"，直接通过；
-    ///         其余实例一律按文档区间严格校验：<see cref="ScalingFilter" /> 与 <see cref="TargetTransfer" /> 必须是已定义的枚举值
+    ///         其余实例按文档区间严格校验：<see cref="ScalingFilter" /> 与 <see cref="TargetTransfer" /> 必须是已定义的枚举值
     ///         （目标传输函数仅限 sRGB 或 BT.1886），<see cref="PeakNits" /> 有限且位于 <c>[100, 10000]</c>，
-    ///         <see cref="TargetNits" /> 有限且位于 <c>[50, 1000]</c>；NaN、无穷大、负数与越界值一律拒绝。
+    ///         <see cref="TargetNits" /> 有限且位于 <c>[50, 1000]</c>；当 <see cref="DebandEnabled" /> 开启，或三个新增
+    ///         Deband 数值字段并非同时为 <c>0</c> 时，<see cref="DebandIterations" /> 必须位于 <c>[1, 4]</c>，
+    ///         <see cref="DebandThreshold" /> 必须有限且位于 <c>[0.001, 0.25]</c>，<see cref="DebandRange" /> 必须有限且位于 <c>[1, 64]</c>；
+    ///         NaN、无穷大、负数与越界值一律拒绝。
     ///     </para>
     ///     <para>
     ///         Validates the render options. The all-zero instance exactly equal to <c>default</c> means "unset" and passes as is;
     ///         every other instance is validated strictly against the documented ranges: <see cref="ScalingFilter" /> and
     ///         <see cref="TargetTransfer" /> must be defined enumeration values (the target transfer function limited to sRGB or BT.1886),
     ///         <see cref="PeakNits" /> must be finite and within <c>[100, 10000]</c>, and <see cref="TargetNits" /> must be finite and
-    ///         within <c>[50, 1000]</c>; NaN, infinity, negative, and out-of-range values are all rejected.
+    ///         within <c>[50, 1000]</c>. Whenever <see cref="DebandEnabled" /> is on or the three Deband numeric fields are not all
+    ///         <c>0</c>, <see cref="DebandIterations" /> must be within <c>[1, 4]</c>, <see cref="DebandThreshold" /> must be finite and
+    ///         within <c>[0.001, 0.25]</c>, and <see cref="DebandRange" /> must be finite and within <c>[1, 64]</c>;
+    ///         NaN, infinity, negative, and out-of-range values are all rejected.
     ///     </para>
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         豁免只针对整体等于 <c>default</c> 的值：只改动其中部分字段的实例（例如仅把 <see cref="ToneMappingEnabled" /> 置为
+    ///         全零豁免只针对整体等于 <c>default</c> 的值：只改动其中部分字段的实例（例如仅把 <see cref="ToneMappingEnabled" /> 置为
     ///         <see langword="true" />）不再等于 <c>default</c>，仍按区间校验，并因 <see cref="PeakNits" /> 为 <c>0</c> 被拒绝。
-    ///         全零实例的零值字段在使用期回退，见 <see cref="Banned.Video.Core.Utils.ColorPipelineMath.ComputeHdrToneMapParameters" />。
+    ///         为兼容从 <c>default(VideoRenderOptions)</c> 出发只设置旧有字段（如合法的 <see cref="PeakNits" /> 与
+    ///         <see cref="TargetNits" />）的调用方，当 <see cref="DebandEnabled" /> 为 <see langword="false" /> 且
+    ///         <see cref="DebandIterations" />、<see cref="DebandThreshold" />、<see cref="DebandRange" /> 同时为 <c>0</c> 时，
+    ///         这三个新增数值字段视为"未设置"并由 <see cref="Banned.Video.Core.Utils.ColorPipelineMath.ComputeDebandParameters" />
+    ///         给出回退默认值；一旦启用 <see cref="DebandEnabled" /> 或显式设置了任意非零/非法 Deband 数值字段，仍严格按区间校验。
     ///     </para>
     ///     <para>
-    ///         The exemption applies only to a value equal to <c>default</c> as a whole: an instance that changes only some of its fields
+    ///         The all-zero exemption applies only to a value equal to <c>default</c> as a whole: an instance that changes only some of its fields
     ///         (for example, only <see cref="ToneMappingEnabled" /> set to <see langword="true" />) is no longer <c>default</c>, is still
     ///         validated against the ranges, and is rejected because <see cref="PeakNits" /> is <c>0</c>.
-    ///         The zero fields of the all-zero instance are resolved at use time; see
-    ///         <see cref="Banned.Video.Core.Utils.ColorPipelineMath.ComputeHdrToneMapParameters" />.
+    ///         To stay backward-compatible with callers starting from <c>default(VideoRenderOptions)</c> and setting only legacy fields
+    ///         (such as valid <see cref="PeakNits" /> and <see cref="TargetNits" />), when <see cref="DebandEnabled" /> is <see langword="false" />
+    ///         and <see cref="DebandIterations" />, <see cref="DebandThreshold" />, and <see cref="DebandRange" /> are all <c>0</c>, those three
+    ///         numeric fields are treated as "unset" and resolved to fallback defaults by
+    ///         <see cref="Banned.Video.Core.Utils.ColorPipelineMath.ComputeDebandParameters" />; once <see cref="DebandEnabled" /> is turned on
+    ///         or any Deband numeric field is non-zero or malformed, strict range validation still applies.
     ///     </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">
-    ///     <para>实例不等于 <c>default</c>，且 <see cref="ScalingFilter" /> 为未定义值、<see cref="TargetTransfer" /> 不是 sRGB 或 BT.1886，或 <see cref="PeakNits" />、<see cref="TargetNits" /> 不是有限值或超出各自允许范围。</para>
-    ///     <para>The instance is not <c>default</c> and <see cref="ScalingFilter" /> is undefined, <see cref="TargetTransfer" /> is neither sRGB nor BT.1886, or <see cref="PeakNits" /> / <see cref="TargetNits" /> is non-finite or outside its allowed range.</para>
+    ///     <para>实例不等于 <c>default</c>，且 <see cref="ScalingFilter" /> 为未定义值、<see cref="TargetTransfer" /> 不是 sRGB 或 BT.1886，<see cref="PeakNits" />、<see cref="TargetNits" /> 不是有限值或超出各自允许范围，或 <see cref="DebandIterations" /> 超出 <c>[1, 4]</c>、<see cref="DebandThreshold" /> 或 <see cref="DebandRange" /> 不是有限值或超出各自允许范围。</para>
+    ///     <para>The instance is not <c>default</c> and <see cref="ScalingFilter" /> is undefined, <see cref="TargetTransfer" /> is neither sRGB nor BT.1886, <see cref="PeakNits" /> / <see cref="TargetNits" /> is non-finite or outside its allowed range, <see cref="DebandIterations" /> is outside <c>[1, 4]</c>, or <see cref="DebandThreshold" /> / <see cref="DebandRange" /> is non-finite or outside its allowed range.</para>
     /// </exception>
     public void Validate()
     {
@@ -668,11 +761,26 @@ public readonly record struct VideoRenderOptions
 
         if (!float.IsFinite(TargetNits) || TargetNits < 50f || TargetNits > 1000f)
             throw new ArgumentOutOfRangeException(nameof(TargetNits), TargetNits, "TargetNits must be finite and within [50, 1000].");
+
+        // 兼容从 default 出发仅设置旧有字段（未启用 Deband）的调用方：三个新增 Deband 数值字段同时为 0 视为“未设置”；
+        // 一旦启用 Deband，或任意一个 Deband 数值字段非零/非法（含仅把某个字段显式清零），仍按区间严格校验。
+        bool debandNumericUnset = !DebandEnabled && DebandIterations == 0 && DebandThreshold == 0f && DebandRange == 0f;
+        if (!debandNumericUnset)
+        {
+            if (DebandIterations is < 1 or > 4)
+                throw new ArgumentOutOfRangeException(nameof(DebandIterations), DebandIterations, "DebandIterations must be within [1, 4].");
+
+            if (!float.IsFinite(DebandThreshold) || DebandThreshold < 0.001f || DebandThreshold > 0.25f)
+                throw new ArgumentOutOfRangeException(nameof(DebandThreshold), DebandThreshold, "DebandThreshold must be finite and within [0.001, 0.25].");
+
+            if (!float.IsFinite(DebandRange) || DebandRange < 1f || DebandRange > 64f)
+                throw new ArgumentOutOfRangeException(nameof(DebandRange), DebandRange, "DebandRange must be finite and within [1, 64].");
+        }
     }
 
     /// <summary>
-    ///     <para>获取推荐的默认渲染选项配置（Catmull-Rom 缩放、1000 / 203 nits、sRGB 目标传输函数、启用 BT.2390）；需要"未设置"语义时使用全零实例 <c>default</c>。</para>
-    ///     <para>Gets the recommended default rendering options (Catmull-Rom scaling, 1000 / 203 nits, sRGB target transfer, BT.2390 enabled); use the all-zero <c>default</c> instance for the "unset" semantics.</para>
+    ///     <para>获取推荐的默认渲染选项配置（Catmull-Rom 缩放、1000 / 203 nits、sRGB 目标传输函数、启用 BT.2390、默认关闭 Deband、默认开启蓝噪声抖动）；需要"未设置"语义时使用全零实例 <c>default</c>。</para>
+    ///     <para>Gets the recommended default rendering options (Catmull-Rom scaling, 1000 / 203 nits, sRGB target transfer, BT.2390 enabled, Deband off by default, and blue-noise dithering on by default); use the all-zero <c>default</c> instance for the "unset" semantics.</para>
     /// </summary>
     public static VideoRenderOptions Default => new(ScalingFilter.CatmullRom);
 }

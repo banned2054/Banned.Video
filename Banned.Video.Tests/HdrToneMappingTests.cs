@@ -1810,12 +1810,12 @@ public sealed class HdrToneMappingTests
 
     /// <summary>
     ///     <para>
-    ///         验证 <c>default(VideoRenderOptions)</c> 在参数解析上与推荐默认值等价，唯一的差别是缩放滤镜保持 <c>Bilinear</c>：
+    ///         验证 <c>default(VideoRenderOptions)</c> 就色调映射参数解析而言与推荐默认值等价，缩放滤镜保持 <c>Bilinear</c>：
     ///         对 HDR 与 SDR、BT.709 与 BT.2020、带与不带元数据的帧，解析出的全部参数逐位相同。
     ///     </para>
     ///     <para>
-    ///         Verifies that <c>default(VideoRenderOptions)</c> resolves to the recommended defaults except for the Bilinear scaling filter:
-    ///         for HDR and SDR, BT.709 and BT.2020, frames with and without metadata, every resolved parameter is bit-identical.
+    ///         Verifies that <c>default(VideoRenderOptions)</c> is equivalent to the recommended defaults as far as tone mapping parameter resolution goes,
+    ///         keeping the Bilinear scaling filter: for HDR and SDR, BT.709 and BT.2020, frames with and without metadata, every resolved parameter is bit-identical.
     ///     </para>
     /// </summary>
     [Test]
