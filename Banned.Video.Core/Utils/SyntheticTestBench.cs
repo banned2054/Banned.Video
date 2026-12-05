@@ -21,18 +21,25 @@ namespace Banned.Video.Core.Utils;
 ///         Every method writes only into the caller-provided <see cref="Span{T}" />, allocates nothing,
 ///         and never participates in the GPU hot path.
 ///     </para>
-///     <para>
-///         YUV 测试帧生成器（<see cref="GenerateSmpteBars" />、<see cref="GeneratePqStepChart" /> 与 <see cref="GenerateHlgTestChart" />）
-///         采用同一分区布局：顶区占 75% 高度、底区占 25% 高度，各自再从左到右等分为若干竖条；行尾对齐填充字节保持不变。
-///         两个 HDR 测试图要求帧尺寸足以让每个阶梯/灰阶与色块至少占 1 列、底区至少占 1 行，否则拒绝生成而不丢弃任何条带。
-///     </para>
-///     <para>
-///         The YUV test-frame generators (<see cref="GenerateSmpteBars" />, <see cref="GeneratePqStepChart" />, and
-///         <see cref="GenerateHlgTestChart" />) share one banded layout: the top region occupies 75% of the height and
-///         the bottom region the remaining 25%, each split left to right into equal vertical bands; trailing row padding bytes are left untouched.
-///         The two HDR test charts require a frame large enough for every step and color patch to occupy at least one column and for the bottom
-///         region to occupy at least one row; smaller frames are rejected instead of dropping any band.
-///     </para>
+    ///     <para>
+    ///         YUV 测试帧生成器只写入每行的有效字节，行尾对齐填充字节保持不变。
+    ///         <see cref="GenerateSmpteBars" />、<see cref="GeneratePqStepChart" /> 与 <see cref="GenerateHlgTestChart" />
+    ///         采用同一分区布局：顶区占 75% 高度、底区占 25% 高度，各自再从左到右等分为若干竖条。
+    ///         两个 HDR 测试图要求帧尺寸足以让每个阶梯/灰阶与色块至少占 1 列、底区至少占 1 行，否则拒绝生成而不丢弃任何条带。
+    ///         <see cref="GenerateDarkGradientChart" /> 改用三分区：顶区约占 40% 高度，为水平暗场渐变；中区约占 35% 高度，
+    ///         为 64 个等宽竖条组成的对称阶梯；其余高度为暗底上的细线文字与细网格。
+    ///         帧宽小于 <see cref="DarkGradientChartMinWidth" /> 或帧高小于 <see cref="DarkGradientChartMinHeight" /> 时同样拒绝生成。
+    ///     </para>
+    ///     <para>
+    ///         The YUV test-frame generators write only the active bytes of each row and leave trailing row padding bytes untouched.
+    ///         <see cref="GenerateSmpteBars" />, <see cref="GeneratePqStepChart" />, and <see cref="GenerateHlgTestChart" /> share one banded layout:
+    ///         the top region occupies 75% of the height and the bottom region the remaining 25%, each split left to right into equal vertical bands.
+    ///         The two HDR test charts require a frame large enough for every step and color patch to occupy at least one column and for the bottom
+    ///         region to occupy at least one row; smaller frames are rejected instead of dropping any band.
+    ///         <see cref="GenerateDarkGradientChart" /> uses a three-region layout instead: a horizontal dark gradient across roughly the top 40% of the height,
+    ///         a symmetric staircase of 64 equal-width bars across roughly the next 35%, and fine-line text plus a fine grid on a dark background in the rest.
+    ///         A frame narrower than <see cref="DarkGradientChartMinWidth" /> or shorter than <see cref="DarkGradientChartMinHeight" /> is rejected as well.
+    ///     </para>
 /// </remarks>
 public static class SyntheticTestBench
 {
@@ -77,6 +84,91 @@ public static class SyntheticTestBench
     ///     <para>Scene-linear amplitude of each active channel in the HLG test chart color bars.</para>
     /// </summary>
     public const float HlgColorPatchAmplitude = 0.75f;
+
+    /// <summary>
+    ///     <para>暗场渐变图顶区最右列的中性灰真值（非线性编码值），SDR 模式使用。</para>
+    ///     <para>Neutral gray ground truth, as a non-linear code value, of the rightmost top-region column of the dark gradient chart in SDR mode.</para>
+    /// </summary>
+    public const float DarkGradientMaxValue = 32f / 255f;
+
+    /// <summary>
+    ///     <para>暗场渐变图顶区最右列的中性灰真值（PQ 编码值），PQ 模式使用。</para>
+    ///     <para>Neutral gray ground truth, as a PQ code value, of the rightmost top-region column of the dark gradient chart in PQ mode.</para>
+    /// </summary>
+    public const float DarkGradientHdrMaxValue = 0.25f;
+
+    /// <summary>
+    ///     <para>暗场渐变图中区对称阶梯的竖条数量。</para>
+    ///     <para>Number of vertical bars in the symmetric staircase of the dark gradient chart's middle region.</para>
+    /// </summary>
+    public const int DarkBandedStepCount = 64;
+
+    /// <summary>
+    ///     <para>暗场渐变图中区 SDR 模式下相邻竖条之间的非线性编码值阶跃。</para>
+    ///     <para>Non-linear code value step between neighboring bars of the dark gradient chart's middle region in SDR mode.</para>
+    /// </summary>
+    public const float DarkBandedStepHeight = 2f / 255f;
+
+    /// <summary>
+    ///     <para>暗场渐变图底区的背景色（非线性编码值），细线图案绘制在它之上。</para>
+    ///     <para>Background color, as a non-linear code value, of the dark gradient chart's bottom region; the fine-line patterns are drawn on top of it.</para>
+    /// </summary>
+    public const float DarkTextBackgroundValue = 12f / 255f;
+
+    /// <summary>
+    ///     <para>暗场渐变图底区中等对比 1 px 文字的笔画色（非线性编码值），模拟暗景中的细线条。</para>
+    ///     <para>Stroke color, as a non-linear code value, of the medium-contrast 1 px text in the dark gradient chart's bottom region, imitating thin lines in dark scenes.</para>
+    /// </summary>
+    public const float DarkTextMidContrastValue = 48f / 255f;
+
+    /// <summary>
+    ///     <para>暗场渐变图底区高对比细线图案（1 px 文字、细网格与 2 px 文字）的笔画色（非线性编码值）。</para>
+    ///     <para>Stroke color, as a non-linear code value, of the high-contrast fine-line patterns (1 px text, fine grid, and 2 px text) in the dark gradient chart's bottom region.</para>
+    /// </summary>
+    public const float DarkTextHighContrastValue = 220f / 255f;
+
+    /// <summary>
+    ///     <para>暗场渐变图允许的最小帧宽度（像素），保证中区 64 个竖条每个至少占 1 列。</para>
+    ///     <para>Minimum frame width in pixels accepted by the dark gradient chart, so that each of the 64 middle-region bars occupies at least one column.</para>
+    /// </summary>
+    public const int DarkGradientChartMinWidth = 64;
+
+    /// <summary>
+    ///     <para>暗场渐变图允许的最小帧高度（像素），保证底区至少 80 行、完整容纳位置最靠下的 2 px 文字。</para>
+    ///     <para>Minimum frame height in pixels accepted by the dark gradient chart, so that the bottom region holds at least 80 rows and fully contains the lowest 2 px text line.</para>
+    /// </summary>
+    public const int DarkGradientChartMinHeight = 320;
+
+    /// <summary>
+    ///     <para>暗场渐变图底区细线图案的元素标识，按其在底区内自上而下的顺序排列。</para>
+    ///     <para>Identifies one fine-line pattern element in the bottom region of the dark gradient chart, ordered top to bottom as they appear in that region.</para>
+    /// </summary>
+    public enum DarkTextElement
+    {
+        /// <summary>
+        ///     <para>高对比 1 px 笔画文字（5×7 字模）。</para>
+        ///     <para>High-contrast text drawn with 1 px strokes (5×7 glyphs).</para>
+        /// </summary>
+        HighContrast1Px = 0,
+
+        /// <summary>
+        ///     <para>高对比 1 px 细网格：间隔 4 px 的水平线与垂直线，以及间隔 16 px 的 45° 斜线。</para>
+        ///     <para>High-contrast fine grid of 1 px horizontal and vertical lines spaced 4 px apart, plus 45-degree diagonal lines spaced 16 px apart.</para>
+        /// </summary>
+        Grid = 1,
+
+        /// <summary>
+        ///     <para>中等对比 1 px 笔画文字（5×7 字模）。</para>
+        ///     <para>Medium-contrast text drawn with 1 px strokes (5×7 glyphs).</para>
+        /// </summary>
+        MidContrast1Px = 2,
+
+        /// <summary>
+        ///     <para>高对比 2 px 笔画文字（5×7 字模按 2×2 放大为 10×14）。</para>
+        ///     <para>High-contrast text drawn with 2 px strokes (the 5×7 glyphs enlarged 2x2 to 10×14).</para>
+        /// </summary>
+        HighContrast2Px = 3,
+    }
 
     /// <summary>
     ///     <para>获取左上象限的线性颜色（纯红）。</para>
@@ -1218,6 +1310,582 @@ public static class SyntheticTestBench
         FillConstantChroma(descriptor, plane1, stride1, plane2, stride2, neutralCb, neutralCr);
     }
 
+    /// <summary>
+    ///     <para>计算暗场渐变图顶区（水平暗场渐变）所占的像素行数：约为高度的 40% 并向下取偶。</para>
+    ///     <para>Computes the pixel row count of the top region (smooth dark gradient) of the dark gradient chart: about 40% of the height rounded down to an even number.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         顶区与中区高度恒为偶数，4:2:0 色度行因此不会跨越分区边界；
+    ///         <see cref="GenerateDarkGradientChart" /> 写入与 <see cref="GetDarkTextRegion" /> 等查询共用同一划分。
+    ///     </para>
+    ///     <para>
+    ///         The top and middle region heights are always even, so a 4:2:0 chroma row never straddles a region boundary;
+    ///         <see cref="GenerateDarkGradientChart" /> and lookups such as <see cref="GetDarkTextRegion" /> share this split.
+    ///     </para>
+    /// </remarks>
+    /// <param name="height">
+    ///     <para>帧高度（像素），必须为正偶数。</para>
+    ///     <para>Frame height in pixels; must be a positive even integer.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>顶区的像素行数。</para>
+    ///     <para>The pixel row count of the top region.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="height" /> 不是正偶数。</para>
+    ///     <para><paramref name="height" /> is not a positive even integer.</para>
+    /// </exception>
+    public static int GetDarkGradientTopHeight(int height)
+    {
+        ValidateDarkChartHeight(height);
+        return (int)((long)height * 40 / 100) & ~1;
+    }
+
+    /// <summary>
+    ///     <para>计算暗场渐变图中区（对称阶梯）所占的像素行数：约为高度的 35% 并向下取偶。</para>
+    ///     <para>Computes the pixel row count of the middle region (symmetric staircase) of the dark gradient chart: about 35% of the height rounded down to an even number.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>底区为其余行，行数等于帧高减去 <see cref="GetDarkGradientTopHeight" /> 与本方法的返回值；帧高不小于 <see cref="DarkGradientChartMinHeight" /> 时底区至少 80 行。</para>
+    ///     <para>The bottom region takes the remaining rows, i.e. the frame height minus <see cref="GetDarkGradientTopHeight" /> and the value returned here; it holds at least 80 rows once the height reaches <see cref="DarkGradientChartMinHeight" />.</para>
+    /// </remarks>
+    /// <param name="height">
+    ///     <para>帧高度（像素），必须为正偶数。</para>
+    ///     <para>Frame height in pixels; must be a positive even integer.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>中区的像素行数。</para>
+    ///     <para>The pixel row count of the middle region.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="height" /> 不是正偶数。</para>
+    ///     <para><paramref name="height" /> is not a positive even integer.</para>
+    /// </exception>
+    public static int GetDarkBandedHeight(int height)
+    {
+        ValidateDarkChartHeight(height);
+        return (int)((long)height * 35 / 100) & ~1;
+    }
+
+    /// <summary>
+    ///     <para>返回暗场渐变图中区（对称阶梯）中列 <paramref name="x" /> 所属的竖条索引（0..<see cref="DarkBandedStepCount" />-1）。</para>
+    ///     <para>Returns the bar index (0..<see cref="DarkBandedStepCount" />-1) of the middle region (symmetric staircase) of the dark gradient chart that contains column <paramref name="x" />.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>划分与 <see cref="GenerateDarkGradientChart" /> 写入每个像素时使用的公式一致；条数不能整除宽度时各条宽度相差不超过 1 像素，可用于定位截屏采样点。</para>
+    ///     <para>The split matches the formula <see cref="GenerateDarkGradientChart" /> applies to every pixel; when the bar count does not divide the width, bar widths differ by at most one pixel. Use it to locate screenshot sample points.</para>
+    /// </remarks>
+    /// <param name="x">
+    ///     <para>像素列索引，从 0 开始。</para>
+    ///     <para>Zero-based pixel column index.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>图案像素宽度，必须大于 0。</para>
+    ///     <para>Pattern width in pixels; must be positive.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该列所属的竖条索引。</para>
+    ///     <para>The bar index containing that column.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>宽度不为正，或列索引越界。</para>
+    ///     <para>The width is not positive, or the column index is out of range.</para>
+    /// </exception>
+    public static int GetDarkBandedBarIndex(int x, int width)
+    {
+        ValidateColumn(x, width);
+        return GetBandIndex(x, DarkBandedStepCount, width);
+    }
+
+    /// <summary>
+    ///     <para>返回暗场渐变图顶区列 <paramref name="x" /> 的中性灰真值（非线性编码域）：从最左列的 <c>0</c> 到最右列的 <see cref="DarkGradientMaxValue" />（PQ 模式为 <see cref="DarkGradientHdrMaxValue" />）线性递增。</para>
+    ///     <para>Returns the neutral gray ground truth, in the non-linear code domain, of column <paramref name="x" /> in the top region of the dark gradient chart: a linear ramp from <c>0</c> at the leftmost column to <see cref="DarkGradientMaxValue" /> (<see cref="DarkGradientHdrMaxValue" /> in PQ mode) at the rightmost column.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>值为 <c>峰值 × x / (width − 1)</c>，三通道相等，直接按描述符的矩阵、量化范围与位深编码为 Y'CbCr，不经过任何 OETF，最左列因此保持精确的 <c>0</c>。</para>
+    ///     <para>The value is <c>peak × x / (width − 1)</c> with equal channels; it is encoded to Y'CbCr directly by the descriptor's matrix, quantized range, and bit depth without passing through any OETF, so the leftmost column stays at an exact <c>0</c>.</para>
+    /// </remarks>
+    /// <param name="x">
+    ///     <para>像素列索引，从 0 开始。</para>
+    ///     <para>Zero-based pixel column index.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>图案像素宽度，必须大于 0。</para>
+    ///     <para>Pattern width in pixels; must be positive.</para>
+    /// </param>
+    /// <param name="transfer">
+    ///     <para>选择数值模式的传输函数：<see cref="TransferFunction.Pq" /> 为 PQ 模式，其余已定义值为 SDR 模式。</para>
+    ///     <para>Transfer function selecting the numeric mode: <see cref="TransferFunction.Pq" /> selects PQ mode and every other defined value selects SDR mode.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该列三通道相等的非线性编码值，范围 <c>[0, 1]</c>。</para>
+    ///     <para>The equal-channel non-linear code value of that column, in the range <c>[0, 1]</c>.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>宽度不为正、列索引越界，或传输函数为未定义值。</para>
+    ///     <para>The width is not positive, the column index is out of range, or the transfer function is undefined.</para>
+    /// </exception>
+    public static float GetDarkGradientTopValue(int x, int width, TransferFunction transfer)
+    {
+        ValidateColumn(x, width);
+        ValidateDarkChartTransfer(transfer);
+
+        float peak = transfer == TransferFunction.Pq ? DarkGradientHdrMaxValue : DarkGradientMaxValue;
+        return peak * x / (width - 1);
+    }
+
+    /// <summary>
+    ///     <para>返回暗场渐变图中区指定竖条（0..<see cref="DarkBandedStepCount" />-1）的中性灰真值（非线性编码域）。</para>
+    ///     <para>Returns the neutral gray ground truth, in the non-linear code domain, of the specified bar (0..<see cref="DarkBandedStepCount" />-1) of the dark gradient chart's middle region.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         条值为 <c>阶跃 × min(条索引, 63 − 条索引)</c>：两侧对称，最外侧两条为 <c>0</c>，中间两条（索引 31 与 32）最高、等于 31 倍阶跃。
+    ///         SDR 模式的阶跃恒为 <see cref="DarkBandedStepHeight" />；PQ 模式的阶跃为 <see cref="DarkGradientHdrMaxValue" /> / 32。
+    ///     </para>
+    ///     <para>
+    ///         The bar value is <c>step × min(bar index, 63 − bar index)</c>: symmetric about the center, with the two outermost bars at <c>0</c>
+    ///         and the two middle bars (indices 31 and 32) the highest at 31 times the step. SDR mode always uses the step
+    ///         <see cref="DarkBandedStepHeight" />; PQ mode uses the step <see cref="DarkGradientHdrMaxValue" /> / 32.
+    ///     </para>
+    /// </remarks>
+    /// <param name="barIndex">
+    ///     <para>竖条索引，<c>0</c> 对应最左侧的条。</para>
+    ///     <para>Bar index; <c>0</c> is the leftmost bar.</para>
+    /// </param>
+    /// <param name="transfer">
+    ///     <para>选择数值模式的传输函数：<see cref="TransferFunction.Pq" /> 为 PQ 模式，其余已定义值为 SDR 模式。</para>
+    ///     <para>Transfer function selecting the numeric mode: <see cref="TransferFunction.Pq" /> selects PQ mode and every other defined value selects SDR mode.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该竖条三通道相等的非线性编码值，范围 <c>[0, 1]</c>。</para>
+    ///     <para>The equal-channel non-linear code value of that bar, in the range <c>[0, 1]</c>.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="barIndex" /> 不在 <c>[0, <see cref="DarkBandedStepCount" /> - 1]</c> 范围内，或传输函数为未定义值。</para>
+    ///     <para><paramref name="barIndex" /> is outside <c>[0, <see cref="DarkBandedStepCount" /> - 1]</c>, or the transfer function is undefined.</para>
+    /// </exception>
+    public static float GetDarkBandedStepValue(int barIndex, TransferFunction transfer)
+    {
+        if ((uint)barIndex >= (uint)DarkBandedStepCount)
+            throw new ArgumentOutOfRangeException(nameof(barIndex), barIndex, "Dark banded bar index must be in the range [0, 63].");
+
+        ValidateDarkChartTransfer(transfer);
+
+        return GetDarkBandedStep(transfer) * MathF.Min(barIndex, DarkBandedStepCount - 1 - barIndex);
+    }
+
+    /// <summary>
+    ///     <para>返回暗场渐变图中区列 <paramref name="x" /> 处理想无色带三角斜坡的真值（非线性编码域），供与 Deband 后的水平轮廓对照。</para>
+    ///     <para>Returns the ground truth, in the non-linear code domain, of the ideal band-free triangular ramp at column <paramref name="x" /> of the dark gradient chart's middle region, serving as the reference for the debanded horizontal profile.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         值为 <c>阶跃 × max(0, min(x, width − x) × <see cref="DarkBandedStepCount" /> / width − 0.5)</c>，与 <see cref="GetDarkBandedStepValue" />
+    ///         使用同一阶跃，并在每个竖条的中心（<c>x = (条索引 + 0.5) × width / 64</c>）处恰等于该条的值。
+    ///         斜坡在 <c>x = width / 2</c> 处达到峰值 31.5 倍阶跃，向两侧线性下降，距左右边缘半个条宽以内钳到 <c>0</c>；
+    ///         它关于 <c>x = width / 2</c> 对称，即 <c>ideal(x) == ideal(width − x)</c>。
+    ///         宽 1280 时：<c>x = 10</c> 为 <c>0</c>，<c>x = 30</c>（条 1 中心）为 1 倍阶跃，<c>x = 630</c>（条 31 中心）为 31 倍阶跃，<c>x = 640</c> 为峰值。
+    ///         中区的 64 个竖条可看作该斜坡按列取整到最近阶跃整数倍的结果。
+    ///     </para>
+    ///     <para>
+    ///         The value is <c>step × max(0, min(x, width − x) × <see cref="DarkBandedStepCount" /> / width − 0.5)</c> with the same step as
+    ///         <see cref="GetDarkBandedStepValue" />, and it equals a bar's value exactly at that bar's center (<c>x = (bar index + 0.5) × width / 64</c>).
+    ///         The ramp peaks at 31.5 times the step at <c>x = width / 2</c> and falls off linearly toward both sides, clamped to <c>0</c> within
+    ///         half a bar width of either edge; it is symmetric about <c>x = width / 2</c>, i.e. <c>ideal(x) == ideal(width − x)</c>.
+    ///         At width 1280: <c>x = 10</c> gives <c>0</c>, <c>x = 30</c> (the center of bar 1) gives one step, <c>x = 630</c> (the center of bar 31)
+    ///         gives 31 steps, and <c>x = 640</c> gives the peak. The 64 middle-region bars can be read as this ramp rounded column by column
+    ///         to the nearest whole multiple of the step.
+    ///     </para>
+    /// </remarks>
+    /// <param name="x">
+    ///     <para>像素列索引，从 0 开始。</para>
+    ///     <para>Zero-based pixel column index.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>图案像素宽度，必须大于 0。</para>
+    ///     <para>Pattern width in pixels; must be positive.</para>
+    /// </param>
+    /// <param name="transfer">
+    ///     <para>选择数值模式的传输函数：<see cref="TransferFunction.Pq" /> 为 PQ 模式，其余已定义值为 SDR 模式。</para>
+    ///     <para>Transfer function selecting the numeric mode: <see cref="TransferFunction.Pq" /> selects PQ mode and every other defined value selects SDR mode.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该列理想斜坡的三通道相等非线性编码值，范围 <c>[0, 1]</c>。</para>
+    ///     <para>The equal-channel non-linear code value of the ideal ramp at that column, in the range <c>[0, 1]</c>.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>宽度不为正、列索引越界，或传输函数为未定义值。</para>
+    ///     <para>The width is not positive, the column index is out of range, or the transfer function is undefined.</para>
+    /// </exception>
+    public static float GetDarkBandedIdealValue(int x, int width, TransferFunction transfer)
+    {
+        ValidateColumn(x, width);
+        ValidateDarkChartTransfer(transfer);
+
+        // 减去半个条宽使斜坡与竖条中心对齐（各条中心处恰等于该条值），距两侧边缘半个条宽以内钳到 0。
+        float rise = MathF.Min(x, width - x) * DarkBandedStepCount / width - 0.5f;
+        return rise > 0f ? GetDarkBandedStep(transfer) * rise : 0f;
+    }
+
+    /// <summary>
+    ///     <para>返回暗场渐变图底区指定细线元素的笔画真值（非线性编码值）。</para>
+    ///     <para>Returns the stroke ground truth, as a non-linear code value, of the specified fine-line element in the bottom region of the dark gradient chart.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>三个高对比元素（1 px 文字、细网格与 2 px 文字）的笔画均为 <see cref="DarkTextHighContrastValue" />，中等对比文字为 <see cref="DarkTextMidContrastValue" />。</para>
+    ///     <para>The three high-contrast elements (1 px text, fine grid, and 2 px text) all use <see cref="DarkTextHighContrastValue" />, while the medium-contrast text uses <see cref="DarkTextMidContrastValue" />.</para>
+    /// </remarks>
+    /// <param name="element">
+    ///     <para>细线元素。</para>
+    ///     <para>Fine-line element.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该元素的笔画三通道相等的非线性编码值。</para>
+    ///     <para>The equal-channel non-linear code value of that element's strokes.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="element" /> 不是已定义的 <see cref="DarkTextElement" /> 值。</para>
+    ///     <para><paramref name="element" /> is not a defined <see cref="DarkTextElement" /> value.</para>
+    /// </exception>
+    public static float GetDarkTextStrokeValue(DarkTextElement element) => element switch
+    {
+        DarkTextElement.HighContrast1Px => DarkTextHighContrastValue,
+        DarkTextElement.Grid            => DarkTextHighContrastValue,
+        DarkTextElement.MidContrast1Px  => DarkTextMidContrastValue,
+        DarkTextElement.HighContrast2Px => DarkTextHighContrastValue,
+        _                               => throw new ArgumentOutOfRangeException(nameof(element), element, "Undefined dark text element."),
+    };
+
+    /// <summary>
+    ///     <para>返回暗场渐变图底区指定细线元素的名义像素矩形（绝对帧坐标，不按画幅裁剪）。</para>
+    ///     <para>Returns the nominal pixel rectangle, in absolute frame coordinates and not clipped to the frame, of the specified fine-line element in the bottom region of the dark gradient chart.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         四个元素自左起均为 <c>X = 8</c>，<c>Y</c> 为底区顶分别加 <c>8</c>（1 px 高对比文字）、<c>24</c>（细网格）、<c>48</c>（1 px 中等对比文字）、
+    ///         <c>64</c>（2 px 高对比文字）。1 px 文字高 7 行、字符间隔 1 px，2 px 文字高 14 行、字符间隔 2 px，细网格为 256×16。
+    ///         矩形宽度只由元素决定，帧较窄时矩形会伸出画幅右边界，生成器不写入越界的笔画。
+    ///     </para>
+    ///     <para>
+    ///         All four elements start at <c>X = 8</c>, and their <c>Y</c> is the top of the bottom region plus <c>8</c> (high-contrast 1 px text),
+    ///         <c>24</c> (fine grid), <c>48</c> (medium-contrast 1 px text), or <c>64</c> (high-contrast 2 px text). The 1 px text is 7 rows high with
+    ///         1 px character spacing, the 2 px text is 14 rows high with 2 px spacing, and the fine grid is 256×16. The rectangle width depends on the
+    ///         element only; on a narrow frame it extends past the right frame edge, and the generator writes no stroke beyond that edge.
+    ///     </para>
+    /// </remarks>
+    /// <param name="width">
+    ///     <para>帧宽度（像素），必须大于 0；只参与校验，矩形不随帧宽裁剪。</para>
+    ///     <para>Frame width in pixels; must be positive. It is only validated, as the rectangle is never clipped to the frame width.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>帧高度（像素），必须为正偶数。</para>
+    ///     <para>Frame height in pixels; must be a positive even integer.</para>
+    /// </param>
+    /// <param name="element">
+    ///     <para>细线元素。</para>
+    ///     <para>Fine-line element.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>元素的名义像素矩形 <c>(X, Y, Width, Height)</c>。</para>
+    ///     <para>The element's nominal pixel rectangle <c>(X, Y, Width, Height)</c>.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>宽度不为正、高度不是正偶数，或 <paramref name="element" /> 不是已定义的 <see cref="DarkTextElement" /> 值。</para>
+    ///     <para>The width is not positive, the height is not a positive even integer, or <paramref name="element" /> is not a defined <see cref="DarkTextElement" /> value.</para>
+    /// </exception>
+    public static (int X, int Y, int Width, int Height) GetDarkTextRegion(int width, int height, DarkTextElement element)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ValidateDarkChartHeight(height);
+
+        // 行偏移为相对底区顶的固定常量；矩形不按帧宽裁剪，窄帧下越界的笔画由生成器跳过。
+        const int left = 8;
+        int bottomTop = GetDarkGradientTopHeight(height) + GetDarkBandedHeight(height);
+
+        return element switch
+        {
+            DarkTextElement.HighContrast1Px => (left, bottomTop + 8, GetDarkTextLineWidth(1), DarkGlyphHeight),
+            DarkTextElement.Grid            => (left, bottomTop + 24, 256, 16),
+            DarkTextElement.MidContrast1Px  => (left, bottomTop + 48, GetDarkTextLineWidth(1), DarkGlyphHeight),
+            DarkTextElement.HighContrast2Px => (left, bottomTop + 64, GetDarkTextLineWidth(2), DarkGlyphHeight * 2),
+            _                               => throw new ArgumentOutOfRangeException(nameof(element), element, "Undefined dark text element."),
+        };
+    }
+
+    /// <summary>
+    ///     <para>查询 5×7 点阵字模中指定字符在字形内坐标 <paramref name="glyphX" />、<paramref name="glyphY" /> 处是否为笔画像素。</para>
+    ///     <para>Reports whether the glyph cell coordinate (<paramref name="glyphX" />, <paramref name="glyphY" />) of the given character is a stroke pixel in the 5×7 dot-matrix font.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         字模为自行设计的最小像素点阵，只覆盖大写字母、数字、<c>+</c>、<c>-</c>、<c>.</c> 与空格，笔画均为 1 px；
+    ///         坐标原点在字形左上角，<paramref name="glyphX" /> 向右、<paramref name="glyphY" /> 向下。
+    ///         空格是全空字形，表外字符一律返回 <see langword="false" />。
+    ///     </para>
+    ///     <para>
+    ///         The glyphs are a self-designed minimal pixel font covering only uppercase letters, digits, <c>+</c>, <c>-</c>, <c>.</c>, and space,
+    ///         all drawn with 1 px strokes. The origin sits at the top-left of the glyph cell, with <paramref name="glyphX" /> increasing to the right
+    ///         and <paramref name="glyphY" /> downward. Space is a blank glyph, and characters outside the font always return <see langword="false" />.
+    ///     </para>
+    /// </remarks>
+    /// <param name="character">
+    ///     <para>待查询的字符。</para>
+    ///     <para>Character to query.</para>
+    /// </param>
+    /// <param name="glyphX">
+    ///     <para>字形内列索引，范围 <c>[0, 5)</c>。</para>
+    ///     <para>Column index inside the glyph cell, in the range <c>[0, 5)</c>.</para>
+    /// </param>
+    /// <param name="glyphY">
+    ///     <para>字形内行索引，范围 <c>[0, 7)</c>。</para>
+    ///     <para>Row index inside the glyph cell, in the range <c>[0, 7)</c>.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该位置为笔画像素时为 <see langword="true" />。</para>
+    ///     <para><see langword="true" /> when the position is a stroke pixel.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="glyphX" /> 不在 <c>[0, 5)</c> 或 <paramref name="glyphY" /> 不在 <c>[0, 7)</c> 范围内。</para>
+    ///     <para><paramref name="glyphX" /> is outside <c>[0, 5)</c> or <paramref name="glyphY" /> is outside <c>[0, 7)</c>.</para>
+    /// </exception>
+    public static bool GetDarkTextGlyphPixel(char character, int glyphX, int glyphY)
+    {
+        if ((uint)glyphX >= (uint)DarkGlyphWidth)
+            throw new ArgumentOutOfRangeException(nameof(glyphX), glyphX, "Glyph column must be in the range [0, 4].");
+
+        if ((uint)glyphY >= (uint)DarkGlyphHeight)
+            throw new ArgumentOutOfRangeException(nameof(glyphY), glyphY, "Glyph row must be in the range [0, 6].");
+
+        int glyphIndex = GetDarkTextGlyphIndex(character);
+        return glyphIndex >= 0 && (DarkTextGlyphTable[glyphIndex * DarkGlyphHeight + glyphY] >> glyphX & 1) != 0;
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         创建暗场渐变图的推荐帧描述符：<see cref="TransferFunction.Pq" /> 对应 BT.2020 色域与矩阵、Limited 范围，
+    ///         并携带母版峰值 10000 nits、MaxCLL 10000 nits、MaxFALL 400 nits 的 HDR 元数据；
+    ///         <see cref="TransferFunction.Srgb" /> 与 <see cref="TransferFunction.Bt1886" /> 对应 BT.709 色域与矩阵、Limited 范围，不携带 HDR 元数据。
+    ///     </para>
+    ///     <para>
+    ///         Creates the recommended frame descriptor for the dark gradient chart: <see cref="TransferFunction.Pq" /> selects BT.2020 primaries and matrix
+    ///         with limited range plus HDR metadata (a 10000-nit mastering peak, a 10000-nit MaxCLL, and a 400-nit MaxFALL);
+    ///         <see cref="TransferFunction.Srgb" /> and <see cref="TransferFunction.Bt1886" /> select BT.709 primaries and matrix with limited range and no HDR metadata.
+    ///     </para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         方法只构造描述符不做校验；默认 1280×720、SDR 模式，推荐传入 10-bit 格式（<see cref="PixelFormat.Yuv420P10Le" /> 或 <see cref="PixelFormat.P010" />）。
+    ///     </para>
+    ///     <para>
+    ///         The method only builds the descriptor without validating it; it defaults to 1280×720 in SDR mode, and a 10-bit format
+    ///         (<see cref="PixelFormat.Yuv420P10Le" /> or <see cref="PixelFormat.P010" />) is recommended.
+    ///     </para>
+    /// </remarks>
+    /// <param name="pixelFormat">
+    ///     <para>帧的像素格式。</para>
+    ///     <para>Pixel format of the frame.</para>
+    /// </param>
+    /// <param name="transfer">
+    ///     <para>帧内容的传输函数，默认 <see cref="TransferFunction.Srgb" />；同时决定描述符的色域、矩阵与 HDR 元数据。</para>
+    ///     <para>Transfer function of the frame content, <see cref="TransferFunction.Srgb" /> by default; it also determines the descriptor's primaries, matrix, and HDR metadata.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>帧宽度（像素），默认 1280。</para>
+    ///     <para>Frame width in pixels, 1280 by default.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>帧高度（像素），默认 720。</para>
+    ///     <para>Frame height in pixels, 720 by default.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>与 <see cref="GenerateDarkGradientChart" /> 内容自洽的帧描述符。</para>
+    ///     <para>A frame descriptor consistent with the content produced by <see cref="GenerateDarkGradientChart" />.</para>
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="transfer" /> 不是 <see cref="TransferFunction.Srgb" />、<see cref="TransferFunction.Bt1886" /> 或 <see cref="TransferFunction.Pq" />。</para>
+    ///     <para><paramref name="transfer" /> is neither <see cref="TransferFunction.Srgb" />, <see cref="TransferFunction.Bt1886" />, nor <see cref="TransferFunction.Pq" />.</para>
+    /// </exception>
+    public static VideoFrameDescriptor CreateDarkGradientChartDescriptor(
+        PixelFormat pixelFormat, TransferFunction transfer = TransferFunction.Srgb, int width = 1280, int height = 720) => transfer switch
+    {
+        TransferFunction.Pq => new VideoFrameDescriptor(width, height, pixelFormat, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited,
+                                                         new HdrMetadata(10000f, 0f, 10000f, 400f)),
+        TransferFunction.Srgb or TransferFunction.Bt1886 => new VideoFrameDescriptor(width, height, pixelFormat, ColorMatrix.Bt709, ColorPrimaries.Bt709, transfer, ColorRange.Limited),
+        _ => throw new ArgumentOutOfRangeException(nameof(transfer), transfer, "Dark gradient chart supports Srgb, Bt1886 or Pq transfer."),
+    };
+
+    /// <summary>
+    ///     <para>
+    ///         在调用方提供的平面缓冲区中生成暗场渐变与细线文字 YUV 测试帧（零堆分配）：
+    ///         顶区为水平暗场渐变，中区为 64 条对称粗量化阶梯，底区为暗底上的三组点阵文字与一幅细网格。
+    ///     </para>
+    ///     <para>
+    ///         Generates a dark gradient and fine-line text YUV test frame into caller-provided plane buffers without heap allocations:
+    ///         a horizontal dark gradient on top, a symmetric 64-bar coarse staircase in the middle, and three dot-matrix text lines plus a fine grid on a dark background at the bottom.
+    ///     </para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         帧自上而下分为三个分区。顶区占 <see cref="GetDarkGradientTopHeight" /> 行，是从最左列 <c>0</c> 线性递增到最右列
+    ///         <see cref="DarkGradientMaxValue" /> 的水平中性灰渐变，列真值由 <see cref="GetDarkGradientTopValue" /> 给出；
+    ///         中区占 <see cref="GetDarkBandedHeight" /> 行，是 <see cref="DarkBandedStepCount" /> 个等宽竖条组成的对称阶梯，条真值由
+    ///         <see cref="GetDarkBandedStepValue" /> 给出，对应的理想无色带斜坡见 <see cref="GetDarkBandedIdealValue" />。
+    ///     </para>
+    ///     <para>
+    ///         The frame is split top to bottom into three regions. The top region spans <see cref="GetDarkGradientTopHeight" /> rows and holds a horizontal
+    ///         neutral gray gradient rising linearly from <c>0</c> at the leftmost column to <see cref="DarkGradientMaxValue" /> at the rightmost column,
+    ///         with the per-column truth given by <see cref="GetDarkGradientTopValue" />. The middle region spans <see cref="GetDarkBandedHeight" /> rows and
+    ///         holds a symmetric staircase of <see cref="DarkBandedStepCount" /> equal-width bars whose truth is given by <see cref="GetDarkBandedStepValue" />,
+    ///         while <see cref="GetDarkBandedIdealValue" /> gives the matching ideal band-free ramp.
+    ///     </para>
+    ///     <para>
+    ///         其余行为底区：在 <see cref="DarkTextBackgroundValue" /> 的暗底上自左起 <c>8</c> 像素处依次绘制高对比 1 px 文字、256×16 的 1 px 细网格、
+    ///         中等对比 1 px 文字与高对比 2 px 文字，各元素的名义矩形与笔画真值由 <see cref="GetDarkTextRegion" /> 与
+    ///         <see cref="GetDarkTextStrokeValue" /> 给出，超出画幅右边界的笔画直接丢弃。全部像素的色度为中性。
+    ///     </para>
+    ///     <para>
+    ///         The remaining rows form the bottom region: a high-contrast 1 px text line, a 256×16 grid of 1 px lines, a medium-contrast 1 px text line,
+    ///         and a high-contrast 2 px text line are drawn starting 8 pixels from the left edge on a <see cref="DarkTextBackgroundValue" /> dark background,
+    ///         with <see cref="GetDarkTextRegion" /> and <see cref="GetDarkTextStrokeValue" /> giving each element's nominal rectangle and stroke truth;
+    ///         strokes beyond the right frame edge are dropped. Chroma is neutral for every pixel.
+    ///     </para>
+    ///     <para>
+    ///         所有数值都是非线性编码域的 R'G'B' 值，直接按 <paramref name="descriptor" /> 的色彩矩阵、量化范围与位深编码为 Y'CbCr，不经过任何 OETF。
+    ///         描述符声明 <see cref="TransferFunction.Pq" /> 时取 PQ 模式数值，其余已定义传输函数取 SDR 模式数值；内容只对
+    ///         <see cref="TransferFunction.Srgb" />、<see cref="TransferFunction.Bt1886" />（SDR 内容）或 <see cref="TransferFunction.Pq" />（HDR 内容）自洽，
+    ///         推荐直接使用 <see cref="CreateDarkGradientChartDescriptor" />。
+    ///     </para>
+    ///     <para>
+    ///         Every value is an R'G'B' value in the non-linear code domain, encoded to Y'CbCr directly with the color matrix, quantized range, and bit depth of
+    ///         <paramref name="descriptor" /> without passing through any OETF. A descriptor declaring <see cref="TransferFunction.Pq" /> selects the PQ-mode
+    ///         values and every other defined transfer function selects the SDR-mode values; the content is only self-consistent with
+    ///         <see cref="TransferFunction.Srgb" />, <see cref="TransferFunction.Bt1886" /> (SDR content), or <see cref="TransferFunction.Pq" /> (HDR content),
+    ///         and <see cref="CreateDarkGradientChartDescriptor" /> is the recommended shortcut.
+    ///     </para>
+    ///     <para>
+    ///         帧宽度必须不小于 <see cref="DarkGradientChartMinWidth" /> 像素（64 个竖条每个至少占 1 列），高度必须是不小于
+    ///         <see cref="DarkGradientChartMinHeight" /> 的偶数（底区至少 80 行，完整容纳最靠下的 2 px 文字）。
+    ///         不满足时拒绝生成，不会静默丢弃任何竖条或文字行。
+    ///     </para>
+    ///     <para>
+    ///         The frame width must be at least <see cref="DarkGradientChartMinWidth" /> pixels (each of the 64 bars occupies at least one column) and the height
+    ///         an even number of at least <see cref="DarkGradientChartMinHeight" /> pixels (the bottom region then holds at least 80 rows and fully contains the
+    ///         lowest 2 px text line). Smaller frames are rejected, and no bar or text line is ever dropped silently.
+    ///     </para>
+    /// </remarks>
+    /// <param name="descriptor">
+    ///     <para>目标帧尺寸、像素格式、色彩矩阵与范围描述。</para>
+    ///     <para>Target frame dimensions, pixel format, color matrix, and color range descriptor.</para>
+    /// </param>
+    /// <param name="plane0">
+    ///     <para>平面 0（亮度 Y）输出缓冲区。</para>
+    ///     <para>Plane 0 (luma Y) destination buffer.</para>
+    /// </param>
+    /// <param name="stride0">
+    ///     <para>平面 0 的行步长（字节），允许大于有效行宽；行尾对齐填充字节不会被修改。</para>
+    ///     <para>Plane 0 row stride in bytes; may exceed active row bytes without modifying trailing padding bytes.</para>
+    /// </param>
+    /// <param name="plane1">
+    ///     <para>平面 1（U 平面或交错 UV 平面）输出缓冲区。</para>
+    ///     <para>Plane 1 (U plane or interleaved UV plane) destination buffer.</para>
+    /// </param>
+    /// <param name="stride1">
+    ///     <para>平面 1 的行步长（字节），行尾对齐填充字节不会被修改。</para>
+    ///     <para>Plane 1 row stride in bytes; trailing padding bytes are never modified.</para>
+    /// </param>
+    /// <param name="plane2">
+    ///     <para>平面 2（V 平面）输出缓冲区；2 平面格式可保持默认值。</para>
+    ///     <para>Plane 2 (V plane) destination buffer; may remain default for two-plane formats.</para>
+    /// </param>
+    /// <param name="stride2">
+    ///     <para>平面 2 的行步长（字节）；2 平面格式可保持为 0。</para>
+    ///     <para>Plane 2 row stride in bytes; may remain 0 for two-plane formats.</para>
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para>
+    ///         帧描述符无效，任一有效平面的行步长小于其有效行字节数，或帧宽度小于 <see cref="DarkGradientChartMinWidth" />、
+    ///         高度小于 <see cref="DarkGradientChartMinHeight" /> 或为奇数。
+    ///     </para>
+    ///     <para>
+    ///         The descriptor is invalid, any active plane stride is smaller than its active row byte count, or the frame width is below
+    ///         <see cref="DarkGradientChartMinWidth" />, or the height is below <see cref="DarkGradientChartMinHeight" /> or odd.
+    ///     </para>
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    ///     <para>任一有效平面的目标缓冲区容量不足。</para>
+    ///     <para>Any active plane destination buffer is too small.</para>
+    /// </exception>
+    public static void GenerateDarkGradientChart(
+        VideoFrameDescriptor descriptor,
+        Span<byte> plane0, int stride0,
+        Span<byte> plane1, int stride1,
+        Span<byte> plane2 = default, int stride2 = 0)
+    {
+        ValidatePlaneBuffers(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
+        ValidateDarkGradientChartSize(descriptor.Width, descriptor.Height);
+
+        int  width     = descriptor.Width;
+        int  height    = descriptor.Height;
+        int  topHeight = GetDarkGradientTopHeight(height);
+        int  bottomTop = topHeight + GetDarkBandedHeight(height);
+        bool is10Bit   = descriptor.BitDepth == 10;
+        int  rowBytes0 = descriptor.GetPlaneRowBytes(0);
+
+        // 顶区与中区每列的亮度只取决于列号，底区只用到背景与四种笔画：全部 Y 码值在进入像素循环前一次算好，循环内只查表。
+        Span<ushort> topColumnY    = stackalloc ushort[width];
+        Span<ushort> bandedColumnY = stackalloc ushort[width];
+        Span<ushort> strokeY       = stackalloc ushort[DarkTextElementCount];
+
+        for (int x = 0; x < width; x++)
+        {
+            topColumnY[x] = EncodeNonLinearGray(descriptor, GetDarkGradientTopValue(x, width, descriptor.TransferFunction)).YStorage;
+            bandedColumnY[x] = EncodeNonLinearGray(descriptor,
+                GetDarkBandedStepValue(GetDarkBandedBarIndex(x, width), descriptor.TransferFunction)).YStorage;
+        }
+
+        (ushort backgroundY, ushort neutralCb, ushort neutralCr) = EncodeNonLinearGray(descriptor, DarkTextBackgroundValue);
+
+        for (int i = 0; i < DarkTextElementCount; i++)
+            strokeY[i] = EncodeNonLinearGray(descriptor, GetDarkTextStrokeValue((DarkTextElement)i)).YStorage;
+
+        // 顶区与中区：整行照搬列码值表。
+        for (int y = 0; y < bottomTop; y++)
+        {
+            Span<byte>           row   = plane0.Slice(y * stride0, rowBytes0);
+            ReadOnlySpan<ushort> table = y < topHeight ? topColumnY : bandedColumnY;
+
+            for (int x = 0; x < width; x++) WriteLumaSample(row, x, table[x], is10Bit);
+        }
+
+        // 底区：先铺满暗底，再逐个元素把落在画幅内的笔画像素覆盖上去；伸出右边界的笔画自然不会被写到。
+        for (int y = bottomTop; y < height; y++)
+        {
+            Span<byte> row = plane0.Slice(y * stride0, rowBytes0);
+
+            for (int x = 0; x < width; x++) WriteLumaSample(row, x, backgroundY, is10Bit);
+        }
+
+        for (int i = 0; i < DarkTextElementCount; i++)
+        {
+            DarkTextElement element = (DarkTextElement)i;
+            (int regionX, int regionY, int regionWidth, int regionHeight) = GetDarkTextRegion(width, height, element);
+            int regionRight  = Math.Min(regionX + regionWidth, width);
+            int regionBottom = Math.Min(regionY + regionHeight, height);
+
+            for (int y = regionY; y < regionBottom; y++)
+            {
+                Span<byte> row = plane0.Slice(y * stride0, rowBytes0);
+
+                for (int x = regionX; x < regionRight; x++)
+                    if (IsDarkTextPixel(element, x - regionX, y - regionY)) WriteLumaSample(row, x, strokeY[i], is10Bit);
+            }
+        }
+
+        FillConstantChroma(descriptor, plane1, stride1, plane2, stride2, neutralCb, neutralCr);
+    }
+
     // 14 阶亮度真值表。以静态只读数组存放并经属性返回只读视图：集合表达式直接返回 Span 依赖 JIT 展开
     // RuntimeHelpers.CreateSpan，Debug 构建下不会被展开，每次访问都有堆分配；数组形式在任何构建下访问都零分配。
     private static readonly float[] PqStepLuminanceTable =
@@ -1229,6 +1897,101 @@ public static class SyntheticTestBench
     private static readonly float[] HlgStepSceneLinearTable =
     [
         0f, 0.02f, 0.05f, 0.1f, 0.2f, 0.35f, 0.5f, 0.7f, 0.85f, 1f,
+    ];
+
+    // 底区三组文字共用的字符串，只含字模表覆盖的字符。
+    private const string DarkTextLine = "BANNED.VIDEO 10-BIT DEBAND + BLUE-NOISE DITHER 0123456789";
+
+    // 字模单元为 5 列 × 7 行；DarkTextElement 的元素个数为 4。
+    private const int DarkGlyphWidth       = 5;
+    private const int DarkGlyphHeight      = 7;
+    private const int DarkTextElementCount = 4;
+
+    // 自行设计的最小 5×7 像素点阵字模（不取自任何字体文件或现成字模表），仅用 1 px 的横、竖、斜笔画表达字形。
+    // 每字形 7 字节、自上而下每行 1 字节，字节内 bit0..bit4 对应自左至右 5 列；
+    // 依次为空格、'+'、'-'、'.'、'0'..'9'、'A'..'Z' 共 40 个字形 280 字节。
+    private static readonly byte[] DarkTextGlyphTable =
+    [
+        // ' '（全空字形）
+        0, 0, 0, 0, 0, 0, 0,
+        // '+'
+        0, 4, 4, 31, 4, 4, 0,
+        // '-'
+        0, 0, 0, 14, 0, 0, 0,
+        // '.'
+        0, 0, 0, 0, 0, 4, 4,
+        // '0'
+        14, 17, 25, 21, 19, 17, 14,
+        // '1'
+        4, 6, 4, 4, 4, 4, 14,
+        // '2'
+        14, 17, 16, 8, 4, 2, 31,
+        // '3'
+        15, 16, 16, 14, 16, 16, 15,
+        // '4'
+        8, 12, 10, 9, 31, 8, 8,
+        // '5'
+        31, 1, 1, 15, 16, 16, 15,
+        // '6'
+        14, 17, 1, 15, 17, 17, 14,
+        // '7'
+        31, 16, 8, 4, 4, 4, 4,
+        // '8'
+        14, 17, 17, 14, 17, 17, 14,
+        // '9'
+        14, 17, 17, 30, 16, 16, 14,
+        // 'A'
+        14, 17, 17, 31, 17, 17, 17,
+        // 'B'
+        15, 17, 17, 15, 17, 17, 15,
+        // 'C'
+        14, 17, 1, 1, 1, 17, 14,
+        // 'D'
+        15, 17, 17, 17, 17, 17, 15,
+        // 'E'
+        31, 1, 1, 15, 1, 1, 31,
+        // 'F'
+        31, 1, 1, 15, 1, 1, 1,
+        // 'G'
+        14, 17, 1, 29, 17, 17, 14,
+        // 'H'
+        17, 17, 17, 31, 17, 17, 17,
+        // 'I'
+        31, 4, 4, 4, 4, 4, 31,
+        // 'J'
+        28, 8, 8, 8, 8, 9, 6,
+        // 'K'
+        17, 9, 5, 3, 5, 9, 17,
+        // 'L'
+        1, 1, 1, 1, 1, 1, 31,
+        // 'M'
+        17, 27, 21, 17, 17, 17, 17,
+        // 'N'
+        17, 19, 21, 25, 17, 17, 17,
+        // 'O'
+        14, 17, 17, 17, 17, 17, 14,
+        // 'P'
+        15, 17, 17, 15, 1, 1, 1,
+        // 'Q'
+        14, 17, 17, 17, 21, 9, 22,
+        // 'R'
+        15, 17, 17, 15, 5, 9, 17,
+        // 'S'
+        14, 17, 1, 14, 16, 17, 14,
+        // 'T'
+        31, 4, 4, 4, 4, 4, 4,
+        // 'U'
+        17, 17, 17, 17, 17, 17, 14,
+        // 'V'
+        17, 17, 17, 17, 17, 10, 4,
+        // 'W'
+        17, 17, 17, 21, 21, 27, 17,
+        // 'X'
+        17, 17, 10, 4, 10, 17, 17,
+        // 'Y'
+        17, 17, 10, 4, 4, 4, 4,
+        // 'Z'
+        31, 16, 8, 4, 2, 1, 31,
     ];
 
     // 把"顶区 75% + 底区 25%、各自等宽竖条"的图案写入 4:2:0 平面。top*/bottom* 为各竖条的码值表：
@@ -1458,6 +2221,97 @@ public static class SyntheticTestBench
             for (int cx = 0; cx < chromaWidth; cx++)
                 WriteChromaSample(descriptor.PixelFormat, row1, row2, cx, cbCode, crCode);
         }
+    }
+
+    // 把单个 Y 存储码值写入亮度行：10-bit 为 2 字节小端，8-bit 为 1 字节。
+    private static void WriteLumaSample(Span<byte> row, int x, ushort sample, bool is10Bit)
+    {
+        if (is10Bit)
+            BinaryPrimitives.WriteUInt16LittleEndian(row.Slice(x * 2, 2), sample);
+        else
+            row[x] = (byte)sample;
+    }
+
+    // 三通道相等的非线性 R'G'B' 的 Y'CbCr 编码；暗场图的全部数值都是中性灰。
+    private static (ushort YStorage, ushort Cb, ushort Cr) EncodeNonLinearGray(VideoFrameDescriptor descriptor, float value) =>
+        EncodeNonLinearRgb(descriptor, new Vector3(value, value, value));
+
+    // 暗场图的最小尺寸契约：宽度不小于 64 保证中区 64 个竖条每个至少占 1 列；高度为不小于 320 的偶数时顶区与中区各约占 40% 与 35%，
+    // 底区至少 80 行，足以容纳最靠下的 2 px 文字（相对底区顶偏移 64、高 14）。不满足时拒绝生成，不会静默裁掉任何竖条或文字行。
+    private static void ValidateDarkGradientChartSize(int width, int height)
+    {
+        if (width < DarkGradientChartMinWidth)
+            throw new ArgumentOutOfRangeException("descriptor.Width", width,
+                $"The dark gradient chart requires a frame width of at least {DarkGradientChartMinWidth} pixels so that every banded bar occupies at least one column.");
+
+        if ((height & 1) != 0 || height < DarkGradientChartMinHeight)
+            throw new ArgumentOutOfRangeException("descriptor.Height", height,
+                $"The dark gradient chart requires an even frame height of at least {DarkGradientChartMinHeight} pixels so that every fine-line element fits in the bottom region.");
+    }
+
+    // 暗场图分区公式的前提：高度为正偶数。
+    private static void ValidateDarkChartHeight(int height)
+    {
+        if (height <= 0 || (height & 1) != 0)
+            throw new ArgumentOutOfRangeException(nameof(height), height, "Height must be a positive even integer.");
+    }
+
+    // 暗场图的传输函数只在 PQ 与 SDR 两套数值之间做选择，未定义的枚举值没有对应数值。
+    private static void ValidateDarkChartTransfer(TransferFunction transfer)
+    {
+        if (transfer is not (TransferFunction.Srgb or TransferFunction.Bt1886 or TransferFunction.Pq or TransferFunction.Hlg))
+            throw new ArgumentOutOfRangeException(nameof(transfer), transfer, "Undefined transfer function.");
+    }
+
+    // 中区相邻竖条的阶跃：SDR 模式固定为 2/255；PQ 模式把 PQ 暗场区间上端均分为 32 阶，索引 31 与 32 的两条最高。
+    private static float GetDarkBandedStep(TransferFunction transfer) =>
+        transfer == TransferFunction.Pq ? DarkGradientHdrMaxValue / 32f : DarkBandedStepHeight;
+
+    // 一行文字的名义像素宽度：字符数 × 5 × scale + (字符数 − 1) × scale，字符间隔等于笔画宽度 scale。
+    private static int GetDarkTextLineWidth(int scale) => DarkTextLine.Length * (DarkGlyphWidth + 1) * scale - scale;
+
+    // 字符到字模表字形序号的映射（按 ASCII 升序：空格、'+'、'-'、'.'、数字、大写字母）；表外字符返回 -1。
+    private static int GetDarkTextGlyphIndex(char character) => character switch
+    {
+        ' '               => 0,
+        '+'               => 1,
+        '-'               => 2,
+        '.'               => 3,
+        >= '0' and <= '9' => 4 + (character - '0'),
+        >= 'A' and <= 'Z' => 14 + (character - 'A'),
+        _                 => -1,
+    };
+
+    // 细线元素内部坐标 (localX, localY)（相对元素矩形左上角）是否为笔画像素。
+    private static bool IsDarkTextPixel(DarkTextElement element, int localX, int localY)
+    {
+        switch (element)
+        {
+            case DarkTextElement.Grid:
+                // 垂直线与水平线间隔 4 px（含矩形左边与上边），另有一族间隔 16 px、自左上向右下的 45° 斜线。
+                return (localX & 3) == 0 || (localY & 3) == 0 || ((localX - localY) & 15) == 0;
+
+            case DarkTextElement.HighContrast1Px:
+            case DarkTextElement.MidContrast1Px:
+                return IsDarkTextGlyphPixel(localX, localY, 1);
+
+            case DarkTextElement.HighContrast2Px:
+                return IsDarkTextGlyphPixel(localX, localY, 2);
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(element), element, "Undefined dark text element.");
+        }
+    }
+
+    // 文字元素内部坐标的笔画判定：每个字模像素放大为 scale × scale，字符间隔等于 scale；超出最后一个字符的列不是笔画。
+    private static bool IsDarkTextGlyphPixel(int localX, int localY, int scale)
+    {
+        int pitch       = (DarkGlyphWidth + 1) * scale;
+        int charIndex   = localX / pitch;
+        int glyphColumn = localX % pitch / scale;
+
+        return charIndex < DarkTextLine.Length && glyphColumn < DarkGlyphWidth &&
+               GetDarkTextGlyphPixel(DarkTextLine[charIndex], glyphColumn, localY / scale);
     }
 
     private static void ValidateSize(int width, int height)
