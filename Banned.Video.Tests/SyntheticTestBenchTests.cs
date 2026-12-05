@@ -15,6 +15,15 @@ public sealed class SyntheticTestBenchTests
 {
     private const float Tolerance = 1e-6f;
 
+    // 暗场渐变图真值函数的 float 舍入级容差，以及"条中心处理想斜坡等于条值"的容差。
+    private const float DarkTruthTolerance  = 1e-7f;
+    private const float DarkCenterTolerance = 1e-6f;
+
+    // 暗场渐变图底区文字行与 5×7 字模单元的文档布局常量，供按文档重建笔画图案使用。
+    private const string DarkTextLine   = "BANNED.VIDEO 10-BIT DEBAND + BLUE-NOISE DITHER 0123456789";
+    private const int    DarkGlyphWidth  = 5;
+    private const int    DarkGlyphHeight = 7;
+
     /// <summary>
     ///     <para>验证 Pass 1 四个象限的固定线性颜色。</para>
     ///     <para>Verifies the fixed linear colors of the four Pass 1 quadrants.</para>
@@ -1404,6 +1413,1177 @@ public sealed class SyntheticTestBenchTests
         Assert.That(pq.HdrMetadata.MaxContentLightLevel, Is.EqualTo(10000f));
         Assert.That(pq.HdrMetadata.MaxFrameAverageLightLevel, Is.EqualTo(expectedMaxFall).Within(0.001f));
         Assert.That(pq.HdrMetadata.MaxFrameAverageLightLevel, Is.LessThanOrEqualTo(pq.HdrMetadata.MaxContentLightLevel));
+    }
+
+    /// <summary>
+    ///     <para>验证暗场渐变图的 9 个公开常量与 <see cref="SyntheticTestBench.DarkTextElement" /> 的 4 个枚举值等于设计文档规定的数值。</para>
+    ///     <para>Verifies the 9 public constants of the dark gradient chart and the 4 values of <see cref="SyntheticTestBench.DarkTextElement" /> equal the numbers specified by the design document.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkChartConstantsMatchDocumentedValues()
+    {
+        Assert.That(SyntheticTestBench.DarkGradientMaxValue, Is.EqualTo(32f / 255f));
+        Assert.That(SyntheticTestBench.DarkGradientHdrMaxValue, Is.EqualTo(0.25f));
+        Assert.That(SyntheticTestBench.DarkBandedStepCount, Is.EqualTo(64));
+        Assert.That(SyntheticTestBench.DarkBandedStepHeight, Is.EqualTo(2f / 255f));
+        Assert.That(SyntheticTestBench.DarkTextBackgroundValue, Is.EqualTo(12f / 255f));
+        Assert.That(SyntheticTestBench.DarkTextMidContrastValue, Is.EqualTo(48f / 255f));
+        Assert.That(SyntheticTestBench.DarkTextHighContrastValue, Is.EqualTo(220f / 255f));
+        Assert.That(SyntheticTestBench.DarkGradientChartMinWidth, Is.EqualTo(64));
+        Assert.That(SyntheticTestBench.DarkGradientChartMinHeight, Is.EqualTo(320));
+
+        Assert.That((int)SyntheticTestBench.DarkTextElement.HighContrast1Px, Is.Zero);
+        Assert.That((int)SyntheticTestBench.DarkTextElement.Grid, Is.EqualTo(1));
+        Assert.That((int)SyntheticTestBench.DarkTextElement.MidContrast1Px, Is.EqualTo(2));
+        Assert.That((int)SyntheticTestBench.DarkTextElement.HighContrast2Px, Is.EqualTo(3));
+    }
+
+    /// <summary>
+    ///     <para>验证暗场渐变图顶区与中区的行数：结果为偶数、不超过高度的 40% / 35%、不小于该比例减去 2 像素，并与独立整数算式（按 2/5 与 7/20 缩放后向下取整再向下取偶）逐个相等；底区至少 80 行，720 高时顶区 288 行、中区 252 行。</para>
+    ///     <para>Verifies the row counts of the top and middle regions of the dark gradient chart: they are even, do not exceed 40% / 35% of the height, are not below that ratio minus 2 pixels, and equal an independent integer formula (scale by 2/5 and 7/20, truncate, then round down to even); the bottom region holds at least 80 rows, and at height 720 the top spans 288 rows and the middle 252.</para>
+    /// </summary>
+    /// <param name="height">
+    ///     <para>待测的正偶数帧高度。</para>
+    ///     <para>Positive even frame height under test.</para>
+    /// </param>
+    [TestCase(320)]
+    [TestCase(322)]
+    [TestCase(400)]
+    [TestCase(542)]
+    [TestCase(720)]
+    [TestCase(1080)]
+    [TestCase(2160)]
+    public void SyntheticTestBench_DarkChartRegionHeightsAreEvenAndFollowTheDocumentedRatios(int height)
+    {
+        int top    = SyntheticTestBench.GetDarkGradientTopHeight(height);
+        int banded = SyntheticTestBench.GetDarkBandedHeight(height);
+
+        // 独立参考：按 2/5 与 7/20 缩放后向下取整，再向下取偶；与实现的 40/100、35/100 写法互为独立算式。
+        int expectedTop    = height * 2 / 5 / 2 * 2;
+        int expectedBanded = height * 7 / 20 / 2 * 2;
+
+        // 比例上下界用整数先乘后除，避免 0.35 × 720 = 251.9999… 一类的 double 舍入把恰好等于 35% 的结果判成越界。
+        double topRatioLimit    = height * 40 / 100.0;
+        double bandedRatioLimit = height * 35 / 100.0;
+
+        Assert.That(top, Is.EqualTo(expectedTop), $"top region height at H = {height}");
+        Assert.That(banded, Is.EqualTo(expectedBanded), $"middle region height at H = {height}");
+        Assert.That(top & 1, Is.Zero, $"top region height at H = {height} must be even, got {top}");
+        Assert.That(banded & 1, Is.Zero, $"middle region height at H = {height} must be even, got {banded}");
+        Assert.That(top, Is.LessThanOrEqualTo(topRatioLimit), $"top region height at H = {height} must not exceed 40%, got {top}");
+        Assert.That(top, Is.GreaterThanOrEqualTo(topRatioLimit - 2), $"top region ratio at H = {height} must be at least 0.4 − 2/H, got {top}");
+        Assert.That(banded, Is.LessThanOrEqualTo(bandedRatioLimit), $"middle region height at H = {height} must not exceed 35%, got {banded}");
+        Assert.That(banded, Is.GreaterThanOrEqualTo(bandedRatioLimit - 2), $"middle region ratio at H = {height} must be at least 0.35 − 2/H, got {banded}");
+        Assert.That(height - top - banded, Is.GreaterThanOrEqualTo(80), $"bottom region rows at H = {height}");
+
+        if (height != 720) return;
+        Assert.That((top, banded), Is.EqualTo((288, 252)), "region heights at the recommended 720");
+    }
+
+    /// <summary>
+    ///     <para>验证暗场渐变图的分区行数查询拒绝非正或奇数的帧高度。</para>
+    ///     <para>Verifies the region-row queries of the dark gradient chart reject non-positive or odd frame heights.</para>
+    /// </summary>
+    /// <param name="height">
+    ///     <para>待测的非法帧高度。</para>
+    ///     <para>Invalid frame height under test.</para>
+    /// </param>
+    [TestCase(0)]
+    [TestCase(-2)]
+    [TestCase(1)]
+    [TestCase(319)]
+    [TestCase(721)]
+    public void SyntheticTestBench_DarkChartRegionHeightsRejectNonPositiveOrOddHeights(int height)
+    {
+        Assert.That(() => SyntheticTestBench.GetDarkGradientTopHeight(height), Throws.TypeOf<ArgumentOutOfRangeException>(), $"GetDarkGradientTopHeight({height})");
+        Assert.That(() => SyntheticTestBench.GetDarkBandedHeight(height), Throws.TypeOf<ArgumentOutOfRangeException>(), $"GetDarkBandedHeight({height})");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GetDarkBandedBarIndex(int, int)" /> 在宽 1280 下把画幅分成 64 条各恰 20 列的竖条：每个竖条索引恰覆盖 20 列，条边界列 20k − 1 属于第 k − 1 条、列 20k 属于第 k 条。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GetDarkBandedBarIndex(int, int)" /> splits width 1280 into 64 bars of exactly 20 columns: every bar index owns exactly 20 columns, and at a bar boundary column 20k − 1 belongs to bar k − 1 while column 20k belongs to bar k.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkBandedBarIndexSplitsTheRecommendedWidthIntoTwentyPixelBars()
+    {
+        const int width = 1280;
+
+        int[] counts            = new int[SyntheticTestBench.DarkBandedStepCount];
+        int   unexpectedColumns = 0;
+        int   firstUnexpected   = -1;
+        for (int x = 0; x < width; x++)
+        {
+            int bar = SyntheticTestBench.GetDarkBandedBarIndex(x, width);
+            counts[bar]++;
+
+            // 独立推导：宽 1280 时第 k 条占列 [20k, 20k + 20)，即条索引等于 x / 20。
+            if (bar == x / 20) continue;
+            if (firstUnexpected < 0) firstUnexpected = x;
+            unexpectedColumns++;
+        }
+
+        Assert.That(unexpectedColumns, Is.Zero, $"columns whose bar index differs from x / 20: {unexpectedColumns}, first at x = {firstUnexpected}");
+        Assert.That(counts, Is.All.EqualTo(20), "each of the 64 bars must span exactly 20 columns at width 1280");
+
+        int boundaryErrors = 0;
+        for (int bar = 1; bar < SyntheticTestBench.DarkBandedStepCount; bar++)
+        {
+            if (SyntheticTestBench.GetDarkBandedBarIndex(bar * 20 - 1, width) != bar - 1) boundaryErrors++;
+            if (SyntheticTestBench.GetDarkBandedBarIndex(bar * 20, width) != bar) boundaryErrors++;
+        }
+
+        Assert.That(boundaryErrors, Is.Zero, $"bar boundary columns assigned to the wrong bar: {boundaryErrors}");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GetDarkBandedBarIndex(int, int)" /> 在条数不能整除宽度的 66 宽下仍让索引 0..63 全部出现，且逐列单调不减、每次最多前进 1。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GetDarkBandedBarIndex(int, int)" /> still covers every index 0..63 at width 66, where the bar count does not divide the width, advancing monotonically by at most one index per column.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkBandedBarIndexCoversEveryBarWhenWidthIsNotAMultipleOfSixtyFour()
+    {
+        const int width = 66;
+
+        bool[] seen          = new bool[SyntheticTestBench.DarkBandedStepCount];
+        int    outOfRange    = 0;
+        int    nonMonotonic  = 0;
+        int    previous      = 0;
+        for (int x = 0; x < width; x++)
+        {
+            int bar = SyntheticTestBench.GetDarkBandedBarIndex(x, width);
+            if ((uint)bar >= (uint)seen.Length)
+            {
+                outOfRange++;
+                continue;
+            }
+
+            seen[bar] = true;
+            if (x > 0 && (bar < previous || bar > previous + 1)) nonMonotonic++;
+            previous = bar;
+        }
+
+        Assert.That(outOfRange, Is.Zero, $"bar indices outside 0..63 at width 66: {outOfRange}");
+        Assert.That(seen, Is.All.True, "at width 66 every bar index 0..63 must own at least one column");
+        Assert.That(nonMonotonic, Is.Zero, $"columns where the bar index goes backwards or jumps by more than 1: {nonMonotonic}");
+    }
+
+    /// <summary>
+    ///     <para>验证暗场渐变图的三个按列查询（条索引、顶区真值、理想斜坡）对越界的列索引或非正的宽度抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Verifies the three per-column queries of the dark gradient chart (bar index, top-region truth, ideal ramp) throw an <see cref="ArgumentOutOfRangeException" /> for an out-of-range column or a non-positive width.</para>
+    /// </summary>
+    /// <param name="x">
+    ///     <para>待测的列索引。</para>
+    ///     <para>Column index under test.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>待测的图案宽度。</para>
+    ///     <para>Pattern width under test.</para>
+    /// </param>
+    [TestCase(-1, 1280)]
+    [TestCase(1280, 1280)]
+    [TestCase(64, 64)]
+    [TestCase(0, 0)]
+    [TestCase(0, -1280)]
+    public void SyntheticTestBench_DarkChartColumnQueriesRejectOutOfRangeColumnsAndWidths(int x, int width)
+    {
+        Assert.That(() => SyntheticTestBench.GetDarkBandedBarIndex(x, width), Throws.TypeOf<ArgumentOutOfRangeException>(), $"GetDarkBandedBarIndex({x}, {width})");
+        Assert.That(() => SyntheticTestBench.GetDarkGradientTopValue(x, width, TransferFunction.Srgb), Throws.TypeOf<ArgumentOutOfRangeException>(), $"GetDarkGradientTopValue({x}, {width})");
+        Assert.That(() => SyntheticTestBench.GetDarkBandedIdealValue(x, width, TransferFunction.Srgb), Throws.TypeOf<ArgumentOutOfRangeException>(), $"GetDarkBandedIdealValue({x}, {width})");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GetDarkGradientTopValue(int, int, TransferFunction)" /> 是从最左列 0 线性递增到最右列峰值的斜坡：最左列恰为 0，最右列等于峰值，逐列与 <c>peak × x / (W − 1)</c> 一致且单调不减，奇数宽度的正中列为半幅。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GetDarkGradientTopValue(int, int, TransferFunction)" /> is a linear ramp from exactly 0 at the leftmost column to the peak at the rightmost column: every column matches <c>peak × x / (W − 1)</c>, the ramp never decreases, and the middle column of an odd width is half the peak.</para>
+    /// </summary>
+    /// <param name="transfer">
+    ///     <para>选择 SDR 或 PQ 数值模式的传输函数。</para>
+    ///     <para>Transfer function selecting the SDR or PQ numeric mode.</para>
+    /// </param>
+    /// <param name="peak">
+    ///     <para>最右列应有的峰值。</para>
+    ///     <para>Peak value expected at the rightmost column.</para>
+    /// </param>
+    [TestCase(TransferFunction.Srgb, 32f / 255f)]
+    [TestCase(TransferFunction.Bt1886, 32f / 255f)]
+    [TestCase(TransferFunction.Pq, 0.25f)]
+    public void SyntheticTestBench_DarkGradientTopValueIsALinearRampFromZeroToThePeak(TransferFunction transfer, float peak)
+    {
+        const int width = 1280;
+
+        double maxDeviation = 0.0;
+        int    drops       = 0;
+        float  previous    = float.NegativeInfinity;
+        for (int x = 0; x < width; x++)
+        {
+            float value = SyntheticTestBench.GetDarkGradientTopValue(x, width, transfer);
+            if (value < previous) drops++;
+            previous = value;
+
+            // 独立参考（double）：peak × x / (W − 1)。
+            maxDeviation = Math.Max(maxDeviation, Math.Abs(value - peak * (double)x / (width - 1)));
+        }
+
+        Assert.That(SyntheticTestBench.GetDarkGradientTopValue(0, width, transfer), Is.Zero, $"{transfer}: leftmost column must be exactly 0");
+        Assert.That(SyntheticTestBench.GetDarkGradientTopValue(width - 1, width, transfer), Is.EqualTo(peak).Within(DarkTruthTolerance), $"{transfer}: rightmost column must reach the peak {peak:R}");
+        Assert.That(maxDeviation, Is.LessThanOrEqualTo(DarkTruthTolerance), $"{transfer}: largest deviation from peak·x/(W − 1) = {maxDeviation:G6}");
+        Assert.That(drops, Is.Zero, $"{transfer}: columns where the ramp decreases = {drops}");
+
+        // 线性：奇数宽度 129 的正中列恰为半幅；宽 1280 时跨中点的两列之和为峰值。
+        Assert.That(SyntheticTestBench.GetDarkGradientTopValue(64, 129, transfer), Is.EqualTo(peak / 2f).Within(DarkTruthTolerance), $"{transfer}: the middle column of width 129 must be half the peak");
+        Assert.That(SyntheticTestBench.GetDarkGradientTopValue(639, width, transfer) + SyntheticTestBench.GetDarkGradientTopValue(640, width, transfer),
+                    Is.EqualTo(peak).Within(2 * DarkTruthTolerance), $"{transfer}: columns 639 and 640 must sum to the peak");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GetDarkBandedStepValue(int, TransferFunction)" /> 是关于中线对称的三角阶梯：最外侧两条（0 与 63）为 0，中间两条（31 与 32）为 31 倍步进，<c>step(bar)</c> 与 <c>step(63 − bar)</c> 逐位相等，逐条等于 <c>step × min(bar, 63 − bar)</c>；PQ 模式的步进为 <c>1/128</c>。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GetDarkBandedStepValue(int, TransferFunction)" /> is a symmetric triangular staircase: the outermost bars (0 and 63) are 0, the middle pair (31 and 32) is 31 steps, <c>step(bar)</c> equals <c>step(63 − bar)</c> bit for bit, and every bar equals <c>step × min(bar, 63 − bar)</c>; the PQ step is <c>1/128</c>.</para>
+    /// </summary>
+    /// <param name="transfer">
+    ///     <para>选择 SDR 或 PQ 数值模式的传输函数。</para>
+    ///     <para>Transfer function selecting the SDR or PQ numeric mode.</para>
+    /// </param>
+    /// <param name="step">
+    ///     <para>该模式的相邻竖条阶跃。</para>
+    ///     <para>Step between neighboring bars in that mode.</para>
+    /// </param>
+    [TestCase(TransferFunction.Srgb, 2f / 255f)]
+    [TestCase(TransferFunction.Bt1886, 2f / 255f)]
+    [TestCase(TransferFunction.Pq, 1f / 128f)]
+    public void SyntheticTestBench_DarkBandedStepValueIsASymmetricTriangleWithUnitStep(TransferFunction transfer, float step)
+    {
+        int   asymmetricPairs  = 0;
+        float maxDeviation     = 0f;
+        for (int bar = 0; bar < SyntheticTestBench.DarkBandedStepCount; bar++)
+        {
+            float value = SyntheticTestBench.GetDarkBandedStepValue(bar, transfer);
+
+            // 对称性要求逐位相等：两条的 min(bar, 63 − bar) 相同，实现不应引入舍入差。
+            if (BitConverter.SingleToInt32Bits(value) != BitConverter.SingleToInt32Bits(SyntheticTestBench.GetDarkBandedStepValue(63 - bar, transfer))) asymmetricPairs++;
+
+            // 独立参考（float 之外的 double 比较）：step × min(bar, 63 − bar)。
+            maxDeviation = MathF.Max(maxDeviation, MathF.Abs(value - step * Math.Min(bar, 63 - bar)));
+        }
+
+        Assert.That(asymmetricPairs, Is.Zero, $"{transfer}: bar pairs whose values differ from their mirror image = {asymmetricPairs}");
+        Assert.That(maxDeviation, Is.LessThanOrEqualTo(DarkTruthTolerance), $"{transfer}: largest deviation from step·min(bar, 63 − bar) = {maxDeviation:G6}");
+        Assert.That(SyntheticTestBench.GetDarkBandedStepValue(0, transfer), Is.Zero, $"{transfer}: bar 0 must be 0");
+        Assert.That(SyntheticTestBench.GetDarkBandedStepValue(63, transfer), Is.Zero, $"{transfer}: bar 63 must be 0");
+        Assert.That(SyntheticTestBench.GetDarkBandedStepValue(31, transfer), Is.EqualTo(31f * step).Within(DarkTruthTolerance), $"{transfer}: bar 31 must be 31 steps");
+        Assert.That(SyntheticTestBench.GetDarkBandedStepValue(32, transfer), Is.EqualTo(31f * step).Within(DarkTruthTolerance), $"{transfer}: bar 32 must be 31 steps");
+        Assert.That(SyntheticTestBench.GetDarkBandedStepValue(1, transfer), Is.EqualTo(step), $"{transfer}: bar 1 must be exactly one step");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GetDarkBandedIdealValue(int, int, TransferFunction)" /> 是与竖条中心对齐的三角斜坡：宽 1280 时 <c>x ∈ {10, 30, 630, 640, 0, 1279}</c> 依次为 <c>{0, step, 31·step, 31.5·step, 0, 0}</c>，对 <c>x ∈ [1, W − 1]</c> 的全部整数满足 <c>ideal(x) == ideal(W − x)</c>（逐位相等），且每条中心列 <c>20·bar + 10</c>（<c>bar ∈ [0, 32]</c>）处等于该条的值。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GetDarkBandedIdealValue(int, int, TransferFunction)" /> is the bar-center-aligned triangular ramp: at width 1280, <c>x ∈ {10, 30, 630, 640, 0, 1279}</c> give <c>{0, step, 31·step, 31.5·step, 0, 0}</c>, <c>ideal(x) == ideal(W − x)</c> holds bit for bit for every integer <c>x ∈ [1, W − 1]</c>, and every bar center column <c>20·bar + 10</c> (<c>bar ∈ [0, 32]</c>) equals that bar's value.</para>
+    /// </summary>
+    /// <param name="transfer">
+    ///     <para>选择 SDR 或 PQ 数值模式的传输函数。</para>
+    ///     <para>Transfer function selecting the SDR or PQ numeric mode.</para>
+    /// </param>
+    [TestCase(TransferFunction.Srgb)]
+    [TestCase(TransferFunction.Bt1886)]
+    [TestCase(TransferFunction.Pq)]
+    public void SyntheticTestBench_DarkBandedIdealValueIsCenterAlignedWithTheBars(TransferFunction transfer)
+    {
+        const int width = 1280;
+        float step = transfer == TransferFunction.Pq ? 1f / 128f : SyntheticTestBench.DarkBandedStepHeight;
+
+        int[]   probeColumns = [10, 30, 630, 640, 0, 1279];
+        float[] probeValues  = [0f, step, 31f * step, 31.5f * step, 0f, 0f];
+        for (int probe = 0; probe < probeColumns.Length; probe++)
+            Assert.That(SyntheticTestBench.GetDarkBandedIdealValue(probeColumns[probe], width, transfer), Is.EqualTo(probeValues[probe]).Within(DarkTruthTolerance),
+                        $"{transfer}: ideal value at x = {probeColumns[probe]}");
+
+        int symmetryMismatches = 0;
+        int firstAsymmetricX   = -1;
+        for (int x = 1; x < width; x++)
+        {
+            float left  = SyntheticTestBench.GetDarkBandedIdealValue(x, width, transfer);
+            float right = SyntheticTestBench.GetDarkBandedIdealValue(width - x, width, transfer);
+            if (BitConverter.SingleToInt32Bits(left) == BitConverter.SingleToInt32Bits(right)) continue;
+            if (firstAsymmetricX < 0) firstAsymmetricX = x;
+            symmetryMismatches++;
+        }
+
+        Assert.That(symmetryMismatches, Is.Zero, $"{transfer}: columns where ideal(x) differs from ideal(W − x) = {symmetryMismatches}, first at x = {firstAsymmetricX}");
+
+        // 每条竖条的中心列处，理想斜坡恰等于该条的值（容差 1e-6）。
+        float maxCenterDeviation = 0f;
+        int   worstBar           = 0;
+        for (int bar = 0; bar <= 32; bar++)
+        {
+            float deviation = MathF.Abs(SyntheticTestBench.GetDarkBandedIdealValue(bar * 20 + 10, width, transfer) - SyntheticTestBench.GetDarkBandedStepValue(bar, transfer));
+            if (deviation > maxCenterDeviation) worstBar = bar;
+            maxCenterDeviation = MathF.Max(maxCenterDeviation, deviation);
+        }
+
+        Assert.That(maxCenterDeviation, Is.LessThanOrEqualTo(DarkCenterTolerance), $"{transfer}: largest |ideal(bar center) − bar value| = {maxCenterDeviation:G6} at bar {worstBar}");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat, TransferFunction, int, int)" /> 的色彩配置：SDR（sRGB / BT.1886）对应 BT.709 矩阵与色域、Limited 范围且不带 HDR 元数据，PQ 对应 BT.2020 矩阵与色域、PQ 传输函数、Limited 范围并携带 <c>HdrMetadata(10000, 0, 10000, 400)</c>；像素格式与宽高原样透传，描述符通过校验。</para>
+    ///     <para>Verifies the color setup of <see cref="SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat, TransferFunction, int, int)" />: SDR (sRGB / BT.1886) selects the BT.709 matrix and primaries with limited range and no HDR metadata, while PQ selects the BT.2020 matrix and primaries, the PQ transfer function, limited range, and <c>HdrMetadata(10000, 0, 10000, 400)</c>; the pixel format and dimensions pass through unchanged and the descriptor validates.</para>
+    /// </summary>
+    /// <param name="transfer">
+    ///     <para>测试传输函数。</para>
+    ///     <para>Transfer function under test.</para>
+    /// </param>
+    /// <param name="matrix">
+    ///     <para>预期的色彩矩阵。</para>
+    ///     <para>Expected color matrix.</para>
+    /// </param>
+    /// <param name="primaries">
+    ///     <para>预期的色域。</para>
+    ///     <para>Expected color primaries.</para>
+    /// </param>
+    /// <param name="carriesHdr">
+    ///     <para>预期是否携带 HDR 元数据。</para>
+    ///     <para>Whether HDR metadata is expected.</para>
+    /// </param>
+    [TestCase(TransferFunction.Srgb, ColorMatrix.Bt709, ColorPrimaries.Bt709, false)]
+    [TestCase(TransferFunction.Bt1886, ColorMatrix.Bt709, ColorPrimaries.Bt709, false)]
+    [TestCase(TransferFunction.Pq, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, true)]
+    public void SyntheticTestBench_CreateDarkGradientChartDescriptorMatchesTheDocumentedColorSetup(
+        TransferFunction transfer, ColorMatrix matrix, ColorPrimaries primaries, bool carriesHdr)
+    {
+        VideoFrameDescriptor descriptor = SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.Yuv420P10Le, transfer, 1920, 1080);
+
+        Assert.That(descriptor.Width, Is.EqualTo(1920));
+        Assert.That(descriptor.Height, Is.EqualTo(1080));
+        Assert.That(descriptor.PixelFormat, Is.EqualTo(PixelFormat.Yuv420P10Le));
+        Assert.That(descriptor.TransferFunction, Is.EqualTo(transfer));
+        Assert.That(descriptor.ColorMatrix, Is.EqualTo(matrix));
+        Assert.That(descriptor.ColorPrimaries, Is.EqualTo(primaries));
+        Assert.That(descriptor.ColorRange, Is.EqualTo(ColorRange.Limited));
+
+        if (carriesHdr)
+        {
+            Assert.That(descriptor.HdrMetadata, Is.EqualTo(new HdrMetadata(10000f, 0f, 10000f, 400f)), $"{transfer}: HDR metadata");
+        }
+        else
+        {
+            Assert.That(descriptor.HdrMetadata, Is.EqualTo(HdrMetadata.None), $"{transfer}: SDR descriptors carry no HDR metadata");
+            Assert.That(descriptor.HdrMetadata.MasteringDisplayMaxLuminance
+                        + descriptor.HdrMetadata.MasteringDisplayMinLuminance
+                        + descriptor.HdrMetadata.MaxContentLightLevel
+                        + descriptor.HdrMetadata.MaxFrameAverageLightLevel, Is.Zero, $"{transfer}: every HDR metadata field is 0");
+        }
+
+        Assert.That(() => descriptor.Validate(), Throws.Nothing, $"{transfer}: descriptor validation");
+
+        // 默认参数为 1280×720 的 SDR（sRGB）配置。
+        VideoFrameDescriptor defaults = SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.Yuv420P);
+        Assert.That((defaults.Width, defaults.Height, defaults.TransferFunction), Is.EqualTo((1280, 720, TransferFunction.Srgb)), "default arguments");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat, TransferFunction, int, int)" /> 拒绝 HLG 传输函数。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat, TransferFunction, int, int)" /> rejects the HLG transfer function.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_CreateDarkGradientChartDescriptorRejectsHlg()
+    {
+        Assert.That(() => SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.P010, TransferFunction.Hlg), Throws.TypeOf<ArgumentOutOfRangeException>());
+    }
+
+    /// <summary>
+    ///     <para>验证 5×7 点阵字模：26 个大写字母、10 个数字与 <c>.</c>、<c>-</c>、<c>+</c> 共 39 个字形互不相同、每个至少有 1 个笔画像素且不含 2×2 全亮块（笔画均为 1 px）；空格与表外字符（小写字母、<c>?</c>）在全部 35 个字形坐标上返回 <see langword="false" />。</para>
+    ///     <para>Verifies the 5x7 dot-matrix font: the 39 glyphs made of 26 uppercase letters, 10 digits, and <c>.</c>, <c>-</c>, <c>+</c> are pairwise distinct, each has at least one stroke pixel and no solid 2x2 block (1 px strokes only); the space and characters outside the font (lowercase letters, <c>?</c>) return <see langword="false" /> at all 35 glyph coordinates.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkTextGlyphsAreDistinctOnePixelStrokes()
+    {
+        const string glyphs = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.+-";
+
+        Dictionary<ulong, char> patterns = [];
+        foreach (char character in glyphs)
+        {
+            ulong bits    = 0;
+            int   onCount = 0;
+            for (int glyphY = 0; glyphY < DarkGlyphHeight; glyphY++)
+            {
+                for (int glyphX = 0; glyphX < DarkGlyphWidth; glyphX++)
+                {
+                    if (!SyntheticTestBench.GetDarkTextGlyphPixel(character, glyphX, glyphY)) continue;
+                    bits |= 1UL << (glyphY * DarkGlyphWidth + glyphX);
+                    onCount++;
+                }
+            }
+
+            Assert.That(onCount, Is.GreaterThan(0), $"'{character}' must have at least one stroke pixel");
+
+            // 无 2×2 全亮块：任取相邻两列与相邻两行，四个像素不同时为笔画。
+            int solidBlocks = 0;
+            for (int glyphY = 0; glyphY < DarkGlyphHeight - 1; glyphY++)
+            {
+                for (int glyphX = 0; glyphX < DarkGlyphWidth - 1; glyphX++)
+                {
+                    if (SyntheticTestBench.GetDarkTextGlyphPixel(character, glyphX, glyphY) &&
+                        SyntheticTestBench.GetDarkTextGlyphPixel(character, glyphX + 1, glyphY) &&
+                        SyntheticTestBench.GetDarkTextGlyphPixel(character, glyphX, glyphY + 1) &&
+                        SyntheticTestBench.GetDarkTextGlyphPixel(character, glyphX + 1, glyphY + 1)) solidBlocks++;
+                }
+            }
+
+            Assert.That(solidBlocks, Is.Zero, $"'{character}' contains {solidBlocks} solid 2x2 blocks; strokes must be 1 px");
+
+            bool added = patterns.TryAdd(bits, character);
+            Assert.That(added, Is.True, $"'{character}' has the same glyph pattern as '{patterns[bits]}'");
+        }
+
+        Assert.That(patterns.Count, Is.EqualTo(39), "distinct glyphs");
+
+        // 空格与表外字符：全部 35 个字形坐标都不是笔画。
+        int foreignStrokes = 0;
+        foreach (char blank in "azm?_/")
+        {
+            for (int glyphY = 0; glyphY < DarkGlyphHeight; glyphY++)
+            {
+                for (int glyphX = 0; glyphX < DarkGlyphWidth; glyphX++)
+                {
+                    if (SyntheticTestBench.GetDarkTextGlyphPixel(blank, glyphX, glyphY)) foreignStrokes++;
+                }
+            }
+        }
+
+        Assert.That(foreignStrokes, Is.Zero, $"stroke pixels reported for the space or characters outside the font: {foreignStrokes}");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GetDarkTextGlyphPixel(char, int, int)" /> 对越界的字形列或行索引抛出 <see cref="ArgumentOutOfRangeException" />。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GetDarkTextGlyphPixel(char, int, int)" /> throws an <see cref="ArgumentOutOfRangeException" /> for an out-of-range glyph column or row index.</para>
+    /// </summary>
+    /// <param name="glyphX">
+    ///     <para>待测的字形列索引。</para>
+    ///     <para>Glyph column index under test.</para>
+    /// </param>
+    /// <param name="glyphY">
+    ///     <para>待测的字形行索引。</para>
+    ///     <para>Glyph row index under test.</para>
+    /// </param>
+    [TestCase(-1, 0)]
+    [TestCase(5, 0)]
+    [TestCase(int.MinValue, 0)]
+    [TestCase(0, -1)]
+    [TestCase(0, 7)]
+    [TestCase(0, int.MaxValue)]
+    public void SyntheticTestBench_DarkTextGlyphPixelRejectsOutOfRangeCoordinates(int glyphX, int glyphY)
+    {
+        Assert.That(() => SyntheticTestBench.GetDarkTextGlyphPixel('A', glyphX, glyphY), Throws.TypeOf<ArgumentOutOfRangeException>(), $"glyph coordinates ({glyphX}, {glyphY})");
+    }
+
+    /// <summary>
+    ///     <para>验证暗场渐变图底区四个细线元素在 1280×720 下的名义矩形、笔画真值与文字串：<c>HighContrast1Px → (8, 548, 341, 7)</c>、<c>Grid → (8, 564, 256, 16)</c>、<c>MidContrast1Px → (8, 588, 341, 7)</c>、<c>HighContrast2Px → (8, 604, 682, 14)</c>；三个高对比元素的笔画为 220/255、中等对比文字为 48/255；文字串长 57，1 px 版行宽 341 = 57×6−1、2 px 版 682 = 57×12−2；未定义的元素值被拒绝。</para>
+    ///     <para>Verifies the nominal rectangles, stroke truth, and text line of the four fine-line elements of the dark gradient chart at 1280x720: <c>HighContrast1Px → (8, 548, 341, 7)</c>, <c>Grid → (8, 564, 256, 16)</c>, <c>MidContrast1Px → (8, 588, 341, 7)</c>, and <c>HighContrast2Px → (8, 604, 682, 14)</c>; the three high-contrast elements use the 220/255 stroke and the medium-contrast text 48/255; the text line is 57 characters, giving a 1 px line width of 341 = 57×6−1 and a 2 px width of 682 = 57×12−2; undefined element values are rejected.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkTextRegionsAndStrokeValuesMatchTheDocumentedLayout()
+    {
+        (SyntheticTestBench.DarkTextElement Element, int X, int Y, int Width, int Height, float Stroke)[] expected =
+        [
+            (SyntheticTestBench.DarkTextElement.HighContrast1Px, 8, 548, 341, 7, 220f / 255f),
+            (SyntheticTestBench.DarkTextElement.Grid, 8, 564, 256, 16, 220f / 255f),
+            (SyntheticTestBench.DarkTextElement.MidContrast1Px, 8, 588, 341, 7, 48f / 255f),
+            (SyntheticTestBench.DarkTextElement.HighContrast2Px, 8, 604, 682, 14, 220f / 255f),
+        ];
+
+        foreach ((SyntheticTestBench.DarkTextElement element, int x, int y, int width, int height, float stroke) in expected)
+        {
+            Assert.That(SyntheticTestBench.GetDarkTextRegion(1280, 720, element), Is.EqualTo((x, y, width, height)), $"{element} region");
+            Assert.That(SyntheticTestBench.GetDarkTextStrokeValue(element), Is.EqualTo(stroke), $"{element} stroke");
+        }
+
+        // 文字串只含字模表覆盖的字符：57 个字符 × (5 + 1) px 字距，减去末尾的 1 px 间隔即 341；2 px 版把字距放大一倍并减去 2 px 间隔即 682。
+        Assert.That(DarkTextLine.Length, Is.EqualTo(57), "text line length");
+        Assert.That(DarkTextLine.Length * (DarkGlyphWidth + 1) - 1, Is.EqualTo(341), "1 px line width");
+        Assert.That(DarkTextLine.Length * (DarkGlyphWidth + 1) * 2 - 2, Is.EqualTo(682), "2 px line width");
+
+        Assert.That(() => SyntheticTestBench.GetDarkTextRegion(1280, 720, (SyntheticTestBench.DarkTextElement)4), Throws.TypeOf<ArgumentOutOfRangeException>(), "undefined element in GetDarkTextRegion");
+        Assert.That(() => SyntheticTestBench.GetDarkTextStrokeValue((SyntheticTestBench.DarkTextElement)99), Throws.TypeOf<ArgumentOutOfRangeException>(), "undefined element in GetDarkTextStrokeValue");
+    }
+
+    /// <summary>
+    ///     <para>
+    ///         验证 <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> 在 1280×720、4 种像素格式与 SDR / PQ 两种数值模式下的分区真值：
+    ///         期望亮度码由公开真值函数给出非线性信号值、再经 <see cref="ColorPipelineMath.RgbToYuvCode(float, float, float, ColorMatrix, ColorRange, int)" /> 独立编码；
+    ///         整帧逐像素与分区真值一致，10-bit 存储值合法，全部色度采样为中性码值；顶区若干列（含 x = 0、6、640、1279）、中区每条的中心列与条边界、底区背景与笔画另以手算码值锚定；
+    ///         三行文字的 ROI 用字模表按文档布局重建并逐像素比对，高对比 1 px 文字 ROI 内笔画像素数大于 0。
+    ///     </para>
+    ///     <para>
+    ///         Verifies the region truth of <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> at 1280x720 across the 4 pixel formats and the SDR / PQ numeric modes:
+    ///         expected luma codes take the non-linear signal from the public truth functions and encode it independently through <see cref="ColorPipelineMath.RgbToYuvCode(float, float, float, ColorMatrix, ColorRange, int)" />;
+    ///         the whole frame matches the region truth pixel by pixel, 10-bit storage values are legal, and every chroma sample is the neutral code; several top columns (including x = 0, 6, 640, 1279),
+    ///         the center column and both boundaries of every middle bar, and the bottom background and strokes are additionally anchored by hand-derived codes;
+    ///         the ROIs of the three text lines are rebuilt from the glyph table following the documented layout and compared pixel by pixel, and the high-contrast 1 px text ROI holds more than 0 stroke pixels.
+    ///     </para>
+    /// </summary>
+    /// <param name="format">
+    ///     <para>测试像素格式。</para>
+    ///     <para>Pixel format under test.</para>
+    /// </param>
+    /// <param name="transfer">
+    ///     <para>选择 SDR 或 PQ 数值模式的传输函数。</para>
+    ///     <para>Transfer function selecting the SDR or PQ numeric mode.</para>
+    /// </param>
+    [TestCase(PixelFormat.Yuv420P, TransferFunction.Srgb)]
+    [TestCase(PixelFormat.Nv12, TransferFunction.Srgb)]
+    [TestCase(PixelFormat.Yuv420P10Le, TransferFunction.Srgb)]
+    [TestCase(PixelFormat.P010, TransferFunction.Srgb)]
+    [TestCase(PixelFormat.Yuv420P, TransferFunction.Pq)]
+    [TestCase(PixelFormat.Nv12, TransferFunction.Pq)]
+    [TestCase(PixelFormat.Yuv420P10Le, TransferFunction.Pq)]
+    [TestCase(PixelFormat.P010, TransferFunction.Pq)]
+    public void SyntheticTestBench_DarkGradientChartWritesExactRegionTruthInAllFormats(PixelFormat format, TransferFunction transfer)
+    {
+        VideoFrameDescriptor                      descriptor = SyntheticTestBench.CreateDarkGradientChartDescriptor(format, transfer);
+        (byte[] plane0, byte[] plane1, byte[] plane2) = GenerateDarkGradientChartCompact(descriptor);
+
+        int    width        = descriptor.Width;
+        int    height       = descriptor.Height;
+        int    stride0      = descriptor.GetPlaneRowBytes(0);
+        int    stride1      = descriptor.GetPlaneRowBytes(1);
+        int    stride2      = descriptor.PlaneCount == 3 ? descriptor.GetPlaneRowBytes(2) : 0;
+        int    topHeight    = SyntheticTestBench.GetDarkGradientTopHeight(height);
+        int    bandedHeight = SyntheticTestBench.GetDarkBandedHeight(height);
+        int    bottomTop    = topHeight + bandedHeight;
+        ushort neutral      = (ushort)(descriptor.BitDepth == 8 ? 128 : 512);
+        string label        = $"{format}/{transfer}";
+
+        Assert.That((width, height, topHeight, bandedHeight, bottomTop), Is.EqualTo((1280, 720, 288, 252, 540)), $"{label}: layout");
+
+        // 期望亮度码：公开真值函数给出非线性信号值，RgbToYuvCode 按描述符的矩阵、范围与位深编码（中性灰的 Y' 与矩阵无关）。
+        ushort[] topCodes    = new ushort[width];
+        ushort[] bandedCodes = new ushort[width];
+        for (int x = 0; x < width; x++)
+        {
+            topCodes[x]    = EncodeGrayLumaCode(descriptor, SyntheticTestBench.GetDarkGradientTopValue(x, width, transfer));
+            bandedCodes[x] = EncodeGrayLumaCode(descriptor, SyntheticTestBench.GetDarkBandedStepValue(SyntheticTestBench.GetDarkBandedBarIndex(x, width), transfer));
+        }
+
+        ushort backgroundCode = EncodeGrayLumaCode(descriptor, SyntheticTestBench.DarkTextBackgroundValue);
+        ushort[] strokeCodes =
+        [
+            EncodeGrayLumaCode(descriptor, SyntheticTestBench.GetDarkTextStrokeValue(SyntheticTestBench.DarkTextElement.HighContrast1Px)),
+            EncodeGrayLumaCode(descriptor, SyntheticTestBench.GetDarkTextStrokeValue(SyntheticTestBench.DarkTextElement.Grid)),
+            EncodeGrayLumaCode(descriptor, SyntheticTestBench.GetDarkTextStrokeValue(SyntheticTestBench.DarkTextElement.MidContrast1Px)),
+            EncodeGrayLumaCode(descriptor, SyntheticTestBench.GetDarkTextStrokeValue(SyntheticTestBench.DarkTextElement.HighContrast2Px)),
+        ];
+        (int X, int Y, int Width, int Height)[] regions =
+        [
+            SyntheticTestBench.GetDarkTextRegion(width, height, SyntheticTestBench.DarkTextElement.HighContrast1Px),
+            SyntheticTestBench.GetDarkTextRegion(width, height, SyntheticTestBench.DarkTextElement.Grid),
+            SyntheticTestBench.GetDarkTextRegion(width, height, SyntheticTestBench.DarkTextElement.MidContrast1Px),
+            SyntheticTestBench.GetDarkTextRegion(width, height, SyntheticTestBench.DarkTextElement.HighContrast2Px),
+        ];
+
+        // 整帧亮度：逐像素与分区真值比较，只累计不一致数并记录首个位置，循环后断言一次。
+        int    lumaMismatches    = 0;
+        (int X, int Y) firstLumaMismatch = (-1, -1);
+        ushort firstExpected     = 0;
+        ushort firstActual       = 0;
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                ushort expected    = y < topHeight ? topCodes[x] : y < bottomTop ? bandedCodes[x] : backgroundCode;
+                bool   eitherLevel = false;
+                if (y >= bottomTop)
+                {
+                    for (int element = 0; element < regions.Length; element++)
+                    {
+                        (int regionX, int regionY, int regionWidth, int regionHeight) = regions[element];
+                        if (x < regionX || x >= regionX + regionWidth || y < regionY || y >= regionY + regionHeight) continue;
+
+                        // 细网格：斜线的确切间距不属于公开契约，只要求取值为背景或高对比笔画之一（下方另查水平/垂直格线）。
+                        if (element == (int)SyntheticTestBench.DarkTextElement.Grid) eitherLevel = true;
+                        else if (IsDarkTextStroke((SyntheticTestBench.DarkTextElement)element, x - regionX, y - regionY)) expected = strokeCodes[element];
+                        break;
+                    }
+                }
+
+                ushort actual = ReadLumaCode(format, plane0, stride0, x, y);
+                if (actual == expected || (eitherLevel && actual == strokeCodes[(int)SyntheticTestBench.DarkTextElement.Grid])) continue;
+                if (lumaMismatches == 0)
+                {
+                    firstLumaMismatch = (x, y);
+                    firstExpected     = expected;
+                    firstActual       = actual;
+                }
+                lumaMismatches++;
+            }
+        }
+
+        Assert.That(lumaMismatches, Is.Zero,
+                    $"{label}: luma samples differing from the region truth = {lumaMismatches}, first at ({firstLumaMismatch.X}, {firstLumaMismatch.Y}) expected {firstExpected} got {firstActual}");
+
+        // 10-bit 存储值合法：Yuv420P10Le 不超过 1023，P010 的低 6 位为 0。
+        int invalidStorage = CountInvalidTenBitStorage(format, plane0) + CountInvalidTenBitStorage(format, plane1) + CountInvalidTenBitStorage(format, plane2);
+        Assert.That(invalidStorage, Is.Zero, $"{label}: 16-bit storage values that violate the 10-bit format = {invalidStorage}");
+
+        // 全部色度采样为中性码值（8-bit: 128，10-bit: 512）。
+        int    chromaSamples    = 0;
+        int    nonNeutralChroma = 0;
+        (int Cx, int Cy) firstNonNeutral = (-1, -1);
+        for (int cy = 0; cy < descriptor.ChromaHeight; cy++)
+        {
+            for (int cx = 0; cx < descriptor.ChromaWidth; cx++)
+            {
+                (ushort cb, ushort cr) = ReadChromaCode(format, plane1, stride1, plane2, stride2, cx, cy);
+                chromaSamples++;
+                if (cb == neutral && cr == neutral) continue;
+                if (nonNeutralChroma == 0) firstNonNeutral = (cx, cy);
+                nonNeutralChroma++;
+            }
+        }
+
+        Assert.That(chromaSamples, Is.EqualTo(640 * 360), $"{label}: chroma sample count");
+        Assert.That(nonNeutralChroma, Is.Zero, $"{label}: chroma samples that are not the neutral code {neutral} = {nonNeutralChroma}, first at ({firstNonNeutral.Cx}, {firstNonNeutral.Cy})");
+
+        // 手算锚点（独立于 RgbToYuvCode）：中性灰的 Y' 等于信号本身，窄范围 8-bit 为 round(16 + 219·v)、10-bit 为 round(64 + 876·v)。
+        int    bitDepth = descriptor.BitDepth;
+        double peak     = transfer == TransferFunction.Pq ? 0.25 : 32.0 / 255.0;
+        double step     = transfer == TransferFunction.Pq ? 1.0 / 128.0 : 2.0 / 255.0;
+        (int X, int Y, double Value, string What)[] anchors =
+        [
+            (0, 100, 0.0, "leftmost top column"),
+            (1279, 100, peak, "rightmost top column"),
+            (640, 0, peak * 640.0 / 1279.0, "middle top column"),
+            (630, topHeight, 31 * step, "bar 31 center"),
+            (630, bottomTop - 1, 31 * step, "bar 31 center in the last middle row"),
+            (30, (topHeight + bottomTop) / 2, step, "bar 1 center"),
+            (1250, (topHeight + bottomTop) / 2, step, "bar 62 center"),
+            (400, 700, 12.0 / 255.0, "bottom background"),
+            (9, 548, 220.0 / 255.0, "high-contrast 1 px stroke"),
+            (9, 588, 48.0 / 255.0, "medium-contrast 1 px stroke"),
+        ];
+        foreach ((int x, int y, double value, string what) in anchors)
+            Assert.That(ReadLumaCode(format, plane0, stride0, x, y), Is.EqualTo(HandDerivedGrayLumaCode(value, bitDepth)), $"{label} hand-derived: {what} at ({x}, {y})");
+
+        // 顶区若干列（含 x = 0、6、640、1279）在首行、中间行与末行都等于该列的期望码值。
+        int[] probeColumns = [0, 6, 640, 1279];
+        int[] probeRows    = [0, 143, 287];
+        foreach (int x in probeColumns)
+        {
+            foreach (int y in probeRows)
+                Assert.That(ReadLumaCode(format, plane0, stride0, x, y), Is.EqualTo(topCodes[x]), $"{label} top column {x} row {y}");
+        }
+
+        if (descriptor.BitDepth == 10 && transfer != TransferFunction.Pq)
+        {
+            // 手算：Y = round(64 + 876·(32/255)·x/1279)，每列约 0.0859 个码值，x ≤ 5 时仍为 64，x = 6 首次到达 65。
+            for (int x = 0; x <= 5; x++) Assert.That(ReadLumaCode(format, plane0, stride0, x, 0), Is.EqualTo(64), $"{label} hand-derived: top column {x} must still be code 64");
+            Assert.That(ReadLumaCode(format, plane0, stride0, 6, 0), Is.EqualTo(65), $"{label} hand-derived: top column 6 must be code 65");
+        }
+
+        if (descriptor.BitDepth == 8 && transfer != TransferFunction.Pq)
+        {
+            // 手算：Y = round(16 + 219·(32/255)·x/1279)，每列约 0.0215 个码值，x ≤ 23 时仍为 16，x = 24 首次到达 17。
+            for (int x = 0; x <= 23; x++) Assert.That(ReadLumaCode(format, plane0, stride0, x, 0), Is.EqualTo(16), $"{label} hand-derived: top column {x} must still be code 16");
+            Assert.That(ReadLumaCode(format, plane0, stride0, 24, 0), Is.EqualTo(17), $"{label} hand-derived: top column 24 must be code 17");
+        }
+
+        // 中区每条（64 条）：中心列 x = 20k + 10 在中区首行与末行都等于该条的手算码值；条边界列 20k − 1 属于第 k − 1 条、列 20k 属于第 k 条。
+        int    barProbeErrors = 0;
+        string firstBarError  = string.Empty;
+        int    middleRow      = (topHeight + bottomTop) / 2;
+        int[]  barRows        = [topHeight, bottomTop - 1];
+        for (int bar = 0; bar < SyntheticTestBench.DarkBandedStepCount; bar++)
+        {
+            ushort barCode = HandDerivedGrayLumaCode(step * Math.Min(bar, 63 - bar), bitDepth);
+            foreach (int y in barRows)
+            {
+                if (ReadLumaCode(format, plane0, stride0, bar * 20 + 10, y) == barCode) continue;
+                if (firstBarError.Length == 0) firstBarError = $"bar {bar} center at y = {y}";
+                barProbeErrors++;
+            }
+
+            if (bar == 0) continue;
+
+            ushort previousBarCode = HandDerivedGrayLumaCode(step * Math.Min(bar - 1, 63 - (bar - 1)), bitDepth);
+            if (ReadLumaCode(format, plane0, stride0, bar * 20 - 1, middleRow) != previousBarCode)
+            {
+                if (firstBarError.Length == 0) firstBarError = $"column {bar * 20 - 1} before bar {bar}";
+                barProbeErrors++;
+            }
+            if (ReadLumaCode(format, plane0, stride0, bar * 20, middleRow) != barCode)
+            {
+                if (firstBarError.Length == 0) firstBarError = $"column {bar * 20} at the start of bar {bar}";
+                barProbeErrors++;
+            }
+        }
+
+        Assert.That(barProbeErrors, Is.Zero, $"{label}: bar center or boundary probes differing from the hand-derived codes = {barProbeErrors}, first at {firstBarError}");
+
+        // 三行文字的 ROI：用字模表按文档布局重建期望图案逐像素比对，并确认 ROI 内确有笔画像素。
+        SyntheticTestBench.DarkTextElement[] textElements =
+        [
+            SyntheticTestBench.DarkTextElement.HighContrast1Px,
+            SyntheticTestBench.DarkTextElement.MidContrast1Px,
+            SyntheticTestBench.DarkTextElement.HighContrast2Px,
+        ];
+        foreach (SyntheticTestBench.DarkTextElement element in textElements)
+        {
+            (int regionX, int regionY, int regionWidth, int regionHeight) = SyntheticTestBench.GetDarkTextRegion(width, height, element);
+            int    roiMismatches  = 0;
+            int    strokeCount    = 0;
+            (int X, int Y) firstRoiMismatch = (-1, -1);
+            int    roiRight       = Math.Min(regionX + regionWidth, width);
+            for (int y = regionY; y < regionY + regionHeight; y++)
+            {
+                for (int x = regionX; x < roiRight; x++)
+                {
+                    bool   stroke   = IsDarkTextStroke(element, x - regionX, y - regionY);
+                    ushort expected = stroke ? strokeCodes[(int)element] : backgroundCode;
+                    if (stroke) strokeCount++;
+
+                    if (ReadLumaCode(format, plane0, stride0, x, y) == expected) continue;
+                    if (firstRoiMismatch.X < 0) firstRoiMismatch = (x, y);
+                    roiMismatches++;
+                }
+            }
+
+            Assert.That(roiMismatches, Is.Zero, $"{label}: {element} ROI pixels differing from the glyph-rebuilt pattern = {roiMismatches}, first at ({firstRoiMismatch.X}, {firstRoiMismatch.Y})");
+            Assert.That(strokeCount, Is.GreaterThan(0), $"{label}: {element} ROI must contain stroke pixels");
+        }
+
+        // 细网格：水平/垂直格线（局部坐标逢 4 的列与行）必须全部是笔画，其余位置只能是背景或笔画，且格线之外确有斜线笔画。
+        (int gridX, int gridY, int gridWidth, int gridHeight) = regions[(int)SyntheticTestBench.DarkTextElement.Grid];
+        ushort gridStroke = strokeCodes[(int)SyntheticTestBench.DarkTextElement.Grid];
+        int    latticeErrors      = 0;
+        int    offLatticeStrokes  = 0;
+        int    foreignValues      = 0;
+        for (int localY = 0; localY < gridHeight; localY++)
+        {
+            for (int localX = 0; localX < gridWidth; localX++)
+            {
+                ushort actual = ReadLumaCode(format, plane0, stride0, gridX + localX, gridY + localY);
+                if (actual != backgroundCode && actual != gridStroke) foreignValues++;
+                if (localX % 4 == 0 || localY % 4 == 0)
+                {
+                    if (actual != gridStroke) latticeErrors++;
+                }
+                else if (actual == gridStroke)
+                {
+                    offLatticeStrokes++;
+                }
+            }
+        }
+
+        Assert.That(foreignValues, Is.Zero, $"{label}: grid pixels that are neither background nor stroke = {foreignValues}");
+        Assert.That(latticeErrors, Is.Zero, $"{label}: horizontal/vertical grid-line pixels that are not stroke = {latticeErrors}");
+        Assert.That(offLatticeStrokes, Is.GreaterThan(0), $"{label}: the grid must contain diagonal strokes off the 4 px lattice");
+        TestContext.Out.WriteLine($"DarkGradientChart {label}: grid strokes off the 4 px lattice = {offLatticeStrokes} of {gridWidth * gridHeight}");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> 在 4 种像素格式与 SDR / PQ 两种数值模式下，以非紧凑行步长生成时不踩踏行尾 <c>0xAA</c> 哨兵且有效区与紧凑输出逐字节一致。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> preserves trailing <c>0xAA</c> sentinel bytes and matches compact output byte-for-byte across the 4 pixel formats and the SDR / PQ numeric modes when generated with padded strides.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkGradientChartPreservesTrailingPaddingSentinelsAndMatchesCompactOutput()
+    {
+        const byte sentinel = 0xAA;
+        const int  pad0     = 17;
+        const int  pad1     = 13;
+        const int  pad2     = 11;
+
+        PixelFormat[] formats = [PixelFormat.Yuv420P, PixelFormat.Nv12, PixelFormat.Yuv420P10Le, PixelFormat.P010];
+
+        foreach (PixelFormat format in formats)
+        {
+            // 取最小合法尺寸 64×320：文字矩形伸出画幅右边界，同时覆盖"越界笔画被丢弃"的路径。
+            VideoFrameDescriptor sdr = SyntheticTestBench.CreateDarkGradientChartDescriptor(format, TransferFunction.Srgb, 64, 320);
+            VideoFrameDescriptor pq  = SyntheticTestBench.CreateDarkGradientChartDescriptor(format, TransferFunction.Pq, 64, 320);
+
+            AssertPaddedMatchesCompact(sdr, pad0, pad1, pad2, sentinel, "DarkGradientChart/Srgb", SyntheticTestBench.GenerateDarkGradientChart);
+            AssertPaddedMatchesCompact(pq, pad0, pad1, pad2, sentinel, "DarkGradientChart/Pq", SyntheticTestBench.GenerateDarkGradientChart);
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> 接受最小合法尺寸 64×320（4 种像素格式）：顶区 128 行、中区 112 行、底区 80 行，越出右边界的文字笔画被丢弃而不报错，若干像素的手算码值正确。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> accepts the minimum legal size 64x320 in the 4 pixel formats: 128 top rows, 112 middle rows, 80 bottom rows, text strokes beyond the right frame edge are dropped without error, and several pixels carry the hand-derived codes.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkGradientChartAcceptsTheMinimumSizeInAllFormats()
+    {
+        PixelFormat[] formats = [PixelFormat.Yuv420P, PixelFormat.Nv12, PixelFormat.Yuv420P10Le, PixelFormat.P010];
+
+        foreach (PixelFormat format in formats)
+        {
+            VideoFrameDescriptor descriptor = SyntheticTestBench.CreateDarkGradientChartDescriptor(format, TransferFunction.Srgb,
+                                                                                                   SyntheticTestBench.DarkGradientChartMinWidth, SyntheticTestBench.DarkGradientChartMinHeight);
+            byte[] plane0 = new byte[descriptor.GetCompactPlaneSize(0)];
+            byte[] plane1 = new byte[descriptor.GetCompactPlaneSize(1)];
+            byte[] plane2 = descriptor.PlaneCount == 3 ? new byte[descriptor.GetCompactPlaneSize(2)] : [];
+
+            Assert.That(() => SyntheticTestBench.GenerateDarkGradientChart(descriptor,
+                                                                           plane0, descriptor.GetPlaneRowBytes(0),
+                                                                           plane1, descriptor.GetPlaneRowBytes(1),
+                                                                           plane2, descriptor.PlaneCount == 3 ? descriptor.GetPlaneRowBytes(2) : 0),
+                        Throws.Nothing, $"{format} at the minimum size 64x320");
+
+            int    stride0   = descriptor.GetPlaneRowBytes(0);
+            int    bitDepth  = descriptor.BitDepth;
+            double peak      = 32.0 / 255.0;
+
+            // 分区行数：顶区 128、中区 112、底区 80。
+            Assert.That(SyntheticTestBench.GetDarkGradientTopHeight(descriptor.Height), Is.EqualTo(128), $"{format}: top rows");
+            Assert.That(SyntheticTestBench.GetDarkBandedHeight(descriptor.Height), Is.EqualTo(112), $"{format}: middle rows");
+
+            // 最右列 x = 63 是顶区峰值；中区最右一条（索引 63）为 0；底区背景与仍落在画幅内的 'B' 首行笔画（第 9 列）取手算码值。
+            Assert.That(ReadLumaCode(format, plane0, stride0, 63, 0), Is.EqualTo(HandDerivedGrayLumaCode(peak, bitDepth)), $"{format}: top right column at the minimum width");
+            Assert.That(ReadLumaCode(format, plane0, stride0, 63, 200), Is.EqualTo(HandDerivedGrayLumaCode(0.0, bitDepth)), $"{format}: rightmost middle bar at the minimum width");
+            Assert.That(ReadLumaCode(format, plane0, stride0, 63, 319), Is.EqualTo(HandDerivedGrayLumaCode(12.0 / 255.0, bitDepth)), $"{format}: bottom background at the minimum width");
+            Assert.That(ReadLumaCode(format, plane0, stride0, 9, 248), Is.EqualTo(HandDerivedGrayLumaCode(220.0 / 255.0, bitDepth)), $"{format}: 'B' stroke inside the frame");
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> 拒绝低于下限的帧尺寸（4 种像素格式）：宽 62 高 720 抛出 <see cref="ArgumentOutOfRangeException" /> 且 <c>ParamName</c> 为 <c>descriptor.Width</c>，宽 1280 高 318 的 <c>ParamName</c> 为 <c>descriptor.Height</c>；被拒绝的帧不写入任何字节。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> rejects frame sizes below the minimum in the 4 pixel formats: 62x720 throws an <see cref="ArgumentOutOfRangeException" /> with <c>ParamName</c> <c>descriptor.Width</c> and 1280x318 one with <c>descriptor.Height</c>; a rejected frame is not written at all.</para>
+    /// </summary>
+    /// <param name="format">
+    ///     <para>测试像素格式。</para>
+    ///     <para>Pixel format under test.</para>
+    /// </param>
+    [TestCase(PixelFormat.Yuv420P)]
+    [TestCase(PixelFormat.Nv12)]
+    [TestCase(PixelFormat.Yuv420P10Le)]
+    [TestCase(PixelFormat.P010)]
+    public void SyntheticTestBench_DarkGradientChartRejectsFramesBelowTheMinimumSize(PixelFormat format)
+    {
+        AssertDarkChartSizeRejected(format, 62, 720, "descriptor.Width", $"at least {SyntheticTestBench.DarkGradientChartMinWidth} pixels");
+        AssertDarkChartSizeRejected(format, 1280, 318, "descriptor.Height", $"at least {SyntheticTestBench.DarkGradientChartMinHeight} pixels");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> 对奇数高度（1280×319）抛出 <see cref="ArgumentOutOfRangeException" />（来自描述符自身的 4:2:0 偶数校验，只断言异常类型），且被拒绝的帧不写入任何字节。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> throws an <see cref="ArgumentOutOfRangeException" /> for an odd height (1280x319), which comes from the descriptor's own 4:2:0 even-dimension check so only the exception type is asserted, and that a rejected frame is not written at all.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkGradientChartRejectsOddHeightThroughTheDescriptorValidation()
+    {
+        PixelFormat[] formats = [PixelFormat.Yuv420P, PixelFormat.Nv12, PixelFormat.Yuv420P10Le, PixelFormat.P010];
+
+        foreach (PixelFormat format in formats) AssertDarkChartSizeRejected(format, 1280, 319, null, null);
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> 的缓冲校验：步长小于有效行宽抛出 <see cref="ArgumentOutOfRangeException" />，平面缓冲区不足抛出 <see cref="ArgumentException" />（<c>ParamName</c> 指向出错的平面或步长），3 平面格式缺失 V 平面被拒绝，2 平面格式可省略 <c>plane2</c>。</para>
+    ///     <para>Verifies the buffer validation of <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" />: a stride smaller than the active row throws an <see cref="ArgumentOutOfRangeException" />, an undersized plane buffer throws an <see cref="ArgumentException" /> (with <c>ParamName</c> naming the offending plane or stride), a missing V plane of a three-plane format is rejected, and a two-plane format may omit <c>plane2</c>.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkGradientChartRejectsUndersizedStridesAndBuffers()
+    {
+        VideoFrameDescriptor threePlane = SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.Yuv420P10Le, TransferFunction.Srgb, 64, 320);
+        VideoFrameDescriptor twoPlane   = SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.P010, TransferFunction.Srgb, 64, 320);
+
+        int    stride0 = threePlane.GetPlaneRowBytes(0);
+        int    stride1 = threePlane.GetPlaneRowBytes(1);
+        int    stride2 = threePlane.GetPlaneRowBytes(2);
+        byte[] p0      = new byte[threePlane.GetCompactPlaneSize(0)];
+        byte[] p1      = new byte[threePlane.GetCompactPlaneSize(1)];
+        byte[] p2      = new byte[threePlane.GetCompactPlaneSize(2)];
+        byte[] uv      = new byte[twoPlane.GetCompactPlaneSize(1)];
+
+        Assert.That(() => SyntheticTestBench.GenerateDarkGradientChart(threePlane, p0, stride0 - 1, p1, stride1, p2, stride2),
+                    Throws.TypeOf<ArgumentOutOfRangeException>().With.Property(nameof(ArgumentOutOfRangeException.ParamName)).EqualTo("stride0"), "stride0 below the active row");
+        Assert.That(() => SyntheticTestBench.GenerateDarkGradientChart(threePlane, p0, stride0, p1, stride1 - 1, p2, stride2),
+                    Throws.TypeOf<ArgumentOutOfRangeException>().With.Property(nameof(ArgumentOutOfRangeException.ParamName)).EqualTo("stride1"), "stride1 below the active row");
+        Assert.That(() => SyntheticTestBench.GenerateDarkGradientChart(threePlane, p0, stride0, p1, stride1, p2, stride2 - 1),
+                    Throws.TypeOf<ArgumentOutOfRangeException>().With.Property(nameof(ArgumentOutOfRangeException.ParamName)).EqualTo("stride2"), "stride2 below the active row");
+
+        Assert.That(() => SyntheticTestBench.GenerateDarkGradientChart(threePlane, p0.AsSpan(0, p0.Length - 1), stride0, p1, stride1, p2, stride2),
+                    Throws.TypeOf<ArgumentException>().With.Property(nameof(ArgumentException.ParamName)).EqualTo("plane0"), "plane0 one byte short");
+        Assert.That(() => SyntheticTestBench.GenerateDarkGradientChart(threePlane, p0, stride0, p1.AsSpan(0, p1.Length - 1), stride1, p2, stride2),
+                    Throws.TypeOf<ArgumentException>().With.Property(nameof(ArgumentException.ParamName)).EqualTo("plane1"), "plane1 one byte short");
+        Assert.That(() => SyntheticTestBench.GenerateDarkGradientChart(threePlane, p0, stride0, p1, stride1, p2.AsSpan(0, p2.Length - 1), stride2),
+                    Throws.TypeOf<ArgumentException>().With.Property(nameof(ArgumentException.ParamName)).EqualTo("plane2"), "plane2 one byte short");
+
+        // 3 平面格式缺失 V 平面：stride2 = 0 小于有效行宽；2 平面格式保持默认 plane2 即可。
+        Assert.That(() => SyntheticTestBench.GenerateDarkGradientChart(threePlane, p0, stride0, p1, stride1), Throws.TypeOf<ArgumentOutOfRangeException>(), "missing V plane");
+        Assert.That(() => SyntheticTestBench.GenerateDarkGradientChart(twoPlane, p0, twoPlane.GetPlaneRowBytes(0), uv, twoPlane.GetPlaneRowBytes(1)), Throws.Nothing, "two-plane format without plane2");
+    }
+
+    /// <summary>
+    ///     <para>验证 <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> 与全部 <c>Dark*</c> 查询方法（常量、分区行数、条索引、顶区真值、条值、理想斜坡、笔画真值、元素矩形、字模像素、描述符工厂）在预热后托管堆分配为 0 字节。</para>
+    ///     <para>Verifies <see cref="SyntheticTestBench.GenerateDarkGradientChart(VideoFrameDescriptor, Span{byte}, int, Span{byte}, int, Span{byte}, int)" /> and every <c>Dark*</c> query (constants, region rows, bar index, top truth, bar value, ideal ramp, stroke truth, element rectangles, glyph pixels, the descriptor factory) allocate zero managed bytes after warm-up.</para>
+    /// </summary>
+    [Test]
+    public void SyntheticTestBench_DarkGradientChartGeneratorAndLookupsDoNotAllocateAfterWarmup()
+    {
+        const int width         = 64;
+        const int height        = 320;
+        const int warmupRounds  = 200;
+        const int measureRounds = 40;
+
+        VideoFrameDescriptor[] descriptors =
+        [
+            SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.Yuv420P, TransferFunction.Srgb, width, height),
+            SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.Nv12, TransferFunction.Pq, width, height),
+            SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.Yuv420P10Le, TransferFunction.Srgb, width, height),
+            SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.P010, TransferFunction.Pq, width, height),
+        ];
+
+        // 预分配足以容纳最大平面的复用缓冲区（按 10-bit 亮度与色度平面的最大行宽估计），并预填 0xEE 以便确认生成器确实改写了缓冲区。
+        byte[] plane0 = new byte[width * height * 2];
+        byte[] plane1 = new byte[width * height];
+        byte[] plane2 = new byte[width * height / 2];
+        Array.Fill(plane0, (byte)0xEE);
+        Array.Fill(plane1, (byte)0xEE);
+        Array.Fill(plane2, (byte)0xEE);
+
+        byte warmup = 0xEE;
+        for (int round = 0; round < warmupRounds; round++) warmup = GenerateDarkCharts(descriptors, 1, plane0, plane1, plane2);
+        Assert.That(warmup, Is.Not.EqualTo(0xEE), "warm-up must actually overwrite the reused buffers");
+
+        long before         = GC.GetAllocatedBytesForCurrentThread();
+        byte generatorByte  = GenerateDarkCharts(descriptors, measureRounds, plane0, plane1, plane2);
+        long generatorBytes = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        // 查询是无副作用的纯函数调用，优化构建可能对循环内的调用重新调度：预热与测量经由不内联的同一份已编译代码执行。
+        float lookupWarmup = 0f;
+        for (int round = 0; round < 20; round++) lookupWarmup += SumDarkChartLookups(measureRounds);
+        Assert.That(lookupWarmup, Is.GreaterThan(0f), "lookup warm-up must actually run");
+
+        long  beforeLookups = GC.GetAllocatedBytesForCurrentThread();
+        float lookupSum     = SumDarkChartLookups(measureRounds);
+        long  lookupBytes   = GC.GetAllocatedBytesForCurrentThread() - beforeLookups;
+
+        Assert.That(generatorByte, Is.Not.EqualTo(0xEE), "measured generator rounds must actually run");
+        Assert.That(generatorBytes, Is.Zero, $"GenerateDarkGradientChart allocated {generatorBytes} bytes on the managed heap over {measureRounds} rounds x {descriptors.Length} formats");
+        Assert.That(lookupSum, Is.GreaterThan(0f), "measured lookups must actually run");
+        Assert.That(lookupBytes, Is.Zero, $"the Dark* lookups allocated {lookupBytes} bytes on the managed heap over {measureRounds} rounds");
+    }
+
+    // 以紧凑步长生成暗场渐变图，返回三个平面（2 平面格式的 plane2 为空数组）。
+    private static (byte[] Plane0, byte[] Plane1, byte[] Plane2) GenerateDarkGradientChartCompact(VideoFrameDescriptor descriptor)
+    {
+        byte[] plane0 = new byte[descriptor.GetCompactPlaneSize(0)];
+        byte[] plane1 = new byte[descriptor.GetCompactPlaneSize(1)];
+        byte[] plane2 = descriptor.PlaneCount == 3 ? new byte[descriptor.GetCompactPlaneSize(2)] : [];
+        int    stride2 = descriptor.PlaneCount == 3 ? descriptor.GetPlaneRowBytes(2) : 0;
+
+        SyntheticTestBench.GenerateDarkGradientChart(descriptor,
+                                                     plane0, descriptor.GetPlaneRowBytes(0),
+                                                     plane1, descriptor.GetPlaneRowBytes(1),
+                                                     plane2, stride2);
+
+        return (plane0, plane1, plane2);
+    }
+
+    // 中性灰 v 按描述符的矩阵、范围与位深编码后的 Y' 码值；中性灰三通道相等，Y' 与所用矩阵无关。
+    private static ushort EncodeGrayLumaCode(VideoFrameDescriptor descriptor, float value) =>
+        ColorPipelineMath.RgbToYuvCode(value, value, value, descriptor.ColorMatrix, descriptor.ColorRange, descriptor.BitDepth).Y;
+
+    // 独立手算的灰度 Y' 码值（不经 RgbToYuvCode）：窄范围 8-bit 为 round(16 + 219·v)，10-bit 为 round(64 + 876·v)。
+    private static ushort HandDerivedGrayLumaCode(double nonLinearValue, int bitDepth) =>
+        (ushort)Math.Round(bitDepth == 8 ? 16.0 + 219.0 * nonLinearValue : 64.0 + 876.0 * nonLinearValue, MidpointRounding.AwayFromZero);
+
+    // 快速读取亮度码值，不做逐采样断言（存储合法性由 CountInvalidTenBitStorage 汇总检查）：
+    // 8-bit 取字节；Yuv420P10Le 取 16 位小端；P010 取 16 位小端后右移 6 位还原为 10-bit 码值。
+    private static ushort ReadLumaCode(PixelFormat format, ReadOnlySpan<byte> plane0, int stride0, int x, int y)
+    {
+        if (format is PixelFormat.Yuv420P or PixelFormat.Nv12) return plane0[y * stride0 + x];
+
+        ushort raw = BinaryPrimitives.ReadUInt16LittleEndian(plane0.Slice(y * stride0 + x * 2, 2));
+        return format == PixelFormat.P010 ? (ushort)(raw >> 6) : raw;
+    }
+
+    // 快速读取色度码值（还原为位深范围内的有效码值），不做逐采样断言。
+    private static (ushort Cb, ushort Cr) ReadChromaCode(
+        PixelFormat format, ReadOnlySpan<byte> plane1, int stride1, ReadOnlySpan<byte> plane2, int stride2, int cx, int cy)
+    {
+        switch (format)
+        {
+            case PixelFormat.Yuv420P:
+                return (plane1[cy * stride1 + cx], plane2[cy * stride2 + cx]);
+
+            case PixelFormat.Nv12:
+            {
+                int offset = cy * stride1 + cx * 2;
+                return (plane1[offset], plane1[offset + 1]);
+            }
+
+            case PixelFormat.Yuv420P10Le:
+                return (BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(cy * stride1 + cx * 2, 2)),
+                        BinaryPrimitives.ReadUInt16LittleEndian(plane2.Slice(cy * stride2 + cx * 2, 2)));
+
+            default:
+            {
+                int    offset = cy * stride1 + cx * 4;
+                ushort rawCb  = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(offset, 2));
+                ushort rawCr  = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(offset + 2, 2));
+                return ((ushort)(rawCb >> 6), (ushort)(rawCr >> 6));
+            }
+        }
+    }
+
+    // 统计 10-bit 平面中不合规的 16 位存储值个数：Yuv420P10Le 要求不超过 1023，P010 要求低 6 位为 0；8-bit 格式恒为 0。
+    private static int CountInvalidTenBitStorage(PixelFormat format, ReadOnlySpan<byte> plane)
+    {
+        if (format is PixelFormat.Yuv420P or PixelFormat.Nv12) return 0;
+
+        int invalid = 0;
+        for (int offset = 0; offset + 1 < plane.Length; offset += 2)
+        {
+            ushort raw = BinaryPrimitives.ReadUInt16LittleEndian(plane.Slice(offset, 2));
+            if (format == PixelFormat.Yuv420P10Le ? raw > 1023 : (raw & 0x3F) != 0) invalid++;
+        }
+
+        return invalid;
+    }
+
+    // 按文档布局重建一行文字的笔画图案：字模 5×7；1 px 版每个字模像素占 1 px、字符间距 1 px，
+    // 2 px 版每个字模像素放大为 2×2、字符间距 2 px；超出最后一个字符的列不是笔画。
+    private static bool IsDarkTextStroke(SyntheticTestBench.DarkTextElement element, int localX, int localY)
+    {
+        int scale       = element == SyntheticTestBench.DarkTextElement.HighContrast2Px ? 2 : 1;
+        int pitch       = (DarkGlyphWidth + 1) * scale;
+        int charIndex   = localX / pitch;
+        int glyphColumn = localX % pitch / scale;
+
+        return charIndex < DarkTextLine.Length && glyphColumn < DarkGlyphWidth &&
+               SyntheticTestBench.GetDarkTextGlyphPixel(DarkTextLine[charIndex], glyphColumn, localY / scale);
+    }
+
+    // 用预填 0xAA 哨兵、按格式手工估算容量的缓冲区调用暗场渐变图生成器，断言其拒绝该帧尺寸且未写入任何字节。
+    // expectedParamName 非空时（来自生成器自身的尺寸校验）另断言异常的 ParamName 与消息片段；
+    // 为空时只断言异常类型（奇数高度来自 VideoFrameDescriptor.Validate()）。
+    private static void AssertDarkChartSizeRejected(
+        PixelFormat format, int width, int height, string? expectedParamName, string? expectedMessageFragment)
+    {
+        const byte sentinel = 0xAA;
+
+        VideoFrameDescriptor descriptor = SyntheticTestBench.CreateDarkGradientChartDescriptor(format, TransferFunction.Srgb, width, height);
+
+        // 奇数高度的描述符无法经 GetPlaneRowBytes 求行宽（它同样校验偶数尺寸），缓冲容量按格式手工估算。
+        bool isThreePlane  = format is PixelFormat.Yuv420P or PixelFormat.Yuv420P10Le;
+        int bytesPerSample = format is PixelFormat.Yuv420P10Le or PixelFormat.P010 ? 2 : 1;
+        int chromaRowBytes = format switch
+        {
+            PixelFormat.Yuv420P     => width / 2,
+            PixelFormat.Nv12        => width,
+            PixelFormat.Yuv420P10Le => width,
+            _                       => width * 2,
+        };
+        int chromaRows = (height + 1) / 2;
+        int stride0    = width * bytesPerSample;
+        int stride1    = chromaRowBytes;
+        int stride2    = isThreePlane ? chromaRowBytes : 0;
+
+        byte[][] planes =
+        [
+            new byte[stride0 * height],
+            new byte[stride1 * chromaRows],
+            isThreePlane ? new byte[stride2 * chromaRows] : [],
+        ];
+        foreach (byte[] plane in planes) Array.Fill(plane, sentinel);
+
+        string                       label    = $"{format} {width}x{height}";
+        ArgumentOutOfRangeException exception = Assert.Throws<ArgumentOutOfRangeException>(() =>
+            SyntheticTestBench.GenerateDarkGradientChart(descriptor, planes[0], stride0, planes[1], stride1, planes[2], stride2))!;
+        Assert.That(exception, Is.Not.Null, $"{label}: an ArgumentOutOfRangeException must be thrown");
+
+        if (expectedParamName is not null)
+        {
+            Assert.That(exception.ParamName, Is.EqualTo(expectedParamName), $"{label}: ParamName");
+            Assert.That(exception.Message, Does.Contain(expectedMessageFragment), $"{label}: message");
+        }
+
+        int overwritten = 0;
+        foreach (byte[] plane in planes) overwritten += CountBytesOtherThan(plane, sentinel);
+        Assert.That(overwritten, Is.Zero, $"{label}: bytes written into a rejected frame = {overwritten}");
+    }
+
+    // 统计字节中不等于 value 的个数（汇总后一次断言，避免对整帧逐字节断言）。
+    private static int CountBytesOtherThan(ReadOnlySpan<byte> bytes, byte value)
+    {
+        int count = 0;
+        foreach (byte b in bytes)
+        {
+            if (b != value) count++;
+        }
+
+        return count;
+    }
+
+    // 把 4 种像素格式的最小尺寸暗场渐变图依次写入预分配缓冲区（紧凑步长），重复 rounds 轮，返回缓冲区的第 2 个字节。
+    // 不内联使预热与测量执行同一份已编译代码，任何首次执行的运行时开销都落在预热区间。
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte GenerateDarkCharts(VideoFrameDescriptor[] descriptors, int rounds, byte[] plane0, byte[] plane1, byte[] plane2)
+    {
+        for (int round = 0; round < rounds; round++)
+        {
+            foreach (VideoFrameDescriptor descriptor in descriptors)
+            {
+                SyntheticTestBench.GenerateDarkGradientChart(descriptor,
+                                                             plane0, descriptor.GetPlaneRowBytes(0),
+                                                             plane1, descriptor.GetPlaneRowBytes(1),
+                                                             plane2, descriptor.PlaneCount == 3 ? descriptor.GetPlaneRowBytes(2) : 0);
+            }
+        }
+
+        return plane0[1];
+    }
+
+    // 连续执行若干轮查询并累加结果。不内联使预热与测量执行同一份已编译代码。
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static float SumDarkChartLookups(int rounds)
+    {
+        float sum = 0f;
+        for (int round = 0; round < rounds; round++) sum += SumDarkChartLookups();
+        return sum;
+    }
+
+    // 对暗场渐变图的全部公开查询各取一个返回值求和，用于分配量测量；元素枚举不用反射，逐项列出。
+    private static float SumDarkChartLookups()
+    {
+        float sum = 0f;
+
+        sum += SyntheticTestBench.DarkGradientMaxValue + SyntheticTestBench.DarkGradientHdrMaxValue + SyntheticTestBench.DarkBandedStepHeight;
+        sum += SyntheticTestBench.DarkTextBackgroundValue + SyntheticTestBench.DarkTextMidContrastValue + SyntheticTestBench.DarkTextHighContrastValue;
+        sum += SyntheticTestBench.DarkBandedStepCount + SyntheticTestBench.DarkGradientChartMinWidth + SyntheticTestBench.DarkGradientChartMinHeight;
+
+        sum += SyntheticTestBench.GetDarkGradientTopHeight(720) + SyntheticTestBench.GetDarkBandedHeight(720);
+
+        for (int x = 0; x < 1280; x += 7)
+        {
+            sum += SyntheticTestBench.GetDarkBandedBarIndex(x, 1280);
+            sum += SyntheticTestBench.GetDarkGradientTopValue(x, 1280, TransferFunction.Srgb);
+            sum += SyntheticTestBench.GetDarkGradientTopValue(x, 1280, TransferFunction.Pq);
+            sum += SyntheticTestBench.GetDarkBandedIdealValue(x, 1280, TransferFunction.Srgb);
+        }
+
+        for (int bar = 0; bar < SyntheticTestBench.DarkBandedStepCount; bar++) sum += SyntheticTestBench.GetDarkBandedStepValue(bar, TransferFunction.Pq);
+
+        // 四个元素逐项列出：不用反射，也不在查询路径上分配数组。
+        sum += SumDarkTextElement(SyntheticTestBench.DarkTextElement.HighContrast1Px);
+        sum += SumDarkTextElement(SyntheticTestBench.DarkTextElement.Grid);
+        sum += SumDarkTextElement(SyntheticTestBench.DarkTextElement.MidContrast1Px);
+        sum += SumDarkTextElement(SyntheticTestBench.DarkTextElement.HighContrast2Px);
+
+        for (int glyphY = 0; glyphY < DarkGlyphHeight; glyphY++)
+        {
+            for (int glyphX = 0; glyphX < DarkGlyphWidth; glyphX++)
+            {
+                if (SyntheticTestBench.GetDarkTextGlyphPixel(DarkTextLine[glyphY], glyphX, glyphY)) sum += 1;
+            }
+        }
+
+        VideoFrameDescriptor descriptor = SyntheticTestBench.CreateDarkGradientChartDescriptor(PixelFormat.P010, TransferFunction.Pq);
+        sum += descriptor.Width + descriptor.Height + descriptor.HdrMetadata.MaxContentLightLevel;
+
+        return sum;
+    }
+
+    // 单个细线元素的矩形与笔画真值之和，用于分配量测量。
+    private static float SumDarkTextElement(SyntheticTestBench.DarkTextElement element)
+    {
+        (int x, int y, int width, int height) = SyntheticTestBench.GetDarkTextRegion(1280, 720, element);
+        return x + y + width + height + SyntheticTestBench.GetDarkTextStrokeValue(element);
     }
 
     // 构造 28×8 的 PQ 阶梯图描述符（每阶 2 px、每块 4 px）或 70×8 的 HLG 测试图描述符（每阶 7 px、每块 10 px）。
