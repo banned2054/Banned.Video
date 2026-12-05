@@ -43,11 +43,11 @@ Banned.Video.slnx
 | --- | --- |
 | `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放。Core 中唯一定义的 GPU 抽象。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着表面后建立。 |
 | `NativeSurfaceHandle` | 纯值类型跨平台原生表面句柄（Win32 `HWND`/`HINSTANCE`、Xlib `Display`/`Window`、Wayland `Display`/`Surface`、Android `ANativeWindow`、Apple `CAMetalLayer`），用于解耦 UI 框架与渲染后端。 |
-| `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、10-bit 归一化与 `R8G8_UNORM` 解包、Catmull-Rom 权重、SMPTE ST.2084 PQ EOTF/OETF、BT.2100 HLG OETF/逆 OETF/OOTF、BT.2390 PQ 域 Hermite 滚降、CIE 1931 色域矩阵推导（BT.2020/BT.601 → BT.709）与保亮度去饱和、sRGB/BT.1886 EOTF/OETF，以及 `ComputeHdrToneMapParameters` 与内容峰值、HLG OOTF 参考显示峰值的独立解析（SIMD 友好）。 |
+| `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、10-bit 归一化与 `R8G8_UNORM` 解包、Catmull-Rom 权重、SMPTE ST.2084 PQ EOTF/OETF、BT.2100 HLG OETF/逆 OETF/OOTF、BT.2390 PQ 域 Hermite 滚降、CIE 1931 色域矩阵推导（BT.2020/BT.601 → BT.709）与保亮度去饱和、sRGB/BT.1886 EOTF/OETF、`ComputeHdrToneMapParameters` 与内容峰值、HLG OOTF 参考显示峰值的独立解析，以及 Deband 阶段参数解析（`ComputeDebandParameters`）、PCG-RXS-M-XS-32 空间哈希、源像素空间旋转正交对称采样偏移、三重保边度量与多半径累积解析、双线性 `CLAMP_TO_EDGE` 参考采样与 2D CPU 参考 `ApplyDeband`（SIMD 友好、零堆分配）。 |
 | `MpvHookParser` | mpv `.hook` 文件解析（`//!DESC`、`//!HOOK`、`//!BIND`、`//!SAVE`、`//!WIDTH`、`//!WHEN` 等指令）。`[GeneratedRegex]` + `ReadOnlySpan<char>`。 |
 | `RpnEvaluator` | `.hook` 指令参数与 `//!WHEN` 条件的逆波兰表达式求值器。 |
-| `SyntheticTestBench` | 合成测试帧生成（SMPTE 彩条、10-bit PQ 0–10000 nits 14 阶阶梯图与 1000 nits BT.2020 色块、10-bit HLG 阶梯与彩条图、斜线网格；后续补齐暗场渐变与细线文字）。 |
-| 帧与色彩元数据模型 | `VideoFrameDescriptor`（含可选 `HdrMetadata`）、`VideoFramePlane`、`VideoFrameData`、`VideoRenderOptions`（`ScalingFilter`、`PeakNits`、`TargetNits`、`TargetTransfer`、`ToneMappingEnabled`、`OverrideContentPeakNits`）、`HdrMetadata`（MasteringDisplayMax/MinLuminance、MaxCLL、MaxFALL）、`HdrToneMapParameters`（Stage 4 预计算参数与直通判定，含与内容峰值独立的 `HlgReferencePeakNits`）、`PixelFormat`（YUV420P/NV12/YUV420P10LE/P010）、`ScalingFilter`、`ColorPrimaries`、`TransferFunction`、`ColorRange`。 |
+| `SyntheticTestBench` | 合成测试帧生成（SMPTE 彩条、10-bit PQ 0–10000 nits 14 阶阶梯图与 1000 nits BT.2020 色块、10-bit HLG 阶梯与彩条图、斜线网格、1280×720 暗场渐变与细线文字画质验收图）；暗场图三分区为连续暗场渐变、64 条 2-LSB 粗量化对称阶梯与自研 5×7 点阵细线文字（高/中对比 1 px 与 2 px 笔画、细网格），支持四种像素格式与 SDR/PQ 两种模式，并暴露分区边界、逐列 / 逐条真值、理想中心对齐斜坡、文字元素矩形与字模像素查询供单元测试与真窗口自检共享。 |
+| 帧与色彩元数据模型 | `VideoFrameDescriptor`（含可选 `HdrMetadata`）、`VideoFramePlane`、`VideoFrameData`、`VideoRenderOptions`（`ScalingFilter`、`PeakNits`、`TargetNits`、`TargetTransfer`、`ToneMappingEnabled`、`OverrideContentPeakNits`、`DebandEnabled`、`DebandIterations`、`DebandThreshold`、`DebandRange`、`DitherEnabled`）、`HdrMetadata`（MasteringDisplayMax/MinLuminance、MaxCLL、MaxFALL）、`HdrToneMapParameters`（Stage 4 预计算参数与直通判定，含与内容峰值独立的 `HlgReferencePeakNits`）、`DebandParameters`（Stage 2 参数与直通判定）、`DebandIterationEvaluation`（单轮保边评估结果）、`PixelFormat`（YUV420P/NV12/YUV420P10LE/P010）、`ScalingFilter`、`ColorPrimaries`、`TransferFunction`、`ColorRange`。 |
 
 **约束**：不得引用 `Vortice.Vulkan`、Avalonia 或任何图形/UI API 程序集；必须可在纯控制台与单元测试环境中运行。
 
@@ -55,15 +55,17 @@ Banned.Video.slnx
 
 | 组件 | 职责 |
 | --- | --- |
-| `VulkanContext` | Instance / Device / Queue / 1.1 能力探测 / Validation Layer 启停。 |
+| `VulkanContext` | Instance / Device / Queue / 1.1 能力探测 / Validation Layer 启停；设备不可用标记（`IsDeviceUnusable` / `MarkDeviceUnusable`）与完成态未确认的在途资源托管队列（`RetainPendingResources` / `TryReleaseRetainedResources`），状态未确认期间禁止复用与销毁逻辑设备。 |
 | `VulkanSwapchain` / `VulkanFrameSync` | 基于 `NativeSurfaceHandle` 的平台表面创建、Swapchain 重建、2 Frames in Flight、呈现同步（直出模式）。 |
 | `VulkanSharedTextureTarget` | 外部可导出共享纹理呈现目标（Win32 DXGI / Linux DMA-BUF / Apple IOSurface / Android AHardwareBuffer），供 UI 合成器零拷贝叠加渲染（合成模式，M6）。 |
-| `VulkanTexturePool` | 中间纹理与 Staging Buffer 生命周期、格式协商、按尺寸复用；源分辨率域 Ping-Pong 双缓冲 `RGBA16F`（`SourceA` / `SourceB`）与目标分辨率域 `RGBA16F` 中间纹理。 |
+| `VulkanTexturePool` | 中间纹理与 Staging Buffer 生命周期、格式协商、按尺寸复用；源分辨率域 Ping-Pong 双缓冲 `RGBA16F`（`SourceA` / `SourceB`，按 `(帧槽, Ping-Pong 索引)` 平铺、各自独立跟踪布局；Deband 关闭时索引 1 存放色调映射输出，两者同时开启时 Deband 写索引 1、色调映射回写索引 0）与目标分辨率域 `RGBA16F` 中间纹理。 |
+| `VulkanBlueNoiseTexture` | 64×64 `VK_FORMAT_R32_SFLOAT` 蓝噪声纹理：构造期创建图像 / 内存 / 视图 / 采样器（`Nearest` + `Repeat`）与容量 1 的独立描述符池并预填 Staging，`Upload()` 用一次性 `Transient` 命令池与 Fence 提交上传，按 `vkQueueSubmit` / `vkWaitForFences` 结果分流清理；设备丢失或完成态无法确认时标记设备不可用并把在途句柄登记到 `VulkanContext` 的挂起资源队列，禁止复用与该设备销毁直到完成态确认。常驻 `ShaderReadOnlyOptimal`，热路径零更新、零分配。 |
 | `RenderPassCache` | `VkRenderPass` 按附件配置缓存与失效策略；`VkFramebuffer` 与实际附件视图、尺寸同生命周期。 |
 | `StagingFrameUploader` | YUV/P010 平面上传、Stride 对齐、双帧槽持久映射 Staging Buffer、按帧世代跳过重复上传、按像素格式探测 16-bit 能力（`YUV420P10LE` 仅需 `R16_UNORM`，`P010` 另需 `R16G16_UNORM`）、缺失时回退 `R8G8_UNORM`。 |
 | `VulkanGlsl450Rewriter` | 外部 `.hook` GLSL 改写：补全 `layout(set=0, binding=N)`、UBO/PushConstant、版本与扩展声明。 |
 | `ShadercCompiler` | `[LibraryImport]` 调用 `shaderc`，SPIR-V 哈希缓存与持久化。 |
-| 内置 GLSL 450 着色器 | `Shaders/` 下的矩阵、Deband、HDR、缩放、抖动着色器源码与 MSBuild `glslc` 编译管线。 |
+| `BlueNoiseLut` | 洁净室 Ulichney (1993) Void-and-Cluster 64×64 蓝噪声：进程内以环面高斯核与 `ArrayPool` 临时缓冲一次性构造 `0..4095` 秩表并缓存，暴露零均值居中偏移表（`(rank + 0.5)/4096 − 0.5`）、按 64 周期环绕的偏移查询与逐通道显式保住 `0.0` / `1.0` 端点的 CPU 有序抖动参考 `ApplyOrderedDither`；访问零分配。 |
+| 内置 GLSL 450 着色器 | `Shaders/` 下的矩阵、Deband、HDR、缩放、抖动着色器源码与 MSBuild `glslc` 编译管线（含 `deband.frag` 单 Pass 多半径对称 4 点采样，与 `present_video.frag` 的同尺寸 `texelFetch` + `set = 1` 蓝噪声 + 逐通道端点保真抖动）。 |
 
 **约束**：只通过 `IVideoRenderEngine` 对外暴露；严禁引用任何 UI 框架包；不向 Core 泄漏任何 Vulkan 类型。
 
@@ -158,13 +160,15 @@ Banned.Video.slnx
 
 **验收状态**：Windows 必验项已通过——Debug/Release 冷构建 0 Error、0 Warning；5 个内置着色器（`fullscreen.vert.spv`、`yuv_to_rgb.frag.spv`、`hdr_tonemap.frag.spv`、`scale.frag.spv`、`present_video.frag.spv`）全部通过 `spirv-val --target-env vulkan1.1`；NUnit 409/409 PASS（Debug / Release，原 45 + M3 新增 364）；Sandbox 自动化自检 72/72 PASS（Debug / Release，保留全部 24 条 M2 回归项、新增 16 条 M3 HDR 自检项，并补充场景守卫、同色域裁切与 Letterbox 宽度约束等 32 条检查）；PQ 14 阶采样（Peak=10000 → Target=203 nits，sRGB，BT.2390 开启）`maxDiff=0`（`0 nits -> 0/0`、`100 nits -> 164/164`、`203 nits -> 195/195`、`1000 nits -> 241/241`、`10000 nits -> 255/255`，`P010` 路径完全一致）；Letterbox 宽度约束实测 `widthConstrained=True`，视频区由 2070 px 收窄至预期 652 px 并保持水平居中，上下黑边最大通道值为 0，清除约束后恢复 2070 px；Debug 模式下 `ValidationLayer` 与 `HdrValidationLayer` 均为 0 Error / 0 Warning；稳态渲染热路径 HDR（PQ 10000→203）与 SDR 均为 0 B/frame（80 帧稳态统计）；`HdrToneMapPushConstants` 为 80 字节（5 × `vec4` / `ivec4`）。受环境限制尚未执行的取证项见 §5。
 
-### Milestone 4：动漫画质核心（Deband + 蓝噪声 Dithering）`[ ]`
+### Milestone 4：动漫画质核心（Deband + 蓝噪声 Dithering）`[x]`
 
-- [ ] 随机对称 4 点采样 Deband，置于缩放与 `MAIN` `.hook` 之前。
-- [ ] 内嵌 64×64 蓝噪声有序抖动，置于写入呈现目标前最后一步。
-- [ ] 沙盒实时开关与强度调节。
+- [x] 随机对称 4 点采样 Deband，置于缩放与 `MAIN` `.hook` 之前。
+- [x] 内嵌 64×64 蓝噪声有序抖动，置于写入呈现目标前最后一步。
+- [x] 沙盒实时开关与强度调节。
 
 **验收标准**：10-bit 暗场渐变图色带消除；细线文字不糊、无蠕变噪点。
+
+**验收状态**：Windows 必验项已通过——6 个内置着色器（新增 `deband.frag.spv`、升级 `present_video.frag.spv`）全部通过 `spirv-val --target-env vulkan1.1`（Debug / Release 各 6/6）；Debug 与 Release 全解决方案构建 0 Error、0 Warning；NUnit 564/564 PASS（Debug / Release，原 409 + M4 新增 155）；Sandbox 自动化自检 **101/101 PASS**（Debug、Release 与 NativeAOT 单文件产物各一次，保留全部 72 条 M2/M3 回归项，新增 9 条 M4 设计行、5 条画质场景守卫行与 5 条纯逻辑自检行）；10-bit 暗场渐变开抖动后列均值 RMSE 由 0.2851 LSB 降至 0.0585（比值 0.205，阈值 0.65）、8×64 块均值 RMSE 0.0447 LSB（阈值 0.08），96.8% 的列出现垂直起伏；2-LSB 粗量化阶梯开 Deband 后行平均轮廓最大跃变由 0.007843 降至 0.000616（比值 0.079，阈值 0.5）；高/中对比 1 px 细线文字笔画峰值衰减 ≤ 2 码、拉普拉斯锐度保留率 ≥ 0.95；静态帧跨 ≥ 20 帧逐像素最大差异 `maxDiff == 0`；PQ 全管线 `(deband, toneMap) = (true, true)` 与其余三种组合均由守卫行实证执行；Debug 模式 Validation Layer 0 Error / 0 Warning；全管线开启稳态热路径 0 B/frame（80 帧统计）；NativeAOT 发布成功并实际启动自检 101/101 PASS。受环境限制尚未执行的取证项见 §5。归档设计见 `Docs/Archive/M4-DebandAndDithering.md`。
 
 ### Milestone 5：mpv `.hook` 编译器与动态多 Pass 渲染图 `[ ]`
 
@@ -212,4 +216,12 @@ Banned.Video.slnx
 - 跨显示器 DPI 运行中切换未验证（已完成 150% 缩放副屏上的静态运行自检；窗口在 100% / 150% 显示器之间移动时的 DPI 切换仍未验证）。
 - 自检以屏幕截屏取证，受外部置顶浮层遮挡影响（可用 `--selftest-screen=<WxH>` 把自检窗口放到空闲显示器上规避）；截屏失败现场落盘、自动重试加固与 GPU 离屏回读替代方案延后。
 
-M4–M6 尚未启动，其工作内容保留在 §4，不在此重复。
+M4 已完成并归档；M5–M6 尚未启动，其工作内容保留在 §4，不在此重复。
+
+以下 M4 受限与未测项待环境或工具就绪后补做，不改变 M4 的 Windows 必验结论：
+
+- Linux / Android / macOS(MoltenVK) 平台未实测（当前仅 Windows + Vulkan 1.1）；`VulkanBlueNoiseTexture` 的一次性提交与设备丢失分流清理只在 Windows 驱动上运行过。
+- 设备丢失 / 完成态无法确认的分支（`MarkDeviceUnusable` → 挂起资源托管）只做了静态走查与编译验证，未在真实设备丢失场景下触发。
+- 既有设备丢失路径（`WaitForFrame` 失败、`RenderFrame` 中 `vkDeviceWaitIdle` 非成功、Swapchain 重建异常）仍未标记设备不可用，仅蓝噪声上传路径接入；该扩展待后续里程碑处理。
+- 自检的抖动关闭判据兼容 `k + 0.5` 半整数舍入边界（Catmull-Rom 垂直权重 `±1 ULP` 差异）与 Vulkan 非整数 UNORM 舍入实现差异；居中蓝噪声偏移 `[-0.5, +0.5)` 按 Vulkan 规范推荐的就近舍入保持零偏置（若个别驱动采用向下截断转换，非 `0/1` 内部值理论均值存在约 `-0.5 LSB` 偏移，精确 `0`/`1` 端点仍由着色器显式保真），尚未在多厂商显卡上交叉验证。
+- GPU 上 Deband 与 CPU 参考 `ApplyDeband` 的数值一致性只通过屏幕度量的比值断言间接验证，未做逐像素离屏回读比对。
