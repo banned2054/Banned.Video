@@ -34,6 +34,7 @@
                             <ComboBoxItem Content="斜线网格 (320×180)" />
                             <ComboBoxItem Content="PQ 阶梯 (0-10000 nits)" />
                             <ComboBoxItem Content="HLG 测试图" />
+                            <ComboBoxItem Content="暗场渐变与细线文字 (1280×720)" />
                         </ComboBox>
                     </StackPanel>
 
@@ -200,6 +201,91 @@
                               Content="BT.2390 Tone Mapping"
                               IsChecked="True"
                               IsCheckedChanged="OnHdrToggleChanged" />
+                </WrapPanel>
+
+                <WrapPanel Orientation="Horizontal"
+                           ItemSpacing="10"
+                           LineSpacing="6">
+                    <CheckBox x:Name="DebandCheckBox"
+                              VerticalAlignment="Center"
+                              Foreground="#D0D8E0"
+                              FontSize="12"
+                              Content="Deband"
+                              IsChecked="False"
+                              IsCheckedChanged="OnQualityToggleChanged" />
+
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Threshold" />
+                        <Slider x:Name="DebandThresholdSlider"
+                                Width="160"
+                                Minimum="0.002"
+                                Maximum="0.080"
+                                TickFrequency="0.002"
+                                IsSnapToTickEnabled="True"
+                                Value="0.016"
+                                ValueChanged="OnDebandThresholdValueChanged" />
+                        <TextBlock x:Name="DebandThresholdText"
+                                   MinWidth="44"
+                                   VerticalAlignment="Center"
+                                   Foreground="#D0D8E0"
+                                   FontSize="12"
+                                   Text="0.016" />
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Range" />
+                        <Slider x:Name="DebandRangeSlider"
+                                Width="160"
+                                Minimum="4"
+                                Maximum="48"
+                                TickFrequency="2"
+                                IsSnapToTickEnabled="True"
+                                Value="16"
+                                ValueChanged="OnDebandRangeValueChanged" />
+                        <TextBlock x:Name="DebandRangeText"
+                                   MinWidth="36"
+                                   VerticalAlignment="Center"
+                                   Foreground="#D0D8E0"
+                                   FontSize="12"
+                                   Text="16 px" />
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Iter" />
+                        <ComboBox x:Name="DebandIterationsComboBox"
+                                  Width="72"
+                                  FontSize="12"
+                                  SelectedIndex="0"
+                                  SelectionChanged="OnDebandIterationsChanged">
+                            <ComboBoxItem Content="1" />
+                            <ComboBoxItem Content="2" />
+                            <ComboBoxItem Content="3" />
+                            <ComboBoxItem Content="4" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <CheckBox x:Name="DitherCheckBox"
+                              VerticalAlignment="Center"
+                              Foreground="#D0D8E0"
+                              FontSize="12"
+                              Content="Blue-Noise Dither"
+                              IsChecked="True"
+                              IsCheckedChanged="OnQualityToggleChanged" />
                 </WrapPanel>
 
                 <TextBlock x:Name="DiagnosticsText"

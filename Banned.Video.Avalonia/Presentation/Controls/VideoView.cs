@@ -45,6 +45,7 @@ public sealed class VideoView : NativeControlHost
     private int _warmupFrames;
     private bool _surfaceAttached;
     private bool _inVisualTree;
+    private bool _renderPaused;
     private bool _scheduleFailed;
     private string? _lastError;
 
@@ -83,6 +84,33 @@ public sealed class VideoView : NativeControlHost
     ///     <para>Gets the number of hot-path frames sampled for allocation statistics after warm-up completed.</para>
     /// </summary>
     internal int SteadyStateFrames { get; private set; }
+
+    /// <summary>
+    ///     <para>暂停或恢复内部帧调度定时器，供沙盒自动化自检在单步呈现期间冻结后台帧推进。</para>
+    ///     <para>Pauses or resumes the internal frame scheduling timer so sandbox self-tests can freeze background frame advancement during single-step presentation.</para>
+    /// </summary>
+    /// <param name="paused">
+    ///     <para>为 <see langword="true" /> 时停止自动帧调度，为 <see langword="false" /> 且控件仍在可视树内时恢复调度。</para>
+    ///     <para><see langword="true" /> stops automatic frame scheduling; <see langword="false" /> resumes scheduling when the control is attached to the visual tree.</para>
+    /// </param>
+    internal void SetRenderPaused(bool paused)
+    {
+        _renderPaused = paused;
+        if (paused)
+        {
+            _renderTimer.Stop();
+        }
+        else if (_inVisualTree && !_scheduleFailed)
+        {
+            _renderTimer.Start();
+        }
+    }
+
+    /// <summary>
+    ///     <para>在 UI 线程同步推进并呈现单帧，供自动化自检配合 <see cref="SetRenderPaused" /> 精确控制奇偶帧提交。</para>
+    ///     <para>Advances and presents a single frame synchronously on the UI thread, paired with <see cref="SetRenderPaused" /> for deterministic odd/even frame verification in self-tests.</para>
+    /// </summary>
+    internal void RenderSingleFrame() => OnRenderTick(null, EventArgs.Empty);
 
     /// <summary>
     ///     <para>创建原生子窗口控件并缓存其句柄；新句柄必须重新建立呈现表面，因此同时清空已附着状态与尺寸缓存。</para>
@@ -137,7 +165,7 @@ public sealed class VideoView : NativeControlHost
         _scheduleFailed = false;
         _lastError      = null;
         EnsureTopLevel();
-        _renderTimer.Start();
+        if (!_renderPaused) _renderTimer.Start();
     }
 
     /// <summary>

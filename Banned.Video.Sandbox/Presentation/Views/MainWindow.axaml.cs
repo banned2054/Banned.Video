@@ -10,6 +10,7 @@ using Banned.Video.Sandbox.Services;
 using Banned.Video.Vulkan.Models;
 using Banned.Video.Vulkan.Services;
 using System;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -46,6 +47,12 @@ internal enum SandboxPattern
     ///     <para>1280x720 HLG test chart: a 10-step scene-linear gray ramp on top and seven 0.75-amplitude color bars at the bottom.</para>
     /// </summary>
     HlgTestChart = 3,
+
+    /// <summary>
+    ///     <para>1280×720 暗场渐变与细线文字测试图：顶区连续暗场渐变、中区 64 条对称粗量化阶梯、底区点阵文字与细网格。</para>
+    ///     <para>1280x720 dark gradient and fine-line text chart: a continuous dark gradient on top, a symmetric 64-bar coarse staircase in the middle, and dot-matrix text plus a fine grid at the bottom.</para>
+    /// </summary>
+    DarkGradientChart = 4,
 }
 
 /// <summary>
@@ -84,6 +91,44 @@ internal readonly record struct SandboxHdrOptions(
     ///     <para>Gets HDR tuning values matching the render option defaults: a 1000-nit peak, 203-nit target, sRGB output, BT.2390 enabled, and no content peak override.</para>
     /// </summary>
     public static SandboxHdrOptions Default => new(1000f, 203f, TransferFunction.Srgb, true, false);
+}
+
+/// <summary>
+///     <para>沙盒 Deband 与蓝噪声抖动调优控件的一组取值，随缩放滤镜与 HDR 调优项一并写入渲染选项下发给后端。</para>
+///     <para>A set of sandbox Deband and blue-noise dithering tuning control values, written into the render options together with the scaling filter and HDR tuning values and applied to the backend.</para>
+/// </summary>
+/// <param name="DebandEnabled">
+///     <para>是否启用源分辨率单 Pass 多半径随机对称 4 点采样 Deband。</para>
+///     <para>Whether the source-resolution single-pass multi-radius random symmetric 4-tap Deband is enabled.</para>
+/// </param>
+/// <param name="DebandIterations">
+///     <para>单 Pass 内的多半径采样轮数，允许范围 <c>[1, 4]</c>；第 <c>i</c> 轮（0 基）最大采样半径为 <paramref name="DebandRange" /> * (i + 1)。</para>
+///     <para>Number of multi-radius sampling iterations within the single pass, allowed within <c>[1, 4]</c>; iteration <c>i</c> (0-based) samples up to <paramref name="DebandRange" /> * (i + 1).</para>
+/// </param>
+/// <param name="DebandThreshold">
+///     <para>归一化信号域保边阈值，允许范围 <c>[0.001, 0.25]</c>；差异低于该值的相邻像素视为色带并参与平滑。</para>
+///     <para>Edge-preserving threshold in the normalized signal domain, allowed within <c>[0.001, 0.25]</c>; neighbors differing by less are treated as banding and take part in smoothing.</para>
+/// </param>
+/// <param name="DebandRange">
+///     <para>首轮基础采样最大半径（源像素单位），允许范围 <c>[1, 64]</c>。</para>
+///     <para>Base maximum sampling radius of the first iteration in source pixels, allowed within <c>[1, 64]</c>.</para>
+/// </param>
+/// <param name="DitherEnabled">
+///     <para>是否在写入最终 UNORM 呈现目标前启用 64×64 蓝噪声有序抖动。</para>
+///     <para>Whether the 64x64 blue-noise ordered dithering is enabled before writing the final UNORM presentation target.</para>
+/// </param>
+internal readonly record struct SandboxQualityOptions(
+    bool  DebandEnabled,
+    int   DebandIterations,
+    float DebandThreshold,
+    float DebandRange,
+    bool  DitherEnabled)
+{
+    /// <summary>
+    ///     <para>获取与渲染选项默认值一致的画质调优取值：Deband 关闭（1 轮、阈值 0.016、半径 16 px），蓝噪声抖动开启。</para>
+    ///     <para>Gets quality tuning values matching the render option defaults: Deband off (1 iteration, a 0.016 threshold, a 16 px range) and blue-noise dithering enabled.</para>
+    /// </summary>
+    public static SandboxQualityOptions Default => new(false, 1, 0.016f, 16f, true);
 }
 
 /// <summary>
@@ -161,6 +206,8 @@ public sealed partial class MainWindow : Window
     private const int DiagonalGridHeight = 180;
     private const int HdrChartWidth = 1280;
     private const int HdrChartHeight = 720;
+    private const int DarkChartWidth = 1280;
+    private const int DarkChartHeight = 720;
 
     private static readonly TimeSpan DiagnosticsInterval = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ReattachDelay = TimeSpan.FromMilliseconds(500);
@@ -172,7 +219,7 @@ public sealed partial class MainWindow : Window
     private readonly EventHandler _reattachTickHandler;
 
     private readonly Panel? _videoHost;
-    private readonly StringBuilder _diagnosticsBuilder = new(768);
+    private readonly StringBuilder _diagnosticsBuilder = new(1024);
     private readonly string? _selfTestReportPath;
     private readonly string? _selfTestScreenSelector;
     private readonly Action<int>? _selfTestCompleted;
@@ -185,14 +232,21 @@ public sealed partial class MainWindow : Window
     private PixelFormat _currentFormat = PixelFormat.Yuv420P;
     private ColorMatrix _currentMatrix = ColorMatrix.Bt709;
     private ColorRange _currentRange = ColorRange.Limited;
-    // 显式指定的描述符原色；为 null 时按色彩矩阵推导（界面只提供矩阵，推导规则见 CreateDescriptor）。
+    // 显式指定的描述符原色；为 null 时取描述符模板的原色，模板也为 null 时按色彩矩阵推导（界面只提供矩阵，推导规则见 CreateDescriptor）。
     private ColorPrimaries? _currentDescriptorPrimaries;
+    // 显式指定的描述符模板；非空时提交帧的传输函数与 HDR 元数据取自它（见 CreateDescriptor），为 null 时按图案取推荐描述符。
+    private VideoFrameDescriptor? _currentDescriptorTemplate;
     private ScalingFilter _currentFilter = ScalingFilter.CatmullRom;
     private float _currentPeakNits = SandboxHdrOptions.Default.PeakNits;
     private float _currentTargetNits = SandboxHdrOptions.Default.TargetNits;
     private TransferFunction _currentTargetTransfer = SandboxHdrOptions.Default.TargetTransfer;
     private bool _currentToneMappingEnabled = SandboxHdrOptions.Default.ToneMappingEnabled;
     private bool _currentOverridePeakNits = SandboxHdrOptions.Default.OverridePeakNits;
+    private bool _currentDebandEnabled = SandboxQualityOptions.Default.DebandEnabled;
+    private int _currentDebandIterations = SandboxQualityOptions.Default.DebandIterations;
+    private float _currentDebandThreshold = SandboxQualityOptions.Default.DebandThreshold;
+    private float _currentDebandRange = SandboxQualityOptions.Default.DebandRange;
+    private bool _currentDitherEnabled = SandboxQualityOptions.Default.DitherEnabled;
     private VideoFrameDescriptor _lastSubmittedDescriptor;
 
     private SelfTestRunner? _selfTestRunner;
@@ -380,12 +434,12 @@ public sealed partial class MainWindow : Window
         ApplyConfiguration(pattern, format, matrix, range, filter, forcePacked10BitFallback, SandboxHdrOptions.Default);
 
     /// <summary>
-    ///     <para>以编程方式切换测试图、像素格式、色彩矩阵、采样范围、缩放滤镜、10-bit 强制回退开关与 HDR 调优项，并同步更新界面控件与渲染后端。</para>
-    ///     <para>Programmatically applies the test pattern, pixel format, color matrix, color range, scaling filter, 10-bit forced fallback toggle, and HDR tuning values, updating both UI controls and the render backend.</para>
+    ///     <para>以编程方式切换测试图、像素格式、色彩矩阵、采样范围、缩放滤镜、10-bit 强制回退开关与 HDR 调优项，并可选地更新 Deband / 蓝噪声抖动调优项与描述符模板，随后同步界面控件与渲染后端。</para>
+    ///     <para>Programmatically applies the test pattern, pixel format, color matrix, color range, scaling filter, 10-bit forced fallback toggle, and HDR tuning values, optionally updates the Deband / blue-noise dithering tuning values and the descriptor template, and then updates both UI controls and the render backend.</para>
     /// </summary>
     /// <remarks>
-    ///     <para>HDR 调优项只进入渲染选项；仅当测试图、像素格式、色彩矩阵、采样范围或描述符原色变化时才重新生成并上传测试帧。</para>
-    ///     <para>HDR tuning values only feed the render options; the test frame is regenerated and uploaded only when the pattern, pixel format, color matrix, color range, or descriptor primaries change.</para>
+    ///     <para>HDR 与 Deband / 蓝噪声抖动调优项只进入渲染选项；仅当测试图、像素格式、色彩矩阵、采样范围、描述符原色或描述符模板变化时才重新生成并上传测试帧。</para>
+    ///     <para>HDR and Deband / blue-noise dithering tuning values only feed the render options; the test frame is regenerated and uploaded only when the pattern, pixel format, color matrix, color range, descriptor primaries, or descriptor template changes.</para>
     /// </remarks>
     /// <param name="pattern">
     ///     <para>目标合成测试图类型。</para>
@@ -416,8 +470,16 @@ public sealed partial class MainWindow : Window
     ///     <para>Target HDR tuning values.</para>
     /// </param>
     /// <param name="descriptorPrimaries">
-    ///     <para>可选：提交帧的描述符所声明的三原色色域；为 <see langword="null" /> 时按 <paramref name="matrix" /> 的常规搭配推导。</para>
-    ///     <para>Optional: the color primaries declared by the submitted frame descriptor; when <see langword="null" />, they are derived from the conventional pairing of <paramref name="matrix" />.</para>
+    ///     <para>可选：提交帧的描述符所声明的三原色色域；为 <see langword="null" /> 时依次取 <paramref name="descriptorTemplate" /> 的原色、再按 <paramref name="matrix" /> 的常规搭配推导。</para>
+    ///     <para>Optional: the color primaries declared by the submitted frame descriptor; when <see langword="null" />, the primaries of <paramref name="descriptorTemplate" /> are used if it is given, and otherwise they are derived from the conventional pairing of <paramref name="matrix" />.</para>
+    /// </param>
+    /// <param name="qualityOptions">
+    ///     <para>可选：Deband 与蓝噪声抖动的调优取值；为 <see langword="null" /> 时这组字段保持现值，对应的界面控件也不改动。</para>
+    ///     <para>Optional: the Deband and blue-noise dithering tuning values; when <see langword="null" />, these fields keep their current values and the corresponding controls are left untouched.</para>
+    /// </param>
+    /// <param name="descriptorTemplate">
+    ///     <para>可选：提交帧描述符的模板，只借用其传输函数、HDR 静态元数据与原色回退值；宽高、像素格式、矩阵与范围仍由其余参数决定。为 <see langword="null" /> 时清除已有模板，传输函数与 HDR 元数据按图案取推荐描述符。</para>
+    ///     <para>Optional: the template for the submitted frame descriptor; only its transfer function, static HDR metadata, and fallback primaries are borrowed, while the size, pixel format, matrix, and range still come from the other parameters. When <see langword="null" />, any existing template is cleared and the transfer function and HDR metadata are taken from the recommended descriptor of the pattern.</para>
     /// </param>
     internal void ApplyConfiguration(
         SandboxPattern pattern,
@@ -427,20 +489,24 @@ public sealed partial class MainWindow : Window
         ScalingFilter filter,
         bool forcePacked10BitFallback,
         SandboxHdrOptions hdrOptions,
-        ColorPrimaries? descriptorPrimaries = null)
+        ColorPrimaries? descriptorPrimaries = null,
+        SandboxQualityOptions? qualityOptions = null,
+        VideoFrameDescriptor? descriptorTemplate = null)
     {
         bool frameChanged =
             _currentPattern != pattern ||
             _currentFormat != format ||
             _currentMatrix != matrix ||
             _currentRange != range ||
-            _currentDescriptorPrimaries != descriptorPrimaries;
+            _currentDescriptorPrimaries != descriptorPrimaries ||
+            _currentDescriptorTemplate != descriptorTemplate;
 
         _currentPattern             = pattern;
         _currentFormat              = format;
         _currentMatrix              = matrix;
         _currentRange               = range;
         _currentDescriptorPrimaries = descriptorPrimaries;
+        _currentDescriptorTemplate  = descriptorTemplate;
         _currentFilter              = filter;
 
         _currentPeakNits           = hdrOptions.PeakNits;
@@ -465,6 +531,10 @@ public sealed partial class MainWindow : Window
             TargetNitsComboBox.SelectedIndex     = ToTargetNitsIndex(hdrOptions.TargetNits);
             TargetTransferComboBox.SelectedIndex = hdrOptions.TargetTransfer == TransferFunction.Bt1886 ? 1 : 0;
             ToneMappingCheckBox.IsChecked        = hdrOptions.ToneMappingEnabled;
+
+            // 未给出画质调优项时保持字段与控件的现值。
+            if (qualityOptions is { } quality)
+                WriteQualityState(quality);
         }
         finally
         {
@@ -481,6 +551,165 @@ public sealed partial class MainWindow : Window
         }
 
         UpdateDiagnostics();
+    }
+
+    /// <summary>
+    ///     <para>不重新提交帧，仅更新 Deband 与蓝噪声抖动的调优状态：写入字段、同步界面的 5 个画质控件，并把新的渲染选项下发给已初始化的后端；窗口与当前测试图保持不变。</para>
+    ///     <para>Updates the Deband and blue-noise dithering tuning state without resubmitting the frame: writes the fields, synchronizes the five quality controls, and pushes the new render options to an initialized backend; the window and the current test pattern stay unchanged.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>渲染选项先按传入取值构造并校验，成功后才改动字段与控件；取值非法时抛出异常，窗口保持调用前的状态而不留下半套更新。</para>
+    ///     <para>The render options are built and validated from the given values first, and the fields and controls change only after that succeeds; invalid values throw and leave the window in its pre-call state instead of a half-applied update.</para>
+    /// </remarks>
+    /// <param name="options">
+    ///     <para>目标 Deband 与蓝噪声抖动调优取值。</para>
+    ///     <para>Target Deband and blue-noise dithering tuning values.</para>
+    /// </param>
+    /// <exception cref="ObjectDisposedException">
+    ///     <para>窗口已关闭。</para>
+    ///     <para>The window has been closed.</para>
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="options" /> 未通过 <see cref="VideoRenderOptions.Validate" />：迭代轮数不在 <c>[1, 4]</c>，或阈值、半径不是有限值或超出各自允许范围。</para>
+    ///     <para><paramref name="options" /> fails <see cref="VideoRenderOptions.Validate" />: the iteration count is outside <c>[1, 4]</c>, or the threshold or range is non-finite or outside its allowed range.</para>
+    /// </exception>
+    internal void ApplyQualityOptions(SandboxQualityOptions options)
+    {
+        ObjectDisposedException.ThrowIf(_closed, this);
+
+        // 先按候选值构造并校验渲染选项：非法值在改动任何字段与控件之前抛出；校验通过后下发的就是这个实例，字段、控件与后端取值保持一致。
+        VideoRenderOptions renderOptions = BuildRenderOptions() with
+        {
+            DebandEnabled    = options.DebandEnabled,
+            DebandIterations = options.DebandIterations,
+            DebandThreshold  = options.DebandThreshold,
+            DebandRange      = options.DebandRange,
+            DitherEnabled    = options.DitherEnabled,
+        };
+        renderOptions.Validate();
+
+        _suppressUiEvents = true;
+        try
+        {
+            WriteQualityState(options);
+        }
+        finally
+        {
+            _suppressUiEvents = false;
+        }
+
+        if (_engine.IsInitialized)
+            _engine.RenderOptions = renderOptions;
+
+        UpdateDiagnostics();
+    }
+
+    /// <summary>
+    ///     <para>暂停或恢复视频控件的自动帧推进，供自动化自检执行单步奇偶帧验证。</para>
+    ///     <para>Pauses or resumes automatic frame advancement on the video control for single-step odd/even frame verification in self-tests.</para>
+    /// </summary>
+    internal void SetRenderPaused(bool paused) => VideoView.SetRenderPaused(paused);
+
+    /// <summary>
+    ///     <para>同步推进一帧视频渲染，用于自动化自检在暂停自动渲染后精确步进单个 Swapchain 帧。</para>
+    ///     <para>Synchronously renders one video frame while automatic scheduling is paused to step a single swapchain frame during self-tests.</para>
+    /// </summary>
+    internal void RenderSingleFrame() => VideoView.RenderSingleFrame();
+
+    /// <summary>
+    ///     <para>以当前暗场渐变测试图为基础，在右下角指定源像素区域写入亮/暗亮度标记并重新提交，供自检从截屏像素中直接确认捕获到了奇偶两帧。</para>
+    ///     <para>Resubmits the current dark gradient test chart with a bright or dark luma marker stamped in the bottom-right corner so self-tests can confirm directly from screenshot pixels that both odd and even frames were captured.</para>
+    /// </summary>
+    /// <param name="markerSize">
+    ///     <para>右下角正方形标记的源像素边长（必须为正偶数）。</para>
+    ///     <para>Side length of the square bottom-right marker in source pixels (must be a positive even integer).</para>
+    /// </param>
+    /// <param name="brightMarker">
+    ///     <para>为 <see langword="true" /> 写入 10-bit Limited 白峰值（940），为 <see langword="false" /> 写入黑电平（64）。</para>
+    ///     <para><see langword="true" /> writes the 10-bit limited-range white peak (940); <see langword="false" /> writes the black level (64).</para>
+    /// </param>
+    internal void SubmitDarkGradientParityMarker(int markerSize, bool brightMarker)
+    {
+        ObjectDisposedException.ThrowIf(_closed, this);
+
+        VideoFrameDescriptor descriptor =
+            CreateDescriptor(_currentPattern, _currentFormat, _currentMatrix, _currentRange, _currentDescriptorPrimaries, _currentDescriptorTemplate);
+
+        int rowBytes0 = descriptor.GetPlaneRowBytes(0);
+        int height0   = descriptor.GetPlaneHeight(0);
+        int stride0   = ComputePaddedStride(rowBytes0);
+        int size0     = checked(stride0 * height0);
+        EnsureBuffer(ref _plane0Buffer, size0);
+        Span<byte> span0 = _plane0Buffer.AsSpan(0, size0);
+        FillTrailingPadding(span0, rowBytes0, stride0, height0);
+
+        int rowBytes1 = descriptor.GetPlaneRowBytes(1);
+        int height1   = descriptor.GetPlaneHeight(1);
+        int stride1   = ComputePaddedStride(rowBytes1);
+        int size1     = checked(stride1 * height1);
+        EnsureBuffer(ref _plane1Buffer, size1);
+        Span<byte> span1 = _plane1Buffer.AsSpan(0, size1);
+        FillTrailingPadding(span1, rowBytes1, stride1, height1);
+
+        int rowBytes2 = descriptor.GetPlaneRowBytes(2);
+        int height2   = descriptor.GetPlaneHeight(2);
+        int stride2   = ComputePaddedStride(rowBytes2);
+        int size2     = checked(stride2 * height2);
+        EnsureBuffer(ref _plane2Buffer, size2);
+        Span<byte> span2 = _plane2Buffer.AsSpan(0, size2);
+        FillTrailingPadding(span2, rowBytes2, stride2, height2);
+
+        SyntheticTestBench.GenerateDarkGradientChart(descriptor, span0, stride0, span1, stride1, span2, stride2);
+
+        // 仅在右下角 markerSize × markerSize 源像素写入 10-bit Limited 白/黑标记，其余全部像素与原暗场图逐位一致。
+        int startX = descriptor.Width - markerSize;
+        int startY = descriptor.Height - markerSize;
+        ushort lumaCode = brightMarker ? (ushort)940 : (ushort)64;
+        for (int y = startY; y < descriptor.Height; y++)
+        {
+            int rowOffset = y * stride0;
+            for (int x = startX; x < descriptor.Width; x++)
+                BinaryPrimitives.WriteUInt16LittleEndian(span0.Slice(rowOffset + x * 2, 2), lumaCode);
+        }
+
+        VideoFrameData frame = new(
+            descriptor,
+            new VideoFramePlane(span0, stride0),
+            new VideoFramePlane(span1, stride1),
+            new VideoFramePlane(span2, stride2));
+
+        _engine.SubmitFrame(frame);
+        _lastSubmittedDescriptor = descriptor;
+    }
+
+    /// <summary>
+    ///     <para>按当前选中测试图与参数重新提交无标记的原始合成帧。</para>
+    ///     <para>Resubmits a clean unmarked synthetic frame for the currently selected pattern and parameters.</para>
+    /// </summary>
+    internal void ResubmitCurrentCleanFrame()
+    {
+        ObjectDisposedException.ThrowIf(_closed, this);
+        SubmitCurrentTestFrame();
+    }
+
+    // 把 5 个画质调优值同时写入字段并同步到控件，保证 ApplyConfiguration 与 ApplyQualityOptions 两条更新路径得到完全相同的状态。
+    // 调用方须已置 _suppressUiEvents，否则控件事件会再次触发下发。文本显示字段的真实取值；滑块位置超出刻度范围时由控件自行夹取。
+    private void WriteQualityState(SandboxQualityOptions options)
+    {
+        _currentDebandEnabled    = options.DebandEnabled;
+        _currentDebandIterations = options.DebandIterations;
+        _currentDebandThreshold  = options.DebandThreshold;
+        _currentDebandRange      = options.DebandRange;
+        _currentDitherEnabled    = options.DitherEnabled;
+
+        DebandCheckBox.IsChecked               = options.DebandEnabled;
+        DebandThresholdSlider.Value            = options.DebandThreshold;
+        DebandThresholdText.Text               = FormatDebandThreshold(options.DebandThreshold);
+        DebandRangeSlider.Value                = options.DebandRange;
+        DebandRangeText.Text                   = FormatDebandRange(options.DebandRange) + " px";
+        // 迭代轮数夹到下拉项范围，越界取值不会把非法索引写进控件；取值本身是否合法仍由渲染选项校验。
+        DebandIterationsComboBox.SelectedIndex = Math.Clamp(options.DebandIterations, 1, 4) - 1;
+        DitherCheckBox.IsChecked               = options.DitherEnabled;
     }
 
     /// <summary>
@@ -756,19 +985,21 @@ public sealed partial class MainWindow : Window
             1 => SandboxPattern.DiagonalGrid,
             2 => SandboxPattern.PqStepChart,
             3 => SandboxPattern.HlgTestChart,
+            4 => SandboxPattern.DarkGradientChart,
             _ => SandboxPattern.Smpte,
         };
 
-        // 切到 PQ / HLG 测试图时套用推荐的 10-bit + BT.2020 + Limited；期间屏蔽事件避免逐项触发重复提交，之后用户仍可手动修改。
+        // 切到 PQ / HLG 测试图时套用推荐的 10-bit + BT.2020 + Limited，切到暗场渐变图时套用 10-bit + BT.709 + Limited（其默认 SDR 内容的搭配）；
+        // 期间屏蔽事件避免逐项触发重复提交，之后用户仍可手动修改。
         if (ReferenceEquals(sender, PatternComboBox) &&
             pattern != _currentPattern &&
-            pattern is SandboxPattern.PqStepChart or SandboxPattern.HlgTestChart)
+            pattern is SandboxPattern.PqStepChart or SandboxPattern.HlgTestChart or SandboxPattern.DarkGradientChart)
         {
             _suppressUiEvents = true;
             try
             {
                 FormatComboBox.SelectedIndex = (int)PixelFormat.Yuv420P10Le;
-                MatrixComboBox.SelectedIndex = (int)ColorMatrix.Bt2020;
+                MatrixComboBox.SelectedIndex = (int)(pattern == SandboxPattern.DarkGradientChart ? ColorMatrix.Bt709 : ColorMatrix.Bt2020);
                 RangeComboBox.SelectedIndex  = (int)ColorRange.Limited;
             }
             finally
@@ -792,8 +1023,9 @@ public sealed partial class MainWindow : Window
             _ => ColorMatrix.Bt709,
         };
         _currentRange = RangeComboBox.SelectedIndex == 1 ? ColorRange.Full : ColorRange.Limited;
-        // 界面没有原色选项：用户改动帧选项后，描述符原色回到按矩阵推导。
+        // 界面没有原色与描述符模板选项：用户改动帧选项后，描述符原色回到按矩阵推导，描述符模板同步清除。
         _currentDescriptorPrimaries = null;
+        _currentDescriptorTemplate  = null;
 
         if (_engine.IsInitialized)
             SubmitCurrentTestFrame();
@@ -829,7 +1061,7 @@ public sealed partial class MainWindow : Window
 
         _currentPeakNits       = SliderToPeakNits(PeakNitsSlider.Value);
         PeakNitsValueText.Text = FormatPeakNits(_currentPeakNits);
-        ApplyHdrOptions();
+        ApplyRenderOptions();
     }
 
     private void OnHdrOptionChanged(object? sender, SelectionChangedEventArgs e)
@@ -844,7 +1076,7 @@ public sealed partial class MainWindow : Window
             _ => 203f,
         };
         _currentTargetTransfer = TargetTransferComboBox.SelectedIndex == 1 ? TransferFunction.Bt1886 : TransferFunction.Srgb;
-        ApplyHdrOptions();
+        ApplyRenderOptions();
     }
 
     private void OnHdrToggleChanged(object? sender, RoutedEventArgs e)
@@ -853,11 +1085,53 @@ public sealed partial class MainWindow : Window
 
         _currentOverridePeakNits    = OverridePeakCheckBox.IsChecked == true;
         _currentToneMappingEnabled  = ToneMappingCheckBox.IsChecked == true;
-        ApplyHdrOptions();
+        ApplyRenderOptions();
     }
 
-    // HDR 调优项只影响渲染选项，无需重新生成或上传测试帧。
-    private void ApplyHdrOptions()
+    // Deband 与抖动两个复选框共用：任一开关变化都从两个复选框读回当前状态，与 OnHdrToggleChanged 的写法一致。
+    private void OnQualityToggleChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || _closed) return;
+
+        _currentDebandEnabled = DebandCheckBox.IsChecked == true;
+        _currentDitherEnabled = DitherCheckBox.IsChecked == true;
+        ApplyRenderOptions();
+    }
+
+    // 滑块刻度步进 0.002：按刻度取整后再转 float，写入的是干净的 3 位小数，而不是拖动产生的浮点尾数。
+    private void OnDebandThresholdValueChanged(object? sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_suppressUiEvents || _closed) return;
+
+        _currentDebandThreshold  = (float)(Math.Round(DebandThresholdSlider.Value / 0.002) * 0.002);
+        DebandThresholdText.Text = FormatDebandThreshold(_currentDebandThreshold);
+        ApplyRenderOptions();
+    }
+
+    // 滑块刻度步进 2 px，同样按刻度取整。
+    private void OnDebandRangeValueChanged(object? sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_suppressUiEvents || _closed) return;
+
+        _currentDebandRange = (float)(Math.Round(DebandRangeSlider.Value / 2.0) * 2.0);
+        DebandRangeText.Text = FormatDebandRange(_currentDebandRange) + " px";
+        ApplyRenderOptions();
+    }
+
+    // 下拉项依次为 1..4；没有选中项时保持字段现值，不会把 0 写进渲染选项。
+    private void OnDebandIterationsChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || _closed) return;
+
+        int selectedIndex = DebandIterationsComboBox.SelectedIndex;
+        if (selectedIndex >= 0)
+            _currentDebandIterations = selectedIndex + 1;
+
+        ApplyRenderOptions();
+    }
+
+    // HDR 与 Deband / 抖动调优项只影响渲染选项，无需重新生成或上传测试帧。
+    private void ApplyRenderOptions()
     {
         if (_engine.IsInitialized)
             _engine.RenderOptions = BuildRenderOptions();
@@ -921,7 +1195,8 @@ public sealed partial class MainWindow : Window
 
     private void SubmitCurrentTestFrame()
     {
-        VideoFrameDescriptor descriptor = CreateDescriptor(_currentPattern, _currentFormat, _currentMatrix, _currentRange, _currentDescriptorPrimaries);
+        VideoFrameDescriptor descriptor =
+            CreateDescriptor(_currentPattern, _currentFormat, _currentMatrix, _currentRange, _currentDescriptorPrimaries, _currentDescriptorTemplate);
         GenerateAndSubmitFrame(_currentPattern, descriptor, descriptor);
     }
 
@@ -972,6 +1247,9 @@ public sealed partial class MainWindow : Window
             case SandboxPattern.HlgTestChart:
                 SyntheticTestBench.GenerateHlgTestChart(encodeDescriptor, span0, stride0, span1, stride1, span2, stride2);
                 break;
+            case SandboxPattern.DarkGradientChart:
+                SyntheticTestBench.GenerateDarkGradientChart(encodeDescriptor, span0, stride0, span1, stride1, span2, stride2);
+                break;
             default:
                 SyntheticTestBench.GenerateSmpteBars(encodeDescriptor, span0, stride0, span1, stride1, span2, stride2);
                 break;
@@ -992,36 +1270,43 @@ public sealed partial class MainWindow : Window
         PixelFormat format,
         ColorMatrix matrix,
         ColorRange range,
-        ColorPrimaries? descriptorPrimaries = null)
+        ColorPrimaries? descriptorPrimaries = null,
+        VideoFrameDescriptor? descriptorTemplate = null)
     {
         (int width, int height) = pattern switch
         {
-            SandboxPattern.DiagonalGrid => (DiagonalGridWidth, DiagonalGridHeight),
-            SandboxPattern.PqStepChart  => (HdrChartWidth, HdrChartHeight),
-            SandboxPattern.HlgTestChart => (HdrChartWidth, HdrChartHeight),
-            _                           => (SmpteWidth, SmpteHeight),
+            SandboxPattern.DiagonalGrid      => (DiagonalGridWidth, DiagonalGridHeight),
+            SandboxPattern.PqStepChart       => (HdrChartWidth, HdrChartHeight),
+            SandboxPattern.HlgTestChart      => (HdrChartWidth, HdrChartHeight),
+            SandboxPattern.DarkGradientChart => (DarkChartWidth, DarkChartHeight),
+            _                                => (SmpteWidth, SmpteHeight),
         };
 
-        // 原色未显式指定时取矩阵的常规搭配：BT.601 / BT.2020 矩阵配同号原色，其余（BT.709）配 BT.709 原色。
-        ColorPrimaries primaries = descriptorPrimaries ?? (matrix switch
+        // 原色优先级：显式指定 > 描述符模板的原色 > 矩阵的常规搭配（BT.601 / BT.2020 矩阵配同号原色，其余即 BT.709 矩阵配 BT.709 原色）。
+        ColorPrimaries primaries = descriptorPrimaries ?? descriptorTemplate?.ColorPrimaries ?? (matrix switch
         {
             ColorMatrix.Bt601  => ColorPrimaries.Bt601,
             ColorMatrix.Bt2020 => ColorPrimaries.Bt2020,
             _                  => ColorPrimaries.Bt709,
         });
 
-        // HDR 测试图的传输函数与静态元数据取自 SyntheticTestBench 的推荐描述符，与合成内容保持自洽；SDR 图为 sRGB 且无 HDR 元数据。
+        // 传输函数与静态 HDR 元数据取自 SyntheticTestBench 为该图案给出的推荐描述符，与合成内容保持自洽（SMPTE 与斜线网格图没有推荐描述符，
+        // 即 sRGB 且无 HDR 元数据）；调用方给出描述符模板时改以模板为准，用于同一图案的 PQ 等变体。
         VideoFrameDescriptor recommended = pattern switch
         {
-            SandboxPattern.PqStepChart  => SyntheticTestBench.CreatePqStepChartDescriptor(format),
-            SandboxPattern.HlgTestChart => SyntheticTestBench.CreateHlgTestChartDescriptor(format),
-            _                           => default,
+            SandboxPattern.PqStepChart       => SyntheticTestBench.CreatePqStepChartDescriptor(format),
+            SandboxPattern.HlgTestChart      => SyntheticTestBench.CreateHlgTestChartDescriptor(format),
+            SandboxPattern.DarkGradientChart => SyntheticTestBench.CreateDarkGradientChartDescriptor(format),
+            _                                => default,
         };
 
-        return new VideoFrameDescriptor(width, height, format, matrix, primaries, recommended.TransferFunction, range, recommended.HdrMetadata);
+        // 模板只出借传输函数、HDR 元数据与上面的原色回退值；宽高、像素格式、矩阵与范围一律由其余参数决定。
+        VideoFrameDescriptor reference = descriptorTemplate ?? recommended;
+
+        return new VideoFrameDescriptor(width, height, format, matrix, primaries, reference.TransferFunction, range, reference.HdrMetadata);
     }
 
-    // HDR 调优项与缩放滤镜共同构成渲染选项；所有下发路径统一经此构造，避免切换单项时重置其余项。
+    // HDR 调优项、Deband / 抖动调优项与缩放滤镜共同构成渲染选项；所有下发路径统一经此构造，避免切换单项时重置其余项。
     private VideoRenderOptions BuildRenderOptions() => new(_currentFilter)
     {
         PeakNits                = _currentPeakNits,
@@ -1029,6 +1314,11 @@ public sealed partial class MainWindow : Window
         TargetTransfer          = _currentTargetTransfer,
         ToneMappingEnabled      = _currentToneMappingEnabled,
         OverrideContentPeakNits = _currentOverridePeakNits,
+        DebandEnabled           = _currentDebandEnabled,
+        DebandIterations        = _currentDebandIterations,
+        DebandThreshold         = _currentDebandThreshold,
+        DebandRange             = _currentDebandRange,
+        DitherEnabled           = _currentDitherEnabled,
     };
 
     // PeakNits 滑块为对数刻度：位置 v∈[0,1] 对应 100·100^v nits，并取整到两位有效数字，使 400 / 1000 / 4000 / 10000 可精确停留。
@@ -1043,6 +1333,14 @@ public sealed partial class MainWindow : Window
 
     private static string FormatPeakNits(float nits) =>
         nits.ToString("0", CultureInfo.InvariantCulture) + " nits";
+
+    // 阈值固定显示 3 位小数（与滑块 0.002 步进一致）；控件文本与诊断摘要共用，保证两处一致。
+    private static string FormatDebandThreshold(float threshold) =>
+        threshold.ToString("0.000", CultureInfo.InvariantCulture);
+
+    // 半径为整像素（滑块步进 2 px）；控件文本另加单位，诊断摘要按 range={值}px 拼接。
+    private static string FormatDebandRange(float range) =>
+        range.ToString("0", CultureInfo.InvariantCulture);
 
     // 下拉项只列出常用目标峰值；其他取值不选中任何项，渲染仍按实际值生效。
     private static int ToTargetNitsIndex(float nits) => nits switch
@@ -1085,6 +1383,7 @@ public sealed partial class MainWindow : Window
                    .AppendLine();
 
             VulkanDiagnostics diagnostics = _engine.Diagnostics;
+            VideoRenderOptions options    = BuildRenderOptions();
             builder.Append("device: ").Append(diagnostics.DeviceName).AppendLine();
             builder.Append("instance API: ").Append(FormatApiVersion(diagnostics.InstanceApiVersion))
                    .Append(" | device API: ").Append(FormatApiVersion(diagnostics.DeviceApiVersion)).AppendLine();
@@ -1097,8 +1396,9 @@ public sealed partial class MainWindow : Window
                    .Append(' ').Append(_lastSubmittedDescriptor.ColorMatrix)
                    .Append(' ').Append(_lastSubmittedDescriptor.ColorRange)
                    .Append(" | filter: ").Append(_currentFilter)
-                   .Append(" | pattern: ").Append(_currentPattern).AppendLine();
-            AppendHdrDiagnostics(builder, BuildRenderOptions());
+                   .Append(" | pattern: ").Append(_currentPattern);
+            AppendQualityDiagnostics(builder, options);
+            AppendHdrDiagnostics(builder, options);
             builder.Append("validation: ").Append(diagnostics.ValidationEnabled ? "enabled" : "disabled")
                    .Append(", errors=").Append(diagnostics.ValidationErrorCount)
                    .Append(", warnings=").Append(diagnostics.ValidationWarningCount).AppendLine();
@@ -1125,6 +1425,23 @@ public sealed partial class MainWindow : Window
                .Append("hot-path last alloc: ").Append(VideoView.AllocatedBytesLastFrame).Append(" B");
 
         DiagnosticsText.Text = builder.ToString();
+    }
+
+    // Deband / 抖动摘要取自当前下发的渲染选项，与后端实际使用的值一致。
+    private static void AppendQualityDiagnostics(StringBuilder builder, VideoRenderOptions options)
+    {
+        if (options.DebandEnabled)
+        {
+            builder.Append(" | deband: on (iter=").Append(options.DebandIterations)
+                   .Append(", thr=").Append(FormatDebandThreshold(options.DebandThreshold))
+                   .Append(", range=").Append(FormatDebandRange(options.DebandRange)).Append("px)");
+        }
+        else
+        {
+            builder.Append(" | deband: off");
+        }
+
+        builder.Append(options.DitherEnabled ? " | dither: blue-noise 64x64" : " | dither: off").AppendLine();
     }
 
     // HDR 阶段参数由 Core 的纯函数给出，其中的有效源峰值已按 Override 开关与帧内元数据解析，与渲染后端实际使用的一致。
