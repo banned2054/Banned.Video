@@ -47,6 +47,27 @@ public interface IVideoRenderEngine : IDisposable
     VideoRenderOptions RenderOptions { get; set; }
 
     /// <summary>
+    ///     <para>设置当前激活的 mpv <c>.hook</c> 着色器列表；传空集合表示清除所有外部着色器。</para>
+    ///     <para>Sets the active mpv <c>.hook</c> shaders; passing an empty list clears all external hook shaders.</para>
+    /// </summary>
+    /// <param name="shaders">
+    ///     <para>按加载顺序排列的着色器模型；实现必须自行复制引用，不保留调用方的可变集合。</para>
+    ///     <para>Shader models in load order; implementations must copy the references and never retain the caller's mutable collection.</para>
+    /// </param>
+    /// <remarks>
+    ///     <para>
+    ///         未调用或传入空集合时管线与未挂载外部着色器时完全一致，不产生额外渲染 Pass；
+    ///         实现可以在后续帧生效，但不得因此改变 <see cref="RenderOptions" /> 的值语义。
+    ///     </para>
+    ///     <para>
+    ///         Without a call, or with an empty collection, the pipeline is identical to one without external shaders and adds no
+    ///         rendering passes. Implementations may apply the change on a later frame but must not change the value semantics of
+    ///         <see cref="RenderOptions" />.
+    ///     </para>
+    /// </remarks>
+    void SetHookShaders(IReadOnlyList<MpvHookShader> shaders);
+
+    /// <summary>
     ///     <para>初始化底层图形设备与共享渲染资源。</para>
     ///     <para>Initializes the underlying graphics device and shared rendering resources.</para>
     /// </summary>
