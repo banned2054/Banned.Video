@@ -28,17 +28,20 @@ namespace Banned.Video.Vulkan.Services;
 ///         identical initial and final layouts so no implicit transitions occur. Recording performs zero managed heap allocations.
 ///     </para>
 /// </remarks>
-internal sealed unsafe class VulkanRenderer : IDisposable
+internal sealed unsafe partial class VulkanRenderer : IDisposable
 {
     private const uint SingleTextureBinding = 0;
     private const uint YuvPlaneBindingCount = 3;
     private const int FullscreenVertexCount = 3;
-    private const uint YuvPushConstantSize = 96;
+    private const uint YuvPushConstantSize = 104;
     private const uint DebandPushConstantSize = 32;
     private const uint HdrToneMapPushConstantSize = 80;
-    private const uint ScalePushConstantSize = 48;
+    private const uint ScalePushConstantSize = 64;
     private const uint PresentPushConstantSize = 16;
+    private const uint LumaNormalizePushConstantSize = 16;
+    private const int HookSetLayoutCapacity = VulkanHookStageGraph.MaxSampledTextures + 1;
     private const VkFormat IntermediateFormat = VkFormat.R16G16B16A16Sfloat;
+    private const VkFormat LumaInputFormat = VkFormat.R16Sfloat;
 
     // 入口点名称只在管线创建路径使用；静态 UTF-8 缓冲区避免每次创建时重新编码。
     private static readonly byte[] s_mainEntryPoint = "main\0"u8.ToArray();
@@ -199,6 +202,10 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         if (srcHeight == 0) throw new ArgumentOutOfRangeException(nameof(srcHeight), "源纹理高度必须为正。");
 
         if (_sourceResourcesCreated && _sourceExtent.width == srcWidth && _sourceExtent.height == srcHeight) return;
+
+        // hook 阶段引用源域 Ping-Pong 图像与固定源尺寸的中间纹理，必须先于它们硬释放并由引擎在空闲期重建；
+        // 此处不保留旧图，因为随后的 DestroySourceResources 会让它的视图悬垂。
+        ReleaseHookGraphNow();
 
         DestroySourceResources();
 
@@ -414,11 +421,28 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         HdrToneMapParameters toneMap = ColorPipelineMath.ComputeHdrToneMapParameters(desc, options);
         DebandParameters deband = ColorPipelineMath.ComputeDebandParameters(options);
 
+        // 外部 hook 建图由引擎在 GPU 空闲时完成；此处只读取已建好的阶段开关，不做分配也不创建资源。
+        // 阶段无工作时两处分支都不录制任何命令，Stage 0.5 与 Stage 3 不产生额外 Pass 或资源。
+        if (_lumaActive || _mainActive) BeginHookFrame();
+
+        // Stage 0.5：LUMA hook，作用于 YUV→RGB 之前的亮度平面。
+        if (_lumaActive) RecordLumaStage(cmd, frameSlot, in frame);
+
         // Stage 1：YUV 平面纹理 → 源分辨率 RGBA16F（源域 Ping-Pong 0）。
         int currentSourceIndex = 0;
         TransitionSourceForColorAttachment(cmd, frameSlot, currentSourceIndex);
         BeginPass(cmd, _sourceFramebuffers[SourceFramebufferIndex(frameSlot, currentSourceIndex)], _intermediateRenderPass, _sourceExtent);
-        BindPipelineAndDescriptor(cmd, _yuvPipeline, _yuvPipelineLayout, frame.DescriptorSet);
+
+        // LUMA 有输出时改绑渲染器自建的三平面描述符集：binding 0 为 LUMA 输出，binding 1/2 每帧从上传器复制。
+        if (_lumaActive)
+        {
+            CopyChromaDescriptors(frameSlot, frame.DescriptorSet, _stage1Sets[frameSlot]);
+            BindPipelineAndDescriptor(cmd, _yuvPipeline, _yuvPipelineLayout, _stage1Sets[frameSlot]);
+        }
+        else
+        {
+            BindPipelineAndDescriptor(cmd, _yuvPipeline, _yuvPipelineLayout, frame.DescriptorSet);
+        }
 
         YuvToRgbPushConstants yuvConstants = new()
         {
@@ -433,7 +457,8 @@ internal sealed unsafe class VulkanRenderer : IDisposable
             LayoutMode = desc.PlaneCount == 3 ? 0 : 1,
             Packed16Fallback = frame.UsePackedFallback ? 1 : 0,
             ManualChroma = frame.UseManualChroma ? 1 : 0,
-            Reserved = 0,
+            LumaMode = _lumaActive ? 2 : 0,
+            LumaOffsetUv = _lumaActive ? _lumaOffsetUv : Vector2.Zero,
         };
         _deviceApi.vkCmdPushConstants(
             cmd, _yuvPipelineLayout, VkShaderStageFlags.Fragment, 0, YuvPushConstantSize, &yuvConstants);
@@ -468,14 +493,41 @@ internal sealed unsafe class VulkanRenderer : IDisposable
             currentSourceIndex = nextSourceIndex;
         }
 
-        // Stage 4：HDR 转 SDR 色调映射，读当前有效源域图像、写另一张；直通时整段跳过。
+        // Stage 3：MAIN hook，读当前有效源域图像，输出独立 RGBA16F 图像；未挂载时整段跳过。
+        VkDescriptorSet stage4Descriptor = default;
+        VkExtent2D stage4Extent = _sourceExtent;
+        bool stage4WritesPostMain = false;
+
+        if (_mainActive)
+        {
+            RecordMainStage(cmd, frameSlot);
+
+            stage4Descriptor = _mainOutputSets[frameSlot];
+            stage4Extent = _mainOutExtent;
+
+            // MAIN 输出尺寸与源尺寸不同时，Stage 4 无法写入源域 Ping-Pong，改用独立的后置纹理。
+            stage4WritesPostMain = _postMainViews[frameSlot].IsNotNull;
+        }
+
+        // Stage 4：HDR 转 SDR 色调映射，读当前有效图像、写另一张；直通时整段跳过。
         if (toneMap.NeedsPass)
         {
-            int nextSourceIndex = 1 - currentSourceIndex;
-            TransitionSourceForColorAttachment(cmd, frameSlot, nextSourceIndex);
-            BeginPass(cmd, _sourceFramebuffers[SourceFramebufferIndex(frameSlot, nextSourceIndex)], _intermediateRenderPass, _sourceExtent);
-            BindPipelineAndDescriptor(cmd, _hdrToneMapPipeline, _hdrToneMapPipelineLayout,
-                                      _texturePool.GetSourceDescriptor(frameSlot, currentSourceIndex));
+            if (stage4WritesPostMain)
+            {
+                TransitionPostMainForColorAttachment(cmd, frameSlot);
+                BeginPass(cmd, _postMainFramebuffers[frameSlot], _intermediateRenderPass, stage4Extent);
+                BindPipelineAndDescriptor(cmd, _hdrToneMapPipeline, _hdrToneMapPipelineLayout, stage4Descriptor);
+            }
+            else
+            {
+                int nextSourceIndex = 1 - currentSourceIndex;
+                TransitionSourceForColorAttachment(cmd, frameSlot, nextSourceIndex);
+                BeginPass(cmd, _sourceFramebuffers[SourceFramebufferIndex(frameSlot, nextSourceIndex)], _intermediateRenderPass, _sourceExtent);
+                BindPipelineAndDescriptor(
+                    cmd, _hdrToneMapPipeline, _hdrToneMapPipelineLayout,
+                    _mainActive ? stage4Descriptor : _texturePool.GetSourceDescriptor(frameSlot, currentSourceIndex));
+                currentSourceIndex = nextSourceIndex;
+            }
 
             // 传输函数按 TransferFunction 枚举整数值编码，与着色器的常量约定一致。
             HdrToneMapPushConstants toneMapConstants = new()
@@ -493,27 +545,57 @@ internal sealed unsafe class VulkanRenderer : IDisposable
                 cmd, _hdrToneMapPipelineLayout, VkShaderStageFlags.Fragment, 0, HdrToneMapPushConstantSize, &toneMapConstants);
             _deviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
             _deviceApi.vkCmdEndRenderPass(cmd);
-            TransitionSourceToShaderRead(cmd, frameSlot, nextSourceIndex);
-            currentSourceIndex = nextSourceIndex;
+
+            if (stage4WritesPostMain) TransitionPostMainToShaderRead(cmd, frameSlot);
+            else TransitionSourceToShaderRead(cmd, frameSlot, currentSourceIndex);
         }
 
         // Stage 5：源分辨率 RGBA16F → 目标分辨率 RGBA16F（支持 Bilinear 与 Catmull-Rom，保持宽高比居中）。
         TransitionTargetForColorAttachment(cmd, frameSlot);
         BeginPass(cmd, _targetFramebuffers[frameSlot], _intermediateRenderPass, swapchainExtent);
-        BindPipelineAndDescriptor(
-            cmd, _scalePipeline, _scalePipelineLayout, _texturePool.GetSourceDescriptor(frameSlot, currentSourceIndex));
 
+        VkDescriptorSet scaleDescriptor;
+        Vector2 scaleSourceSize;
+        if (toneMap.NeedsPass && stage4WritesPostMain)
+        {
+            scaleDescriptor = _postMainSets[frameSlot];
+            scaleSourceSize = new Vector2(_mainOutExtent.width, _mainOutExtent.height);
+        }
+        else if (toneMap.NeedsPass)
+        {
+            // 色调映射写回了源域 Ping-Pong，缩放必须采样那张图像；它的尺寸仍是源尺寸。
+            scaleDescriptor = _texturePool.GetSourceDescriptor(frameSlot, currentSourceIndex);
+            scaleSourceSize = _mainActive ? new Vector2(_mainOutExtent.width, _mainOutExtent.height) : new Vector2(desc.Width, desc.Height);
+        }
+        else if (_mainActive)
+        {
+            scaleDescriptor = _mainOutputSets[frameSlot];
+            scaleSourceSize = new Vector2(_mainOutExtent.width, _mainOutExtent.height);
+        }
+        else
+        {
+            scaleDescriptor = _texturePool.GetSourceDescriptor(frameSlot, currentSourceIndex);
+            scaleSourceSize = new Vector2(desc.Width, desc.Height);
+        }
+
+        BindPipelineAndDescriptor(cmd, _scalePipeline, _scalePipelineLayout, scaleDescriptor);
+
+        // Letterbox 始终按原始视频显示尺寸计算；只有 SrcSize 采用 MAIN 输出尺寸，避免中间非等比缩放引入黑边。
         Vector4 contentRect = ColorPipelineMath.ComputeLetterboxRect(
             desc.Width, desc.Height, (int)swapchainExtent.width, (int)swapchainExtent.height);
         ScalePushConstants scaleConstants = new()
         {
             ContentRect = contentRect,
-            SrcSize = new Vector2(desc.Width, desc.Height),
+            SrcSize = scaleSourceSize,
             DstSize = new Vector2(swapchainExtent.width, swapchainExtent.height),
             FilterMode = options.ScalingFilter == ScalingFilter.Bilinear ? 0 : 1,
             Reserved1 = 0,
             Reserved2 = 0,
             Reserved3 = 0,
+
+            // MAIN 阶段的 //!OFFSET 由本 Pass 校正：偏移是归一化到 MAIN 输出尺寸的反向修正，未挂载时为零。
+            SourceOffsetUv = _mainActive ? _mainOffsetUv : Vector2.Zero,
+            Reserved4 = Vector2.Zero,
         };
         _deviceApi.vkCmdPushConstants(
             cmd, _scalePipelineLayout, VkShaderStageFlags.Fragment, 0, ScalePushConstantSize, &scaleConstants);
@@ -548,6 +630,10 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         _disposed = true;
 
         DestroySwapchainResources();
+
+        // hook 阶段资源引用源域图像与共享描述符集布局，必须先于两者释放。
+        DisposeHookResources();
+
         DestroySourceResources();
         _texturePool.Dispose();
 
@@ -1051,21 +1137,34 @@ internal sealed unsafe class VulkanRenderer : IDisposable
     private static int SourceFramebufferIndex(int slot, int index) =>
         slot * VulkanTexturePool.SourceImagesPerSlot + index;
 
+    // 与 yuv_to_rgb.frag 的同名 Push Constant 块逐分量对应，共 104 字节（4 × vec4 + 5 × ivec4 + vec2）。
+    // 亮度采样模式与色度解耦：LumaMode 2 时 binding 0 已被渲染器换成 LUMA 输出的归一化浮点纹理，并按 LumaOffsetUv 修正坐标。
     [StructLayout(LayoutKind.Sequential)]
     private struct YuvToRgbPushConstants
     {
-        public Vector4 Row0AndScale;
-        public Vector4 Row1;
-        public Vector4 Row2;
-        public Vector4 YuvOffset;
-        public int LumaWidth;
-        public int LumaHeight;
-        public int ChromaWidth;
-        public int ChromaHeight;
-        public int LayoutMode;
-        public int Packed16Fallback;
-        public int ManualChroma;
-        public int Reserved;
+        public Vector4 Row0AndScale;    // xyz = 矩阵第 0 行，w = 样本缩放系数
+        public Vector4 Row1;            // xyz = 矩阵第 1 行，w 保留为 0
+        public Vector4 Row2;            // xyz = 矩阵第 2 行，w 保留为 0
+        public Vector4 YuvOffset;       // xyz = (yOffset, cOffset, cOffset)，w 保留为 0
+        public int LumaWidth;           // 亮度平面宽度（像素）
+        public int LumaHeight;          // 亮度平面高度（像素）
+        public int ChromaWidth;         // 色度平面宽度（像素）
+        public int ChromaHeight;        // 色度平面高度（像素）
+        public int LayoutMode;          // 0 = 三平面 planar / 1 = 双平面 semi-planar
+        public int Packed16Fallback;    // 0 = 原生 / 1 = R8G8 回退
+        public int ManualChroma;        // 0 = 硬件线性色度 / 1 = 手动双线性色度
+        public int LumaMode;            // 0 = 直读原生平面 / 1 = 直读打包字节 / 2 = 采样 LUMA hook 输出
+        public Vector2 LumaOffsetUv;    // LUMA 输出的归一化偏移修正
+    }
+
+    // 与 luma_normalize.frag 的同名 Push Constant 块逐分量对应，共 16 字节（ivec2 + float + int）。
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LumaNormalizePushConstants
+    {
+        public int PlaneWidth;      // 原始亮度平面宽度（像素）
+        public int PlaneHeight;     // 原始亮度平面高度（像素）
+        public float SampleScale;   // 码值归一化系数，与 StagingFrameUploader 的 lumaSampleScale 一致
+        public int PackedMode;      // 0 = 原生单通道（R8/R16 UNORM），1 = R8G8 UNORM 打包高低字节
     }
 
     // 与 deband.frag 的同名 Push Constant 块逐分量对应，共 32 字节（vec2 × 2 + float × 2 + int + uint）。
@@ -1104,6 +1203,8 @@ internal sealed unsafe class VulkanRenderer : IDisposable
         public int Reserved1;
         public int Reserved2;
         public int Reserved3;
+        public Vector2 SourceOffsetUv;  // MAIN 阶段 //!OFFSET 的归一化反向修正，未挂载时为 0
+        public Vector2 Reserved4;
     }
 
     // 与 present_video.frag 的同名 Push Constant 块逐分量对应，共 16 字节（float + int × 3）。
