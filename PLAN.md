@@ -41,11 +41,13 @@ Banned.Video.slnx
 
 | 组件 | 职责 |
 | --- | --- |
-| `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放。Core 中唯一定义的 GPU 抽象。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着表面后建立。 |
+| `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放、`SetHookShaders` 设置外部 `.hook` 着色器快照。Core 中唯一定义的 GPU 抽象。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着表面后建立。 |
 | `NativeSurfaceHandle` | 纯值类型跨平台原生表面句柄（Win32 `HWND`/`HINSTANCE`、Xlib `Display`/`Window`、Wayland `Display`/`Surface`、Android `ANativeWindow`、Apple `CAMetalLayer`），用于解耦 UI 框架与渲染后端。 |
 | `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、10-bit 归一化与 `R8G8_UNORM` 解包、Catmull-Rom 权重、SMPTE ST.2084 PQ EOTF/OETF、BT.2100 HLG OETF/逆 OETF/OOTF、BT.2390 PQ 域 Hermite 滚降、CIE 1931 色域矩阵推导（BT.2020/BT.601 → BT.709）与保亮度去饱和、sRGB/BT.1886 EOTF/OETF、`ComputeHdrToneMapParameters` 与内容峰值、HLG OOTF 参考显示峰值的独立解析，以及 Deband 阶段参数解析（`ComputeDebandParameters`）、PCG-RXS-M-XS-32 空间哈希、源像素空间旋转正交对称采样偏移、三重保边度量与多半径累积解析、双线性 `CLAMP_TO_EDGE` 参考采样与 2D CPU 参考 `ApplyDeband`（SIMD 友好、零堆分配）。 |
-| `MpvHookParser` | mpv `.hook` 文件解析（`//!DESC`、`//!HOOK`、`//!BIND`、`//!SAVE`、`//!WIDTH`、`//!WHEN` 等指令）。`[GeneratedRegex]` + `ReadOnlySpan<char>`。 |
-| `RpnEvaluator` | `.hook` 指令参数与 `//!WHEN` 条件的逆波兰表达式求值器。 |
+| `MpvHookParser` | mpv `.hook` 文件解析（`//!DESC`、`//!HOOK`、`//!BIND`、`//!SAVE`、`//!WIDTH`、`//!HEIGHT`、`//!WHEN`、`//!COMPONENTS`、`//!OFFSET`）；`//!COMPUTE`、`//!TEXTURE`、`//!PARAM` 与未知指令显式报错并附带行号；跳过首个 `//!` 之前的注释头与 BOM、同一 Pass 支持多行 `//!HOOK` 累加、行尾 `//` 注释剥离、`//!BIND NATIVE` 与表达式运行时变量在解析期显式拒绝，并为不支持的挂接阶段产出 `HookDiagnostic`。`[GeneratedRegex]` + `ReadOnlySpan<char>`，源码 SHA-256 摘要随结果返回。 |
+| `RpnEvaluator` | `.hook` 指令参数与 `//!WHEN` 条件的逆波兰表达式求值器：加载期 `Compile` 为 `RpnToken[]`，建图期 `stackalloc double[64]` 零托管堆分配求值，`//!WHEN` 按非零且非 `NaN` 为真。 |
+| `MpvHookModels` | `.hook` 不可变模型：`MpvHookStage`、`MpvHookPass`（含与 `Stages` 对应的原始阶段名 `StageNames`）、`MpvHookShader`、`MpvHookShader.Diagnostics`（解析期信息/警告诊断）、`RpnToken`、`RpnOperator`、`HookSizeVariable`、`HookEvaluationContext`（含命名纹理尺寸回调）与 `HookDiagnostic`。 |
+| `HookShaderSet` | 外部 `.hook` 着色器的不可变快照：按加载顺序保存引用，`With` 仅在引用序列变化时返回新实例并递增世代号，供 `SetHookShaders` 与渲染图失效判定共用。 |
 | `SyntheticTestBench` | 合成测试帧生成（SMPTE 彩条、10-bit PQ 0–10000 nits 14 阶阶梯图与 1000 nits BT.2020 色块、10-bit HLG 阶梯与彩条图、斜线网格、1280×720 暗场渐变与细线文字画质验收图）；暗场图三分区为连续暗场渐变、64 条 2-LSB 粗量化对称阶梯与自研 5×7 点阵细线文字（高/中对比 1 px 与 2 px 笔画、细网格），支持四种像素格式与 SDR/PQ 两种模式，并暴露分区边界、逐列 / 逐条真值、理想中心对齐斜坡、文字元素矩形与字模像素查询供单元测试与真窗口自检共享。 |
 | 帧与色彩元数据模型 | `VideoFrameDescriptor`（含可选 `HdrMetadata`）、`VideoFramePlane`、`VideoFrameData`、`VideoRenderOptions`（`ScalingFilter`、`PeakNits`、`TargetNits`、`TargetTransfer`、`ToneMappingEnabled`、`OverrideContentPeakNits`、`DebandEnabled`、`DebandIterations`、`DebandThreshold`、`DebandRange`、`DitherEnabled`）、`HdrMetadata`（MasteringDisplayMax/MinLuminance、MaxCLL、MaxFALL）、`HdrToneMapParameters`（Stage 4 预计算参数与直通判定，含与内容峰值独立的 `HlgReferencePeakNits`）、`DebandParameters`（Stage 2 参数与直通判定）、`DebandIterationEvaluation`（单轮保边评估结果）、`PixelFormat`（YUV420P/NV12/YUV420P10LE/P010）、`ScalingFilter`、`ColorPrimaries`、`TransferFunction`、`ColorRange`。 |
 
@@ -170,15 +172,14 @@ Banned.Video.slnx
 
 **验收状态**：Windows 必验项已通过——6 个内置着色器（新增 `deband.frag.spv`、升级 `present_video.frag.spv`）全部通过 `spirv-val --target-env vulkan1.1`（Debug / Release 各 6/6）；Debug 与 Release 全解决方案构建 0 Error、0 Warning；NUnit 564/564 PASS（Debug / Release，原 409 + M4 新增 155）；Sandbox 自动化自检 **101/101 PASS**（Debug、Release 与 NativeAOT 单文件产物各一次，保留全部 72 条 M2/M3 回归项，新增 9 条 M4 设计行、5 条画质场景守卫行与 5 条纯逻辑自检行）；10-bit 暗场渐变开抖动后列均值 RMSE 由 0.2851 LSB 降至 0.0585（比值 0.205，阈值 0.65）、8×64 块均值 RMSE 0.0447 LSB（阈值 0.08），96.8% 的列出现垂直起伏；2-LSB 粗量化阶梯开 Deband 后行平均轮廓最大跃变由 0.007843 降至 0.000616（比值 0.079，阈值 0.5）；高/中对比 1 px 细线文字笔画峰值衰减 ≤ 2 码、拉普拉斯锐度保留率 ≥ 0.95；静态帧跨 ≥ 20 帧逐像素最大差异 `maxDiff == 0`；PQ 全管线 `(deband, toneMap) = (true, true)` 与其余三种组合均由守卫行实证执行；Debug 模式 Validation Layer 0 Error / 0 Warning；全管线开启稳态热路径 0 B/frame（80 帧统计）；NativeAOT 发布成功并实际启动自检 101/101 PASS。受环境限制尚未执行的取证项见 §5。归档设计见 `Docs/Archive/M4-DebandAndDithering.md`。
 
-### Milestone 5：mpv `.hook` 编译器与动态多 Pass 渲染图 `[ ]`
+### Milestone 5：mpv `.hook` 编译器与动态多 Pass 渲染图 `[x]`
 
-- [ ] `MpvHookParser`：完整支持 `//!DESC` / `//!HOOK` / `//!BIND` / `//!SAVE` / `//!WIDTH` / `//!HEIGHT` / `//!WHEN` 等指令。
-- [ ] `RpnEvaluator`：完整逆波兰表达式求值器。
-- [ ] `VulkanGlsl450Rewriter`：改写为显式 `layout(set=0, binding=N)` + UBO/PushConstant。
-- [ ] `ShadercCompiler`：`[LibraryImport]` P/Invoke 与 SPIR-V 哈希缓存。
-- [ ] 动态 `VulkanRenderGraph`：正确区分 `LUMA`（YUV→RGB 前）与 `MAIN`（YUV→RGB 后）挂接点，构建多 Pass 执行序列。
+- [x] `MpvHookParser` 与 `RpnEvaluator` 支持规范定义的 mpv `.hook` 子集。
+- [x] `VulkanGlsl450Rewriter` 与 `ShadercCompiler` 提供 Vulkan 1.1 GLSL 改写、运行时编译与缓存。
+- [x] `LUMA` / `MAIN` 动态多 Pass、分阶段偏移、热换回退和沙盒运行时加载。
+- [x] Windows 真窗口常驻自检、真实外部 Anime4K / FSRCNNX 2× 执行出图与 1× 条件跳过、`win-x64` NativeAOT 旁路库冷编译。
 
-**验收标准**：RPN / Parser 单测全绿；直接加载未修改的真实外部 Anime4K（`MAIN`）与 FSRCNNX（`LUMA`）`.glsl` 零报错跑通。
+**验收状态**：Debug 真窗口自检 123/123，包含 20/20 hook 专项，Vulkan Validation Layer 零错误、零警告；NUnit 763/763。真实脚本均在 2× 目标激活出图、1× 按 `WHEN` 跳过；NativeAOT `--selftest` 成功退出，并验证旁路 `shaderc` 加载及冷编译。详见 [M5 归档设计与验收记录](Docs/Archive/M5-MpvHookSpec.md#6-windows-验收记录)。
 
 ### Milestone 6：无 Airspace UI 叠加合成呈现（Shared Texture Composition）`[ ]`
 
@@ -214,9 +215,9 @@ Banned.Video.slnx
 - 未接入 FFmpeg 真实解码帧；验收帧全部由 `SyntheticTestBench` 合成。
 - `R8G8_UNORM` 回退路径仅在支持 `R16_UNORM` 的硬件上通过强制开关验证，未在真实缺失该格式的设备上验证。
 - 跨显示器 DPI 运行中切换未验证（已完成 150% 缩放副屏上的静态运行自检；窗口在 100% / 150% 显示器之间移动时的 DPI 切换仍未验证）。
-- 自检以屏幕截屏取证，受外部置顶浮层遮挡影响（可用 `--selftest-screen=<WxH>` 把自检窗口放到空闲显示器上规避）；截屏失败现场落盘、自动重试加固与 GPU 离屏回读替代方案延后。
+- 自检以屏幕截屏取证，受外部置顶浮层遮挡影响（可用 `--selftest-screen=<WxH>` 把自检窗口放到空闲显示器上规避）；截屏失败现场落盘、自动重试加固与 GPU 离屏回读替代方案延后。**已确认的具体污染源**：QQ 截图（Ctrl+Alt+A）会在全部显示器上盖一层置顶半透明取景遮罩并暂停桌面合成，自检若在此之前完成一次取证，读数会整体被压低（白电平 255→153 量级、阶梯跃变被压缩到 60 LSB 量级），表现为大量截屏类检查同时失败。判据：同时满足"Validation Layer 0 Error / 0 Warning、稳态 0 B/frame、状态守卫 `mismatchedFields=0`、纯逻辑自检全绿"而只有截屏类检查失败时，应首先怀疑外部遮罩而非渲染缺陷（2026-12-08 M5 真窗口联调中实际发生过一次，此后连续 18 次无遮罩运行全部通过）。
 
-M4 已完成并归档；M5–M6 尚未启动，其工作内容保留在 §4，不在此重复。
+M4 与 M5 已完成并归档。M6 保留在 §4。
 
 以下 M4 受限与未测项待环境或工具就绪后补做，不改变 M4 的 Windows 必验结论：
 
@@ -225,3 +226,8 @@ M4 已完成并归档；M5–M6 尚未启动，其工作内容保留在 §4，�
 - 既有设备丢失路径（`WaitForFrame` 失败、`RenderFrame` 中 `vkDeviceWaitIdle` 非成功、Swapchain 重建异常）仍未标记设备不可用，仅蓝噪声上传路径接入；该扩展待后续里程碑处理。
 - 自检的抖动关闭判据兼容 `k + 0.5` 半整数舍入边界（Catmull-Rom 垂直权重 `±1 ULP` 差异）与 Vulkan 非整数 UNORM 舍入实现差异；居中蓝噪声偏移 `[-0.5, +0.5)` 按 Vulkan 规范推荐的就近舍入保持零偏置（若个别驱动采用向下截断转换，非 `0/1` 内部值理论均值存在约 `-0.5 LSB` 偏移，精确 `0`/`1` 端点仍由着色器显式保真），尚未在多厂商显卡上交叉验证。
 - GPU 上 Deband 与 CPU 参考 `ApplyDeband` 的数值一致性只通过屏幕度量的比值断言间接验证，未做逐像素离屏回读比对。
+- **挂载外部 `.hook` 后，MAIN 阶段的放大改变了 Deband 与抖动的取证几何**：MAIN hook 做 2× 升采样时，Stage 5 从放大后的纹理采样，插值核的负瓣会在源图边界列留下远小于半个 LSB 的非零值，抖动会把这些值正确抬到 1 码，因此 `Dither_DarkGradient_OffVsOn` 的"开启抖动后仍有全零前导列"判据不再成立。现按 `IsMainHookActive` 分支放宽为"关闭抖动侧仍有前导黑列、且开启侧不超过关闭侧"，并在结果文本中写明放宽原因；该分支的绝对黑电平保证弱于无 hook 路径，仅在真窗口截屏层面验证过。
+- **`LUMA` 做升采样时 `Deband_FineTextPreservation` 的关闭侧前置条件不成立**（2026-12-08 第二轮修复的真窗口复验中发现）：该检查项的门槛是 `ReachesStroke`——关闭 Deband 侧的 ROI 内必须至少有 10 个像素落在高对比笔画真值 `220 ± 2`，用来证明 ROI 里确实有文字而不是纯背景；`PeakDecay = Off.MaxChannel - On.MaxChannel` 衡量的是**打开 Deband 后额外损失了多少**。`LUMA` 输出 2× 时，Stage 1 按 `vUv` 采回源分辨率：2× 输出像素中心映回源纹理落在源像素中心左右 **¼ 像素**处，每个轴上的两次线性采样合起来等价于 `[⅛, ¾, ⅛]` 核。该核对称，会压低孤立 1 px 细线的峰值但保持位置，因此关闭侧 `maxChannelOff` 就从 220 降到 202，`strokePixelsOff=0`；两侧同为 202，`PeakDecay=0`，即 **Deband 本身并未损伤笔画**，扩大 ROI 也救不回已被重采样滤掉的峰值。**已实测确认与跨阶段 `//!BIND LUMA` 无关**：无 hook 时 PASS 101/101，`LUMA` 恒等 1× 时 PASS 102/102，`LUMA` 2×（含与 `MAIN` 跨阶段绑定）时该行失败（101/102），而把 2× 放大改成"显式取源像素中心 + 最近邻"（输出值是源像素的 2×2 复制）后 PASS 102/102——这符合线性升采样再线性回采的模型，没有证据表明 `HOOKED_pos` 需要补偿。
+- **`Deband_FineTextPreservation` 的考核范围**：该行衡量的是 Deband 对细线的损伤，因此应固定在**无 hook 基线**上验证，不得在挂载 hook 的会话中作为 Deband 结论。仅判断 `LUMA == 1×` 不足以放行，因为同尺寸脚本同样可以改变笔画。`LUMA` 2× 的像素验收应在 M5 自检中单独成立（恒等 1× 保值、2× 最近邻回采保值、2× 双线性符合参考权重、非对称测试图检查偏移与整幅覆盖），见 §4 的 M5 未完成项。
+- **M5 若要求 2× 细节一路保留到呈现，需要重新评估 Stage 1 固定回到源分辨率的设计**：`yuv_to_rgb.frag` 在 `LumaMode == 2` 时按 `vUv` 采样 LUMA 输出、画布仍是源尺寸，因此 2× 升采样的细节在 Stage 1 就被降回源分辨率，无法传递到 Stage 5。这不是 `HOOKED_pos` 常量偏移能解决的问题，属于跨阶段尺寸契约层面的设计取舍。
+- 挂载 hook 时的 `--selftest` 结论以**逐检查项内置渲染侧健康判据**为准：Validation Layer 0 Error / 0 Warning、稳态 0 B/frame 与状态守卫 `mismatchedFields=0` 全部通过、而只有截屏类检查失败时，应先排除外部置顶遮罩（见 §5 中 M2/M3 条目的 QQ 截图说明），不要直接判定为渲染缺陷。

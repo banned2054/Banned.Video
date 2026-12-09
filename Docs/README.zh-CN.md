@@ -92,7 +92,9 @@ dotnet run --project Banned.Video.Sandbox -c Debug --no-build
 
 运行沙盒会通过 Avalonia `NativeControlHost` 打开 Win32 窗口，渲染合成视频帧：YUV→RGB Pass、按需执行的 Stage 4 HDR 色调映射/色域映射 Pass（同域 SDR 直通跳过）、Catmull-Rom 缩放 Pass 与最终呈现 Pass 依次执行。沙盒支持实时切换测试图案（SMPTE 彩条、PQ 0–10000 nits 阶梯图、HLG 测试图、斜线网格）、像素格式、色彩矩阵、色彩范围、缩放滤镜、`PeakNits` / `TargetNits`、`Output OETF`（`sRGB` / `BT.1886`）与 BT.2390 色调映射开关。Debug 构建启用 Vulkan 验证层，界面上的诊断面板实时显示选用的设备、Instance 与设备 API 版本、Swapchain 格式、当前 HDR/色调映射状态、验证层 Error/Warning 计数以及稳定态单帧分配量。
 
-如需改为无人值守自检，在 `--` 之后传入报告路径（必填）：`dotnet run --project Banned.Video.Sandbox -c Debug --no-build -- --selftest=selftest-report.txt`。追加 `--selftest-screen=<WxH>`（例如 `2560x1600`）可把窗口开到指定显示器而非主屏。每轮耗时数十秒，逐步向报告写入 `[PASS]`/`[FAIL]` 行并以 `OVERALL: PASS` 或 `FAIL` 收尾，仅 `OVERALL: PASS` 时退出码为 0。
+如需改为无人值守自检，在 `--` 之后传入报告路径（必填）：`dotnet run --project Banned.Video.Sandbox -c Debug --no-build -- --selftest=selftest-report.txt`。追加 `--selftest-screen=<WxH>`（例如 `2560x1600`）可把窗口开到指定显示器而非主屏。每轮耗时数十秒，逐步向报告写入 `[PASS]`/`[FAIL]`/`[SKIP]` 行，随后是一行 `SUMMARY: <通过数> passed, <失败数> failed, <跳过数> skipped`，再以 `OVERALL: PASS` 或 `FAIL` 收尾，仅 `OVERALL: PASS` 时退出码为 0。`[SKIP]` 表示该步骤在当前会话中前提不成立（例如某项 Deband 判据要求无 hook 基线），既不计入通过也不计为失败；汇总行让这些未考核项保持可见，而不是被全绿报告掩盖。
+
+常规检查之后，沙盒会在所选显示器上的独立视频窗口运行 20 项 M5 hook 检查。Debug 验证 Vulkan Validation Layer，默认 Release 将该项记为 `SKIP`。显式传入 `--hook` 时，报告也记录着色器编译库路径和编译次数。
 
 ## 相关文档
 
