@@ -569,4 +569,773 @@ internal sealed unsafe partial class VulkanRenderer
         TransitionToShaderRead(cmd, _postMainImages[slot], current);
         _postMainLayouts[slot] = VkImageLayout.ShaderReadOnlyOptimal;
     }
+
+    // 本次请求的完整指纹：世代、Deband 开关与两个域的尺寸共同决定是否需要重建。
+    private HookGraphRequest CaptureHookGraphRequest(bool debandNeedsPass) =>
+        new(_hookSnapshot.Generation, debandNeedsPass,
+            _sourceExtent.width, _sourceExtent.height, _extent.width, _extent.height);
+
+    // 记录失败指纹并决定回退方式：旧图仍有效时保留（情况 A），否则丢弃并回到基础管线（情况 B）。
+    private void InstallFailedHookGraph(HookGraphRequest request, List<HookDiagnostic> diagnostics)
+    {
+        _hookDiagnostics = diagnostics.Count == 0 ? Array.Empty<HookDiagnostic>() : diagnostics.ToArray();
+        _failedHookRequest = request;
+
+        // 旧图只在源域资源未重建、且 Deband 开关与两个域尺寸都与本次请求一致时才仍然有效。
+        // 世代不参与判定：热换脚本失败时旧图仍指向存活视图，Spec §4.3 情况 A 要求继续用它呈现。
+        bool oldGraphUsable = _hookGraph?.Request is { } applied &&
+                              !_hookGraphSourceInvalidated &&
+                              applied.DebandNeedsPass == request.DebandNeedsPass &&
+                              applied.SourceWidth == request.SourceWidth &&
+                              applied.SourceHeight == request.SourceHeight &&
+                              applied.OutputWidth == request.OutputWidth &&
+                              applied.OutputHeight == request.OutputHeight;
+
+        if (oldGraphUsable) return;
+
+        ReleaseHookGraphNow();
+        _failedHookRequest = request;
+    }
+
+    // 搜索 | Skip：是否存在至少一个 Pass 声明了该阶段；最终以 HookGraphPlanner.Plan 的 HasWork 为准。
+    private bool HasStagePass(MpvHookStage stage)
+    {
+        IReadOnlyList<MpvHookShader> shaders = _hookSnapshot.Shaders;
+        for (int i = 0; i < shaders.Count; i++)
+        {
+            if (CountStagePasses(shaders[i], stage) > 0) return true;
+        }
+
+        return false;
+    }
+
+    // 统计单个脚本声明给某阶段的 Pass 数；与 HasStagePass 同一判定口径，供建图期对外报告声明总数。
+    private static int CountStagePasses(MpvHookShader shader, MpvHookStage stage)
+    {
+        int count = 0;
+        IReadOnlyList<MpvHookPass> passes = shader.Passes;
+        for (int p = 0; p < passes.Count; p++)
+        {
+            IReadOnlyList<MpvHookStage> stages = passes[p].Stages;
+            for (int s = 0; s < stages.Count; s++)
+            {
+                if (stages[s] != stage) continue;
+
+                count++;
+                break;
+            }
+        }
+
+        return count;
+    }
+
+    private bool TryGetHookCompiler(out ShadercCompiler? compiler, out HookDiagnostic diagnostic)
+    {
+        diagnostic = default;
+        compiler = _shaderCompiler;
+
+        if (compiler is not null) return true;
+
+        try
+        {
+            compiler = _shaderCompiler = new ShadercCompiler();
+            return true;
+        }
+        catch (Exception exception)
+        {
+            // 原生库缺失或初始化失败时按"无可用 hook"处理，管线保持直通。
+            compiler = null;
+            diagnostic = new HookDiagnostic(
+                HookDiagnosticSeverity.Error,
+                $"外部着色器编译器不可用，已回退基础管线：{exception.Message}", string.Empty, -1, 0);
+            return false;
+        }
+    }
+
+    // 建图期上下文：把阶段尺寸、编译器与 LUMA 阶段的链和输出尺寸收在一起，避免调用点堆叠同源参数。
+    private readonly record struct StageBuildContext(
+        ShadercCompiler Compiler, int Width, int Height, int OutputWidth, int OutputHeight,
+        VulkanHookStageGraph[][]? LumaChains, VkExtent2D LumaOutExtent);
+
+    // 每帧槽建立一条独立链，链内按加载顺序串联多个着色器：后一个着色器采样前一个阶段的输出。
+    // graphBuildFailed 汇总任一帧槽的图构建失败（编译失败、规划异常等），与单纯的 Pass 级跳过严格区分。
+    private VulkanHookStageGraph[][] BuildStageChains(
+        HookGraphState graph, MpvHookStage stage, in StageBuildContext context, bool debandNeedsPass,
+        List<HookDiagnostic> diagnostics, out VkExtent2D outputExtent, out Vector2 accumulatedOffset,
+        out bool graphBuildFailed)
+    {
+        VulkanHookStageGraph[][] chains = new VulkanHookStageGraph[HookFrameSlotCount][];
+        outputExtent = new VkExtent2D((uint)context.Width, (uint)context.Height);
+        accumulatedOffset = Vector2.Zero;
+        graphBuildFailed = false;
+
+        // 声明数是脚本的静态属性，与帧槽无关，只统计一次；剪除数取首个帧槽的规划结果，
+        // 因为各帧槽重复构建同一份 plan，累加会按帧槽数翻倍。
+        int declaredPasses = CountDeclaredStagePasses(stage);
+        int whenPrunedPasses = 0;
+
+        for (int slot = 0; slot < HookFrameSlotCount; slot++)
+        {
+            VulkanHookStageGraph[] chain = BuildSlotChain(
+                graph, stage, slot, in context, debandNeedsPass, diagnostics,
+                out outputExtent, out accumulatedOffset, out int slotWhenPrunedPasses, out bool slotBuildFailed);
+
+            if (slotBuildFailed) graphBuildFailed = true;
+
+            if (slot == 0) whenPrunedPasses = slotWhenPrunedPasses;
+
+            if (chain.Length == 0)
+            {
+                for (int previous = 0; previous < slot; previous++)
+                {
+                    VulkanHookStageGraph[] built = chains[previous];
+                    for (int i = 0; i < built.Length; i++) built[i].Dispose();
+                }
+
+                RecordStagePruneStats(graph, stage, declaredPasses, whenPrunedPasses);
+                return Array.Empty<VulkanHookStageGraph[]>();
+            }
+
+            chains[slot] = chain;
+        }
+
+        RecordStagePruneStats(graph, stage, declaredPasses, whenPrunedPasses);
+        return chains;
+    }
+
+    // 统计快照中声明给该阶段的 Pass 总数：一个 Pass 可声明多个阶段，此处按 Pass 去重计数。
+    private int CountDeclaredStagePasses(MpvHookStage stage)
+    {
+        int declared = 0;
+        IReadOnlyList<MpvHookShader> shaders = _hookSnapshot.Shaders;
+        for (int i = 0; i < shaders.Count; i++) declared += CountStagePasses(shaders[i], stage);
+
+        return declared;
+    }
+
+    // 把阶段统计写进本次建图的容器：随图一起生存，未激活或建图失败时也保留脚本的真实声明数。
+    private static void RecordStagePruneStats(
+        HookGraphState graph, MpvHookStage stage, int declaredPasses, int whenPrunedPasses)
+    {
+        if (stage == MpvHookStage.Luma)
+        {
+            graph.LumaDeclaredPassCount   = declaredPasses;
+            graph.LumaWhenPrunedPassCount = whenPrunedPasses;
+        }
+        else
+        {
+            graph.MainDeclaredPassCount   = declaredPasses;
+            graph.MainWhenPrunedPassCount = whenPrunedPasses;
+        }
+    }
+
+    private VulkanHookStageGraph[] BuildSlotChain(
+        HookGraphState graph, MpvHookStage stage, int slot, in StageBuildContext context, bool debandNeedsPass,
+        List<HookDiagnostic> diagnostics, out VkExtent2D outputExtent, out Vector2 accumulatedOffset,
+        out int whenPrunedPassCount, out bool graphBuildFailed)
+    {
+        List<VulkanHookStageGraph> chain = new();
+        VulkanHookStageGraph.Slot inputSlot =
+            CreateStageInputSlot(graph, stage, slot, context.Width, context.Height, debandNeedsPass);
+
+        outputExtent = new VkExtent2D((uint)context.Width, (uint)context.Height);
+        accumulatedOffset = Vector2.Zero;
+        whenPrunedPassCount = 0;
+        graphBuildFailed = false;
+
+        VkExtent2D stageOutputExtent = new((uint)context.OutputWidth, (uint)context.OutputHeight);
+
+        // MAIN 的 //!BIND LUMA 指向 LUMA 阶段最后一个 Pass 的输出：该纹理在本阶段开始前已存在，按外部槽注入。
+        // 图像句柄留在 LUMA 链自己的节点内，MAIN 只读取视图，不参与它的布局转换。
+        IReadOnlyList<HookExternalSlot>? externalPlanSlots = null;
+        IReadOnlyList<VulkanHookStageGraph.NamedSlot>? externalGraphSlots = null;
+        if (stage == MpvHookStage.Main && context.LumaChains is { } lumaChains)
+        {
+            VulkanHookStageGraph[] lumaChain = lumaChains[slot];
+            VulkanHookStageGraph last = lumaChain[lumaChain.Length - 1];
+
+            externalPlanSlots = [new HookExternalSlot(LumaSlotName, last.OutputWidth, last.OutputHeight)];
+            externalGraphSlots =
+            [
+                new VulkanHookStageGraph.NamedSlot(LumaSlotName,
+                    new VulkanHookStageGraph.Slot(VkImage.Null, last.OutputView, graph.Sampler,
+                                                  last.OutputDescriptor, last.OutputWidth, last.OutputHeight)),
+            ];
+        }
+
+        try
+        {
+            IReadOnlyList<MpvHookShader> shaders = _hookSnapshot.Shaders;
+            for (int i = 0; i < shaders.Count; i++)
+            {
+                MpvHookShader shader = shaders[i];
+
+                // LUMA 尺寸变量必须与 //!BIND LUMA 指向同一个纹理：MAIN 阶段取 LUMA 阶段的最终输出尺寸，
+                // 规划 LUMA 阶段或没有 LUMA 纹理时沿用本阶段当前输入尺寸，与纹理环境的演进保持一致。
+                int lumaWidth  = context.LumaOutExtent.width > 0 ? (int)context.LumaOutExtent.width : inputSlot.Width;
+                int lumaHeight = context.LumaOutExtent.height > 0 ? (int)context.LumaOutExtent.height : inputSlot.Height;
+
+                HookGraphPlan plan;
+                try
+                {
+                    plan = HookGraphPlanner.Plan(
+                        shader, stage, context.OutputWidth, context.OutputHeight, context.Width, context.Height,
+                        inputSlot.Width, inputSlot.Height, lumaWidth, lumaHeight, _maxImageDimension,
+                        externalPlanSlots, accumulatedOffset);
+                }
+                catch (Exception exception)
+                {
+                    diagnostics.Add(new HookDiagnostic(
+                        HookDiagnosticSeverity.Error, exception.Message, shader.Name, -1, 0));
+
+                    // 规划异常属于图构建失败，不能按"跳过该脚本"处理，否则会误把半成品图当成成功结果。
+                    graphBuildFailed = true;
+                    continue;
+                }
+
+                for (int d = 0; d < plan.Diagnostics.Count; d++) diagnostics.Add(plan.Diagnostics[d]);
+
+                // 只累计规划器判定为"//!WHEN 为假"的剪除；尺寸与绑定导致的剔除由诊断单独说明，不计入此数。
+                whenPrunedPassCount += plan.WhenPrunedPassIndices.Count;
+
+                if (!plan.HasWork) continue;
+
+                VulkanHookStageGraph stageGraph = new(_context, _renderPassCache, _fullscreenVertexModule);
+                if (!stageGraph.TryBuild(
+                        plan, shader, inputSlot, GetOrCreateHookSetLayout, context.Compiler, out string? message,
+                        externalGraphSlots, stageOutputExtent))
+                {
+                    stageGraph.Dispose();
+                    diagnostics.Add(new HookDiagnostic(
+                        HookDiagnosticSeverity.Error,
+                        message ?? "外部着色器 Pass 编译失败，已回退基础管线。", shader.Name, -1, 0));
+
+                    graphBuildFailed = true;
+                    DisposeChain(chain);
+                    return Array.Empty<VulkanHookStageGraph>();
+                }
+
+                chain.Add(stageGraph);
+
+                outputExtent = new VkExtent2D((uint)plan.OutputWidth, (uint)plan.OutputHeight);
+
+                // Plan 已把继承的累积偏移作为起点算进结果，这里直接沿用，不再叠加或反算。
+                accumulatedOffset = plan.AccumulatedOffset;
+
+                // VulkanHookStageGraph 只公开输出视图与描述符集：下一个着色器以视图为主槽输入，
+                // 输出图像句柄留在该链自己的节点内，由它负责布局转换与释放。
+                inputSlot = new VulkanHookStageGraph.Slot(
+                    VkImage.Null, stageGraph.OutputView, graph.Sampler, stageGraph.OutputDescriptor,
+                    plan.OutputWidth, plan.OutputHeight);
+            }
+        }
+        catch (Exception exception)
+        {
+            diagnostics.Add(new HookDiagnostic(
+                HookDiagnosticSeverity.Error,
+                $"构建 {StageName(stage)} 阶段渲染图失败：{exception.Message}", string.Empty, -1, 0));
+
+            graphBuildFailed = true;
+            DisposeChain(chain);
+            return Array.Empty<VulkanHookStageGraph>();
+        }
+
+        return chain.Count == 0 ? Array.Empty<VulkanHookStageGraph>() : chain.ToArray();
+    }
+
+    private static void DisposeChain(List<VulkanHookStageGraph> chain)
+    {
+        for (int i = 0; i < chain.Count; i++) chain[i].Dispose();
+        chain.Clear();
+    }
+
+    private static string StageName(MpvHookStage stage) => stage == MpvHookStage.Luma ? "LUMA" : "MAIN";
+
+    private VulkanHookStageGraph.Slot CreateStageInputSlot(
+        HookGraphState graph, MpvHookStage stage, int slot, int width, int height, bool debandNeedsPass)
+    {
+        if (stage == MpvHookStage.Luma)
+        {
+            return new VulkanHookStageGraph.Slot(
+                graph.LumaInputImages[slot], graph.LumaInputViews[slot], graph.Sampler, VkDescriptorSet.Null, width, height);
+        }
+
+        // MAIN 的初始主槽是 Deband（启用时）或 YUV→RGB（关闭时）写入的源域图像。
+        int sourceIndex = debandNeedsPass ? 1 : 0;
+        return new VulkanHookStageGraph.Slot(
+            _texturePool.GetSourceImage(slot, sourceIndex), _texturePool.GetSourceView(slot, sourceIndex),
+            graph.Sampler, VkDescriptorSet.Null, width, height);
+    }
+
+    private void CreateLumaInputResources(HookGraphState graph, int width, int height)
+    {
+        VkDeviceApi deviceApi = _deviceApi;
+        VkRenderPass renderPass = _renderPassCache.GetIntermediate(LumaInputFormat);
+        graph.LumaRenderPass = renderPass;
+        VkExtent2D extent = new((uint)width, (uint)height);
+
+        graph.LumaNormalizeFragmentModule = CreateShaderModule(BuiltInShaders.LumaNormalizeFragment, "luma_normalize.frag");
+
+        // 归一化直接采样上传器的三平面描述符集（binding 0 为亮度平面）：上传器在本程序集内固定用
+        // _yuvDescriptorSetLayout 分配该集合，因此管线布局必须采用同一布局，否则验证层报描述符集不兼容。
+        graph.LumaNormalizePipelineLayout = CreatePipelineLayout(_yuvDescriptorSetLayout, LumaNormalizePushConstantSize);
+        graph.LumaNormalizePipeline = CreatePipeline(
+            renderPass, graph.LumaNormalizePipelineLayout, _fullscreenVertexModule,
+            graph.LumaNormalizeFragmentModule, "luma_normalize");
+
+        _context.InstanceApi.vkGetPhysicalDeviceMemoryProperties(
+            _context.PhysicalDevice, out VkPhysicalDeviceMemoryProperties memoryProperties);
+
+        for (int slot = 0; slot < HookFrameSlotCount; slot++)
+        {
+            VkImage image = CreateColorImage(deviceApi, LumaInputFormat, width, height);
+            graph.LumaInputImages[slot] = image;
+            graph.LumaInputMemories[slot] = AllocateAndBindImageMemory(deviceApi, image, memoryProperties);
+            graph.LumaInputViews[slot] = CreateColorImageView(deviceApi, image, LumaInputFormat);
+            graph.LumaInputLayouts[slot] = VkImageLayout.Undefined;
+            graph.LumaInputFramebuffers[slot] = CreateFramebuffer(renderPass, graph.LumaInputViews[slot], extent);
+        }
+    }
+
+    private void CreatePostMainResources(HookGraphState graph, uint width, uint height)
+    {
+        VkDeviceApi deviceApi = _deviceApi;
+        VkRenderPass renderPass = _renderPassCache.GetIntermediate(IntermediateFormat);
+        VkExtent2D extent = new(width, height);
+
+        _context.InstanceApi.vkGetPhysicalDeviceMemoryProperties(
+            _context.PhysicalDevice, out VkPhysicalDeviceMemoryProperties memoryProperties);
+
+        for (int slot = 0; slot < HookFrameSlotCount; slot++)
+        {
+            VkImage image = CreateColorImage(deviceApi, IntermediateFormat, (int)width, (int)height);
+            graph.PostMainImages[slot] = image;
+            graph.PostMainMemories[slot] = AllocateAndBindImageMemory(deviceApi, image, memoryProperties);
+            graph.PostMainViews[slot] = CreateColorImageView(deviceApi, image, IntermediateFormat);
+            graph.PostMainLayouts[slot] = VkImageLayout.Undefined;
+            graph.PostMainFramebuffers[slot] = CreateFramebuffer(renderPass, graph.PostMainViews[slot], extent);
+
+            graph.PostMainSets[slot] = AllocateDescriptorSet(deviceApi, graph.Pool, _singleTextureDescriptorSetLayout);
+            WriteSingleTextureDescriptor(graph.PostMainSets[slot], graph.PostMainViews[slot], graph.Sampler);
+        }
+    }
+
+    // Stage 1 专用三平面描述符集：binding 0 为 LUMA 输出，binding 1/2 每帧从上传器描述符集复制，
+    // 因此不需要改动上传器，也不改变无 hook 时 Stage 1 使用的单描述符集管线布局。
+    private void AllocateStage1Sets(HookGraphState graph)
+    {
+        for (int slot = 0; slot < HookFrameSlotCount; slot++)
+        {
+            VulkanHookStageGraph[] chain = graph.LumaChains[slot];
+            VkDescriptorSet descriptorSet = AllocateDescriptorSet(_deviceApi, graph.Pool, _yuvDescriptorSetLayout);
+            WriteSingleTextureDescriptor(descriptorSet, chain[chain.Length - 1].OutputView, graph.Sampler);
+            graph.Stage1Sets[slot] = descriptorSet;
+        }
+    }
+
+    private void AllocateMainOutputSets(HookGraphState graph)
+    {
+        for (int slot = 0; slot < HookFrameSlotCount; slot++)
+        {
+            VulkanHookStageGraph[] chain = graph.MainChains[slot];
+            VkDescriptorSet descriptorSet = AllocateDescriptorSet(_deviceApi, graph.Pool, _singleTextureDescriptorSetLayout);
+            WriteSingleTextureDescriptor(descriptorSet, chain[chain.Length - 1].OutputView, graph.Sampler);
+            graph.MainOutputSets[slot] = descriptorSet;
+        }
+    }
+
+    // 每帧槽只在建图后同步一次色度视图：把上传器描述符集的 binding 1/2 复制到 Stage 1 专用集，
+    // binding 0 在分配时已写入 LUMA 输出，因此不被覆盖。上传器重建会使渲染图整体失效并重新同步。
+    private void CopyChromaDescriptors(int frameSlot, VkDescriptorSet source, VkDescriptorSet destination)
+    {
+        if (_stage1ChromaCopied[frameSlot]) return;
+
+        const int firstBinding = 1;
+        const int bindingCount = 2;
+        VkCopyDescriptorSet* copies = stackalloc VkCopyDescriptorSet[bindingCount];
+
+        for (int i = 0; i < bindingCount; i++)
+        {
+            uint binding = (uint)(firstBinding + i);
+            copies[i] = new VkCopyDescriptorSet
+            {
+                srcSet = source,
+                srcBinding = binding,
+                srcArrayElement = 0,
+                dstSet = destination,
+                dstBinding = binding,
+                dstArrayElement = 0,
+                descriptorCount = 1,
+            };
+        }
+
+        _deviceApi.vkUpdateDescriptorSets(0, null, bindingCount, copies);
+
+        // 上传器按帧槽固定持有同一个三平面描述符集，帧槽内的视图只在 RebuildGpuResources 时变化，
+        // 而那条路径会让渲染图整体重建并清空本标记，因此每个帧槽只需复制一次。
+        _stage1ChromaCopied[frameSlot] = true;
+    }
+
+    private void WriteSingleTextureDescriptor(VkDescriptorSet descriptorSet, VkImageView view, VkSampler sampler)
+    {
+        VkDescriptorImageInfo* imageInfo = stackalloc VkDescriptorImageInfo[1];
+        imageInfo[0] = new VkDescriptorImageInfo
+        {
+            sampler = sampler,
+            imageView = view,
+            imageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+        };
+
+        VkWriteDescriptorSet write = new()
+        {
+            dstSet = descriptorSet,
+            dstBinding = SingleTextureBinding,
+            dstArrayElement = 0,
+            descriptorCount = 1,
+            descriptorType = VkDescriptorType.CombinedImageSampler,
+            pImageInfo = imageInfo,
+        };
+
+        _deviceApi.vkUpdateDescriptorSets(write);
+    }
+
+    // 每帧槽预留 4 个采样集与 6 个采样器绑定，覆盖 LUMA 输出、MAIN 输出与后置输出。
+    private void CreateHookDescriptorPool(HookGraphState graph)
+    {
+        if (graph.Pool.IsNotNull) return;
+
+        VkDescriptorPoolSize* poolSizes = stackalloc VkDescriptorPoolSize[1];
+        poolSizes[0] = new VkDescriptorPoolSize(VkDescriptorType.CombinedImageSampler, HookSamplerBudget);
+
+        VkDescriptorPoolCreateInfo createInfo = new()
+        {
+            maxSets = HookDescriptorSetBudget,
+            poolSizeCount = 1,
+            pPoolSizes = poolSizes,
+        };
+
+        VkResult result = _deviceApi.vkCreateDescriptorPool(in createInfo, out VkDescriptorPool pool);
+
+        // 先登记句柄再校验结果：校验抛出时半成品仍由所在容器的 Dispose 统一回收。
+        graph.Pool = pool;
+        VulkanApi.CheckResult(result, "创建外部着色器描述符池失败。");
+    }
+
+    // 描述符集布局按采样绑定数量懒创建：binding 0 为 UBO，binding 1..N 为合并图像采样器。
+    private VkDescriptorSetLayout GetOrCreateHookSetLayout(int sampledBindingCount)
+    {
+        if ((uint)sampledBindingCount > (uint)VulkanHookStageGraph.MaxSampledTextures)
+            throw new NotSupportedException($"单个 Pass 最多允许 {VulkanHookStageGraph.MaxSampledTextures} 个纹理绑定。");
+
+        if (_hookSetLayouts[sampledBindingCount].IsNotNull) return _hookSetLayouts[sampledBindingCount];
+
+        uint bindingCount = (uint)sampledBindingCount + 1;
+        VkDescriptorSetLayoutBinding* bindings = stackalloc VkDescriptorSetLayoutBinding[(int)bindingCount];
+
+        bindings[0] = new VkDescriptorSetLayoutBinding
+        {
+            binding = 0,
+            descriptorType = VkDescriptorType.UniformBuffer,
+            descriptorCount = 1,
+            stageFlags = VkShaderStageFlags.Fragment,
+            pImmutableSamplers = null,
+        };
+
+        for (int i = 0; i < sampledBindingCount; i++)
+        {
+            bindings[i + 1] = new VkDescriptorSetLayoutBinding
+            {
+                binding = (uint)(i + 1),
+                descriptorType = VkDescriptorType.CombinedImageSampler,
+                descriptorCount = 1,
+                stageFlags = VkShaderStageFlags.Fragment,
+                pImmutableSamplers = null,
+            };
+        }
+
+        VkDescriptorSetLayoutCreateInfo createInfo = new()
+        {
+            bindingCount = bindingCount,
+            pBindings = bindings,
+        };
+
+        VkResult result = _deviceApi.vkCreateDescriptorSetLayout(in createInfo, out VkDescriptorSetLayout layout);
+        VulkanApi.CheckResult(result, "创建外部着色器 Pass 描述符集布局失败。");
+        _hookSetLayouts[sampledBindingCount] = layout;
+        return layout;
+    }
+
+    private VkSampler CreateHookSampler()
+    {
+        VkSamplerCreateInfo createInfo = new()
+        {
+            magFilter = VkFilter.Linear,
+            minFilter = VkFilter.Linear,
+            mipmapMode = VkSamplerMipmapMode.Linear,
+            addressModeU = VkSamplerAddressMode.ClampToEdge,
+            addressModeV = VkSamplerAddressMode.ClampToEdge,
+            addressModeW = VkSamplerAddressMode.ClampToEdge,
+            mipLodBias = 0f,
+            anisotropyEnable = false,
+            maxAnisotropy = 1f,
+            compareEnable = false,
+            compareOp = VkCompareOp.Always,
+            minLod = 0f,
+            maxLod = 0f,
+            borderColor = VkBorderColor.FloatOpaqueBlack,
+            unnormalizedCoordinates = false,
+        };
+
+        VkResult result = _deviceApi.vkCreateSampler(in createInfo, out VkSampler sampler);
+        VulkanApi.CheckResult(result, "创建外部着色器采样器失败。");
+        return sampler;
+    }
+
+    private int ResolveMaxImageDimension()
+    {
+        if (_maxImageDimension > 0) return _maxImageDimension;
+
+        VkPhysicalDeviceProperties properties = _context.InstanceApi.vkGetPhysicalDeviceProperties(_context.PhysicalDevice);
+        _maxImageDimension = (int)properties.limits.maxImageDimension2D;
+        return _maxImageDimension;
+    }
+
+    private static VkDescriptorSet AllocateDescriptorSet(
+        VkDeviceApi deviceApi, VkDescriptorPool pool, VkDescriptorSetLayout layout)
+    {
+        VkDescriptorSetLayout* layouts = stackalloc VkDescriptorSetLayout[1];
+        layouts[0] = layout;
+
+        VkDescriptorSetAllocateInfo allocateInfo = new()
+        {
+            descriptorPool = pool,
+            descriptorSetCount = 1,
+            pSetLayouts = layouts,
+        };
+
+        VkResult result = deviceApi.vkAllocateDescriptorSets(in allocateInfo, out VkDescriptorSet descriptorSet);
+        VulkanApi.CheckResult(result, "分配外部着色器描述符集失败。");
+        return descriptorSet;
+    }
+
+    private static VkImage CreateColorImage(VkDeviceApi deviceApi, VkFormat format, int width, int height)
+    {
+        VkImageCreateInfo createInfo = new()
+        {
+            imageType = VkImageType.Image2D,
+            format = format,
+            extent = new VkExtent3D((uint)width, (uint)height, 1),
+            mipLevels = 1,
+            arrayLayers = 1,
+            samples = VkSampleCountFlags.Count1,
+            tiling = VkImageTiling.Optimal,
+            usage = VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled,
+            sharingMode = VkSharingMode.Exclusive,
+            initialLayout = VkImageLayout.Undefined,
+        };
+
+        VkResult result = deviceApi.vkCreateImage(in createInfo, out VkImage image);
+        VulkanApi.CheckResult(result, $"创建外部着色器中间图像（{format}）失败。");
+        return image;
+    }
+
+    private static VkDeviceMemory AllocateAndBindImageMemory(
+        VkDeviceApi deviceApi, VkImage image, VkPhysicalDeviceMemoryProperties memoryProperties)
+    {
+        deviceApi.vkGetImageMemoryRequirements(image, out VkMemoryRequirements requirements);
+
+        uint memoryTypeIndex = 0;
+        bool found = false;
+        for (int i = 0; i < memoryProperties.memoryTypeCount; i++)
+        {
+            if ((requirements.memoryTypeBits & (1u << i)) == 0) continue;
+            if ((memoryProperties.memoryTypes[i].propertyFlags & VkMemoryPropertyFlags.DeviceLocal) == 0) continue;
+
+            memoryTypeIndex = (uint)i;
+            found = true;
+            break;
+        }
+
+        if (!found) throw new NotSupportedException("未找到满足外部着色器中间图像要求的 DeviceLocal 内存类型。");
+
+        VkMemoryAllocateInfo allocateInfo = new()
+        {
+            allocationSize = requirements.size,
+            memoryTypeIndex = memoryTypeIndex,
+        };
+
+        VkResult result = deviceApi.vkAllocateMemory(&allocateInfo, out VkDeviceMemory memory);
+        VulkanApi.CheckResult(result, "为外部着色器中间图像分配内存失败。");
+
+        VkResult bindResult = deviceApi.vkBindImageMemory(image, memory, 0);
+        if (bindResult != VkResult.Success)
+        {
+            deviceApi.vkFreeMemory(memory);
+            VulkanApi.CheckResult(bindResult, "绑定外部着色器中间图像内存失败。");
+        }
+
+        return memory;
+    }
+
+    private static VkImageView CreateColorImageView(VkDeviceApi deviceApi, VkImage image, VkFormat format)
+    {
+        VkImageViewCreateInfo createInfo = new()
+        {
+            image = image,
+            viewType = VkImageViewType.Image2D,
+            format = format,
+            components = VkComponentMapping.Identity,
+            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
+        };
+
+        VkResult result = deviceApi.vkCreateImageView(in createInfo, out VkImageView view);
+        VulkanApi.CheckResult(result, $"创建外部着色器图像视图（{format}）失败。");
+        return view;
+    }
+
+    // 建图请求的完整指纹：任一输入变化都产生不同的指纹，从而允许重新尝试；相同时抑制重复编译。
+    // 尺寸拆成 uint 原始字段，使每帧调用的相等比较落在基元类型上，不产生装箱。
+    private readonly record struct HookGraphRequest(
+        int Generation, bool DebandNeedsPass,
+        uint SourceWidth, uint SourceHeight, uint OutputWidth, uint OutputHeight);
+
+    // 一次建图所拥有的全部 GPU 资源。构建期先写入临时实例，成功后才整体替换当前实例，
+    // 使"新图建成前旧图仍然有效"成为结构上的保证，而不是靠调用顺序维持。
+    private sealed class HookGraphState : IDisposable
+    {
+        private readonly VulkanContext _context;
+        private readonly VkDeviceApi _deviceApi;
+
+        internal HookGraphState(VulkanContext context, VkDeviceApi deviceApi)
+        {
+            _context = context;
+            _deviceApi = deviceApi;
+        }
+
+        // 每个帧槽一条链
+        internal VulkanHookStageGraph[][] LumaChains = Array.Empty<VulkanHookStageGraph[]>();
+        internal VulkanHookStageGraph[][] MainChains = Array.Empty<VulkanHookStageGraph[]>();
+
+        internal readonly VkDescriptorSet[] MainOutputSets = new VkDescriptorSet[HookFrameSlotCount];
+        internal readonly VkDescriptorSet[] Stage1Sets = new VkDescriptorSet[HookFrameSlotCount];
+        internal readonly VkDescriptorSet[] PostMainSets = new VkDescriptorSet[HookFrameSlotCount];
+        internal readonly VkImageView[] LumaInputViews = new VkImageView[HookFrameSlotCount];
+        internal readonly VkImage[] LumaInputImages = new VkImage[HookFrameSlotCount];
+        internal readonly VkDeviceMemory[] LumaInputMemories = new VkDeviceMemory[HookFrameSlotCount];
+        internal readonly VkFramebuffer[] LumaInputFramebuffers = new VkFramebuffer[HookFrameSlotCount];
+        internal readonly VkImageLayout[] LumaInputLayouts = new VkImageLayout[HookFrameSlotCount];
+        internal readonly VkImageView[] PostMainViews = new VkImageView[HookFrameSlotCount];
+        internal readonly VkImage[] PostMainImages = new VkImage[HookFrameSlotCount];
+        internal readonly VkDeviceMemory[] PostMainMemories = new VkDeviceMemory[HookFrameSlotCount];
+        internal readonly VkFramebuffer[] PostMainFramebuffers = new VkFramebuffer[HookFrameSlotCount];
+        internal readonly VkImageLayout[] PostMainLayouts = new VkImageLayout[HookFrameSlotCount];
+        internal readonly bool[] Stage1ChromaCopied = new bool[HookFrameSlotCount];
+
+        internal VkDescriptorPool Pool = VkDescriptorPool.Null;
+        internal VkSampler Sampler = VkSampler.Null;
+
+        internal VkShaderModule LumaNormalizeFragmentModule = VkShaderModule.Null;
+        internal VkPipelineLayout LumaNormalizePipelineLayout = VkPipelineLayout.Null;
+        internal VkPipeline LumaNormalizePipeline = VkPipeline.Null;
+        internal VkRenderPass LumaRenderPass = VkRenderPass.Null;
+
+        internal bool LumaActive;
+        internal bool MainActive;
+        internal VkExtent2D LumaOutExtent;
+        internal VkExtent2D MainOutExtent;
+        internal Vector2 LumaOffsetUv;
+        internal Vector2 MainOffsetUv;
+
+        // 建图期按阶段累计的剪除统计：声明总数与其中仅因 //!WHEN 为假被剪除的数量。
+        // 沙盒据此区分"条件合法跳过"与"绑定缺失/尺寸非法导致的失效"，两者都表现为阶段未激活。
+        internal int LumaDeclaredPassCount;
+        internal int LumaWhenPrunedPassCount;
+        internal int MainDeclaredPassCount;
+        internal int MainWhenPrunedPassCount;
+
+        // 构建该图时的输入条件：切换后作为"当前图指纹"，也用于判断旧图能否在失败后继续使用。
+        internal HookGraphRequest Request;
+
+        public void Dispose()
+        {
+            for (int slot = 0; slot < LumaChains.Length; slot++)
+            {
+                VulkanHookStageGraph[] chain = LumaChains[slot];
+                for (int i = 0; i < chain.Length; i++) chain[i].Dispose();
+            }
+
+            for (int slot = 0; slot < MainChains.Length; slot++)
+            {
+                VulkanHookStageGraph[] chain = MainChains[slot];
+                for (int i = 0; i < chain.Length; i++) chain[i].Dispose();
+            }
+
+            LumaChains = Array.Empty<VulkanHookStageGraph[]>();
+            MainChains = Array.Empty<VulkanHookStageGraph[]>();
+
+            ReleaseLumaInput();
+            ReleasePostMain();
+
+            // 描述符池持有全部采样集，先于采样器销毁；采样集内的视图由各图像对象自己持有。
+            if (_context.HasDevice && Pool.IsNotNull) _deviceApi.vkDestroyDescriptorPool(Pool);
+
+            Pool = VkDescriptorPool.Null;
+            Array.Clear(MainOutputSets);
+            Array.Clear(Stage1Sets);
+            Array.Clear(PostMainSets);
+            Array.Clear(Stage1ChromaCopied);
+
+            if (_context.HasDevice && Sampler.IsNotNull) _deviceApi.vkDestroySampler(Sampler);
+            Sampler = VkSampler.Null;
+        }
+
+        internal void ReleaseLumaInput()
+        {
+            if (_context.HasDevice)
+            {
+                for (int slot = 0; slot < HookFrameSlotCount; slot++)
+                {
+                    if (LumaInputFramebuffers[slot].IsNotNull) _deviceApi.vkDestroyFramebuffer(LumaInputFramebuffers[slot]);
+                    if (LumaInputViews[slot].IsNotNull) _deviceApi.vkDestroyImageView(LumaInputViews[slot]);
+                    if (LumaInputImages[slot].IsNotNull) _deviceApi.vkDestroyImage(LumaInputImages[slot]);
+                    if (LumaInputMemories[slot].IsNotNull) _deviceApi.vkFreeMemory(LumaInputMemories[slot]);
+                }
+
+                if (LumaNormalizePipeline.IsNotNull) _deviceApi.vkDestroyPipeline(LumaNormalizePipeline);
+                if (LumaNormalizePipelineLayout.IsNotNull) _deviceApi.vkDestroyPipelineLayout(LumaNormalizePipelineLayout);
+                if (LumaNormalizeFragmentModule.IsNotNull) _deviceApi.vkDestroyShaderModule(LumaNormalizeFragmentModule);
+            }
+
+            Array.Clear(LumaInputFramebuffers);
+            Array.Clear(LumaInputViews);
+            Array.Clear(LumaInputImages);
+            Array.Clear(LumaInputMemories);
+            Array.Clear(LumaInputLayouts);
+
+            LumaNormalizePipeline = VkPipeline.Null;
+            LumaNormalizePipelineLayout = VkPipelineLayout.Null;
+            LumaNormalizeFragmentModule = VkShaderModule.Null;
+            LumaRenderPass = VkRenderPass.Null;
+        }
+
+        internal void ReleasePostMain()
+        {
+            if (_context.HasDevice)
+            {
+                for (int slot = 0; slot < HookFrameSlotCount; slot++)
+                {
+                    if (PostMainFramebuffers[slot].IsNotNull) _deviceApi.vkDestroyFramebuffer(PostMainFramebuffers[slot]);
+                    if (PostMainViews[slot].IsNotNull) _deviceApi.vkDestroyImageView(PostMainViews[slot]);
+                    if (PostMainImages[slot].IsNotNull) _deviceApi.vkDestroyImage(PostMainImages[slot]);
+                    if (PostMainMemories[slot].IsNotNull) _deviceApi.vkFreeMemory(PostMainMemories[slot]);
+                }
+            }
+
+            Array.Clear(PostMainFramebuffers);
+            Array.Clear(PostMainViews);
+            Array.Clear(PostMainImages);
+            Array.Clear(PostMainMemories);
+            Array.Clear(PostMainLayouts);
+        }
+    }
 }
