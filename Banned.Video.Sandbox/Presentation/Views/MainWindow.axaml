@@ -286,7 +286,31 @@
                               Content="Blue-Noise Dither"
                               IsChecked="True"
                               IsCheckedChanged="OnQualityToggleChanged" />
+
+                    <Button x:Name="LoadHookButton"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            Content="加载脚本 / Load Hook"
+                            Click="OnLoadHookClick" />
+
+                    <Button x:Name="ClearHookButton"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            Content="清除脚本 / Clear Hooks"
+                            Click="OnClearHookClick" />
                 </WrapPanel>
+
+                <!-- 诊断文本限高：shaderc 失败会把整段编译错误写进这里，窄窗口下换行后能撑高面板并把视频控件压到 0 高，
+                     使自检的 resize 行以 view=0x0 失败。限高加裁切后，视频区尺寸不再受诊断文本长度影响。 -->
+                <TextBlock x:Name="HookStatusText"
+                           VerticalAlignment="Center"
+                           Foreground="#B8C2CC"
+                           FontSize="11.5"
+                           FontFamily="Cascadia Mono,Consolas"
+                           TextWrapping="Wrap"
+                           MaxHeight="60"
+                           TextTrimming="CharacterEllipsis"
+                           Text="未加载外部着色器 / No external hook shaders" />
 
                 <TextBlock x:Name="DiagnosticsText"
                            VerticalAlignment="Center"
@@ -294,6 +318,8 @@
                            FontSize="11.5"
                            FontFamily="Cascadia Mono,Consolas"
                            TextWrapping="Wrap"
+                           MaxHeight="60"
+                           TextTrimming="CharacterEllipsis"
                            Text="正在初始化 Vulkan 后端… / Initializing Vulkan backend…" />
             </StackPanel>
         </Border>

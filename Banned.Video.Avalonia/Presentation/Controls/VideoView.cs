@@ -68,6 +68,29 @@ public sealed class VideoView : NativeControlHost
     public IVideoRenderEngine? Engine { get; set; }
 
     /// <summary>
+    ///     <para>设置当前激活的外部 mpv <c>.hook</c> 着色器列表；传空集合表示清除。</para>
+    ///     <para>Sets the active external mpv <c>.hook</c> shaders; an empty collection clears them.</para>
+    /// </summary>
+    /// <param name="shaders">
+    ///     <para>按加载顺序排列的着色器模型；控件只把引用转发给已绑定的引擎，不解析文件也不保留列表。</para>
+    ///     <para>Shader models in load order; the control only forwards the references to the bound engine without parsing files or retaining the list.</para>
+    /// </param>
+    /// <remarks>
+    ///     <para>
+    ///         引擎尚未绑定时调用会被忽略而不缓存，因为沙盒总是在设置引擎之后才加载脚本；
+    ///         需要更早下发的外部调用方应自行在绑定 <see cref="Engine" /> 后重新调用。
+    ///     </para>
+    ///     <para>
+    ///         Calls are ignored rather than cached while no engine is bound, because the sandbox always assigns the engine before
+    ///         loading shaders; external callers that need to apply shaders earlier must call again after assigning <see cref="Engine" />.
+    ///     </para>
+    /// </remarks>
+    public void SetHookShaders(IReadOnlyList<MpvHookShader> shaders)
+    {
+        Engine?.SetHookShaders(shaders);
+    }
+
+    /// <summary>
     ///     <para>获取最近一帧 <see cref="IVideoRenderEngine.RenderFrame" /> 调用在当前线程分配的字节数。</para>
     ///     <para>Gets the number of bytes allocated on the current thread by the most recent <see cref="IVideoRenderEngine.RenderFrame" /> call.</para>
     /// </summary>

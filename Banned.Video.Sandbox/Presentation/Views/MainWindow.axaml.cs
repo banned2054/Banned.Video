@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Utils;
@@ -212,6 +213,17 @@ public sealed partial class MainWindow : Window
     private static readonly TimeSpan DiagnosticsInterval = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ReattachDelay = TimeSpan.FromMilliseconds(500);
 
+    private static readonly FilePickerFileType HookFileType = new("mpv hook (*.hook;*.glsl)")
+    {
+        Patterns = ["*.hook", "*.glsl"],
+        MimeTypes = ["text/plain"],
+    };
+
+    private static readonly FilePickerFileType AllFilesFileType = new("所有文件 / All files")
+    {
+        Patterns = ["*.*"],
+    };
+
     private readonly VulkanRenderEngine _engine = new();
     private readonly DispatcherTimer _diagnosticsTimer;
     private readonly DispatcherTimer _reattachTimer;
@@ -220,6 +232,7 @@ public sealed partial class MainWindow : Window
 
     private readonly Panel? _videoHost;
     private readonly StringBuilder _diagnosticsBuilder = new(1024);
+    private readonly StringBuilder _hookStatusBuilder = new(256);
     private readonly string? _selfTestReportPath;
     private readonly string? _selfTestScreenSelector;
     private readonly Action<int>? _selfTestCompleted;
@@ -250,6 +263,8 @@ public sealed partial class MainWindow : Window
     private VideoFrameDescriptor _lastSubmittedDescriptor;
 
     private SelfTestRunner? _selfTestRunner;
+    private MpvHookShader? _loadedHookShader;
+    private string? _hookLoadError;
     private string? _startupError;
     private bool _suppressUiEvents;
     private bool _reattachPending;
@@ -341,6 +356,7 @@ public sealed partial class MainWindow : Window
         }
 
         VideoView.Engine = _engine;
+        ApplyStartupHook();
         UpdateDiagnostics();
 
         _diagnosticsTimer.Start();
@@ -617,6 +633,142 @@ public sealed partial class MainWindow : Window
     internal void RenderSingleFrame() => VideoView.RenderSingleFrame();
 
     /// <summary>
+    ///     <para>获取当前已加载的外部 mpv 着色器；未加载或已清除时为 <see langword="null" />。</para>
+    ///     <para>Gets the currently loaded external mpv shader, or <see langword="null" /> when none is loaded or after clearing.</para>
+    /// </summary>
+    internal MpvHookShader? LoadedHookShader => _loadedHookShader;
+
+    /// <summary>
+    ///     <para>获取最近一次加载或清除操作记录的错误文本；成功加载或清除后为 <see langword="null" />。</para>
+    ///     <para>Gets the error text recorded by the most recent load or clear operation, or <see langword="null" /> after a successful load or clear.</para>
+    /// </summary>
+    internal string? HookLoadError => _hookLoadError;
+
+    /// <summary>
+    ///     <para>按磁盘路径加载并应用一个外部 mpv 着色器脚本；路径无效或解析失败时只记录错误文本，保持当前已加载脚本不变。</para>
+    ///     <para>Loads and applies one external mpv shader script from a file path; an invalid path or a parse failure only records error text and keeps the currently loaded shader unchanged.</para>
+    /// </summary>
+    /// <param name="path">
+    ///     <para>脚本文件路径；目录或不存在的路径按加载失败处理并给出明确错误文本。</para>
+    ///     <para>Script file path; a directory or a missing path is treated as a load failure with explicit error text.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>脚本解析成功并已下发给引擎时返回 <see langword="true" />。</para>
+    ///     <para><see langword="true" /> when the script parsed successfully and was applied to the engine.</para>
+    /// </returns>
+    internal bool LoadHookFile(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                _hookLoadError = $"路径是目录而不是脚本文件 / The path is a directory, not a shader file: {path}";
+                UpdateDiagnostics();
+                return false;
+            }
+
+            if (!File.Exists(path))
+            {
+                _hookLoadError = $"脚本文件不存在 / Shader file not found: {path}";
+                UpdateDiagnostics();
+                return false;
+            }
+
+            // 直接按字节解码 UTF-8，保留 BOM 供解析器剥离，源码摘要与文件原文保持一致。
+            string source = Encoding.UTF8.GetString(File.ReadAllBytes(path));
+            return TryApplyHookSource(Path.GetFileName(path), source);
+        }
+        catch (Exception exception)
+        {
+            _hookLoadError = $"读取脚本失败 / Failed to read the shader: {exception.GetType().Name}: {exception.Message}";
+            UpdateDiagnostics();
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     <para>清除当前已加载的外部 mpv 着色器并恢复无外部 Pass 的直通管线。</para>
+    ///     <para>Clears the currently loaded external mpv shader and restores the pass-through pipeline without external passes.</para>
+    /// </summary>
+    internal void ClearHookShaders()
+    {
+        _loadedHookShader = null;
+        _hookLoadError    = null;
+        VideoView.SetHookShaders(Array.Empty<MpvHookShader>());
+        UpdateDiagnostics();
+    }
+
+    // 解析失败只更新错误文本，已加载脚本与引擎快照都保持调用前状态，避免半途切换。
+    private bool TryApplyHookSource(string name, string source)
+    {
+        MpvHookShader shader;
+        try
+        {
+            shader = MpvHookParser.Parse(name, source);
+        }
+        catch (Exception exception)
+        {
+            _hookLoadError = $"解析失败 / Parse failed ({name}): {exception.Message}";
+            UpdateDiagnostics();
+            return false;
+        }
+
+        _loadedHookShader = shader;
+        _hookLoadError    = null;
+        VideoView.SetHookShaders([shader]);
+        UpdateDiagnostics();
+        return true;
+    }
+
+    // 启动参数只在构造期处理一次：参数错误或文件无效都以状态文本展示，不阻止窗口启动。
+    private void ApplyStartupHook()
+    {
+        if (Program.HookArgumentError is not null)
+        {
+            _hookLoadError = Program.HookArgumentError;
+            return;
+        }
+
+        string? path = Program.HookPath;
+        if (path is not null) LoadHookFile(path);
+    }
+
+    private async void OnLoadHookClick(object? sender, RoutedEventArgs e)
+    {
+        if (_closed) return;
+
+        try
+        {
+            IReadOnlyList<IStorageFile> files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title           = "选择 mpv 着色器脚本 / Select an mpv hook shader",
+                AllowMultiple   = false,
+                FileTypeFilter  = [HookFileType, AllFilesFileType],
+            });
+
+            if (files.Count == 0 || _closed) return;
+
+            IStorageFile file = files[0];
+            await using Stream stream = await file.OpenReadAsync();
+            using MemoryStream buffer = new();
+            await stream.CopyToAsync(buffer);
+            TryApplyHookSource(file.Name, Encoding.UTF8.GetString(buffer.ToArray()));
+        }
+        catch (Exception exception)
+        {
+            _hookLoadError = $"打开脚本失败 / Failed to open the shader: {exception.GetType().Name}: {exception.Message}";
+            UpdateDiagnostics();
+        }
+    }
+
+    private void OnClearHookClick(object? sender, RoutedEventArgs e)
+    {
+        if (_closed) return;
+
+        ClearHookShaders();
+    }
+
+    /// <summary>
     ///     <para>以当前暗场渐变测试图为基础，在右下角指定源像素区域写入亮/暗亮度标记并重新提交，供自检从截屏像素中直接确认捕获到了奇偶两帧。</para>
     ///     <para>Resubmits the current dark gradient test chart with a bright or dark luma marker stamped in the bottom-right corner so self-tests can confirm directly from screenshot pixels that both odd and even frames were captured.</para>
     /// </summary>
@@ -749,6 +901,19 @@ public sealed partial class MainWindow : Window
 
         _videoHost.Children.Remove(VideoView);
         SurfaceToggleButton.Content = "重新附着 / Reattach Surface";
+    }
+
+    /// <summary>
+    ///     <para>释放主窗口的呈现表面，将引擎交给后续专项自检窗口。</para>
+    ///     <para>Releases the main window surface so the following hook self-test window can use the engine.</para>
+    /// </summary>
+    internal void ReleaseSurfaceForHookSelfTest()
+    {
+        VideoView.SetRenderPaused(true);
+        // 原生子窗口的销毁可能延后；断开引用以免它再分离新宿主的表面。
+        VideoView.Engine = null;
+        _engine.DetachSurface();
+        DetachSurfaceNow();
     }
 
     /// <summary>
@@ -1425,7 +1590,64 @@ public sealed partial class MainWindow : Window
                .Append("hot-path last alloc: ").Append(VideoView.AllocatedBytesLastFrame).Append(" B");
 
         DiagnosticsText.Text = builder.ToString();
+        UpdateHookStatus();
     }
+
+    // hook 状态只在加载/清除与诊断定时器触发时刷新，不进入每帧渲染路径。
+    private void UpdateHookStatus()
+    {
+        StringBuilder builder = _hookStatusBuilder;
+        builder.Clear();
+
+        MpvHookShader? shader = _loadedHookShader;
+        if (shader is null)
+        {
+            builder.Append("hook: 未加载外部着色器 / none loaded");
+            if (_engine.IsInitialized)
+                builder.Append(" | engine shaders=").Append(_engine.HookShaderCount);
+        }
+        else
+        {
+            builder.Append("hook: ").Append(shader.Name)
+                   .Append(" | hash: ").Append(FormatSourceHash(shader.SourceHash))
+                   .Append(" | passes: ").Append(shader.Passes.Count)
+                   .Append(" | engine shaders=").Append(_engine.HookShaderCount)
+                   .Append(" | generation=").Append(_engine.HookShaderGeneration);
+
+            AppendHookDiagnostics(builder, "parse", shader.Diagnostics);
+
+            // 建图期诊断来自 Vulkan 后端的内部契约（InternalsVisibleTo 授予沙盒）：解析通过但尺寸非法、
+            // 绑定缺失或着色器编译失败都会在这里暴露，而不是只表现为画面没有变化。
+            AppendHookDiagnostics(builder, "graph", _engine.HookDiagnostics);
+        }
+
+        if (!string.IsNullOrEmpty(_hookLoadError))
+        {
+            builder.AppendLine().Append("hook error: ").Append(_hookLoadError);
+        }
+
+        HookStatusText.Text = builder.ToString();
+    }
+
+    // 诊断逐条列出严重级别、Pass 索引与行号；parse 来自解析器，graph 来自 Vulkan 后端建图。
+    private static void AppendHookDiagnostics(StringBuilder builder, string origin, IReadOnlyList<HookDiagnostic> diagnostics)
+    {
+        if (diagnostics.Count == 0) return;
+
+        builder.AppendLine().Append(origin).Append(" diagnostics: ").Append(diagnostics.Count);
+        for (int i = 0; i < diagnostics.Count; i++)
+        {
+            HookDiagnostic diagnostic = diagnostics[i];
+            builder.AppendLine().Append("  [").Append(diagnostic.Severity)
+                   .Append("] pass=").Append(diagnostic.PassIndex)
+                   .Append(", line=").Append(diagnostic.LineNumber)
+                   .Append(", ").Append(diagnostic.Message);
+        }
+    }
+
+    // 摘要前 8 位足以在界面上区分不同脚本，完整摘要仍保留在模型里供缓存与失效判定。
+    private static string FormatSourceHash(string sourceHash) =>
+        sourceHash.Length <= 8 ? sourceHash : sourceHash[..8];
 
     // Deband / 抖动摘要取自当前下发的渲染选项，与后端实际使用的值一致。
     private static void AppendQualityDiagnostics(StringBuilder builder, VideoRenderOptions options)
