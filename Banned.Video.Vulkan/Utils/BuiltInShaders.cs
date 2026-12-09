@@ -30,6 +30,7 @@ internal static class BuiltInShaders
     private static readonly byte[] s_debandFragment = ReadResource(ResourcePrefix + "deband.frag.spv");
     private static readonly byte[] s_scaleFragment = ReadResource(ResourcePrefix + "scale.frag.spv");
     private static readonly byte[] s_presentVideoFragment = ReadResource(ResourcePrefix + "present_video.frag.spv");
+    private static readonly byte[] s_lumaNormalizeFragment = ReadResource(ResourcePrefix + "luma_normalize.frag.spv");
 
     /// <summary>
     ///     <para>获取全屏三角形顶点着色器的 SPIR-V 字节码。</para>
@@ -66,6 +67,12 @@ internal static class BuiltInShaders
     ///     <para>Gets the SPIR-V bytecode of the final video presentation fragment shader (with blue-noise dithering).</para>
     /// </summary>
     internal static ReadOnlySpan<byte> PresentVideoFragment => s_presentVideoFragment;
+
+    /// <summary>
+    ///     <para>获取亮度平面归一化片元着色器的 SPIR-V 字节码；仅在存在激活的 <c>LUMA</c> hook 时使用。</para>
+    ///     <para>Gets the SPIR-V bytecode of the luma-plane normalization fragment shader, used only when an active <c>LUMA</c> hook exists.</para>
+    /// </summary>
+    internal static ReadOnlySpan<byte> LumaNormalizeFragment => s_lumaNormalizeFragment;
 
     // 只读取一次嵌入资源；资源名与长度校验都在类型初始化路径完成，失败信息直接指出缺失的资源。
     private static byte[] ReadResource(string resourceName)

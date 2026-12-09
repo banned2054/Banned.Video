@@ -18,7 +18,10 @@ layout(push_constant) uniform YuvToRgbPushConstants
     vec4  row2;         // xyz = 矩阵第 2 行，w 保留为 0
     vec4  yuvOffset;    // xyz = (yOffset, cOffset, cOffset)，w 保留为 0
     ivec4 planeSizes;   // xy = 亮度平面宽高，zw = 色度平面宽高
-    ivec4 formatFlags;  // x: 0=三平面 planar / 1=双平面 semi-planar；y: 0=原生 / 1=R8G8 回退；z: 0=硬件线性色度 / 1=手动双线性色度；w: 0
+    // x: 0=三平面 planar / 1=双平面 semi-planar；y: 0=原生 / 1=R8G8 回退；
+    // z: 0=硬件线性色度 / 1=手动双线性色度；w: 亮度采样模式，0=直读原生平面、1=直读打包字节、2=采样 LUMA hook 输出
+    ivec4 formatFlags;
+    vec2  lumaOffsetUv; // LUMA hook 累积偏移的归一化修正，仅在亮度采样模式 2 下生效
 } pc;
 
 // 按整数坐标读取单点色度样本并完成解包与归一化，避免对打包高低字节执行硬件线性插值。
@@ -52,17 +55,25 @@ vec2 FetchChromaSample(ivec2 coord)
 
 void main()
 {
-    // 亮度目标与亮度平面同分辨率，直接按像素坐标 1:1 采样。
-    ivec2 lumaCoord = clamp(ivec2(gl_FragCoord.xy), ivec2(0), pc.planeSizes.xy - ivec2(1));
+    // 亮度平面与色度平面的采样契约相互独立：LumaMode 2 时 uPlane0 由渲染器换成 LUMA hook 输出的归一化浮点纹理，
+    // 分辨率可能不同于原始亮度平面，必须按 vUv 采样；其余模式仍按像素坐标 1:1 直读原始平面。
     float ySample;
-    if (pc.formatFlags.y == 0)
+    if (pc.formatFlags.w == 2)
     {
-        ySample = texelFetch(uPlane0, lumaCoord, 0).r * pc.row0AndScale.w;
+        ySample = texture(uPlane0, vUv + pc.lumaOffsetUv).r;
     }
     else
     {
-        vec2 yBytes = texelFetch(uPlane0, lumaCoord, 0).rg;
-        ySample = (yBytes.r * 255.0 + yBytes.g * 65280.0) * pc.row0AndScale.w;
+        ivec2 lumaCoord = clamp(ivec2(gl_FragCoord.xy), ivec2(0), pc.planeSizes.xy - ivec2(1));
+        if (pc.formatFlags.y == 0)
+        {
+            ySample = texelFetch(uPlane0, lumaCoord, 0).r * pc.row0AndScale.w;
+        }
+        else
+        {
+            vec2 yBytes = texelFetch(uPlane0, lumaCoord, 0).rg;
+            ySample = (yBytes.r * 255.0 + yBytes.g * 65280.0) * pc.row0AndScale.w;
+        }
     }
 
     vec2 cbCr;

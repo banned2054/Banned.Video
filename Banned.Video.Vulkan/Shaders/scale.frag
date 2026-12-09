@@ -14,6 +14,8 @@ layout(push_constant) uniform ScalePushConstants
     vec2  srcSize;     // 源纹理尺寸（像素）
     vec2  dstSize;     // 目标纹理尺寸（像素）
     ivec4 options;     // x: 0 = Bilinear, 1 = CatmullRom；yzw 保留为 0
+    vec2  srcOffsetUv; // MAIN 阶段 //!OFFSET 的归一化反向修正，未挂载时为 0
+    vec2  reserved;    // 保留为 0
 } pc;
 
 // Keys 1981 Catmull-Rom 一维立方卷积核（a = -0.5）。
@@ -54,6 +56,9 @@ void main()
     }
 
     vec2 contentUv = (vUv - pc.contentRect.xy) / max(pc.contentRect.zw - pc.contentRect.xy, vec2(1e-6));
+
+    // MAIN 阶段的 //!OFFSET 在此完成亚像素校正：把采样坐标反向平移，使输出与源像素对齐。
+    contentUv += pc.srcOffsetUv;
 
     if (pc.options.x == 0)
     {
