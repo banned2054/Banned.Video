@@ -19,6 +19,20 @@
 	</ItemGroup>
 
 	<!--
+    Vulkan 后端的内部类型不进入公开 API：着色器改写器、shaderc 编译器与渲染图由 NUnit 直接单元测试，
+    建图诊断由沙盒显示在状态面板，因此通过程序集属性授予这两个程序集访问权限，
+    而不是把实现细节提升为公开契约。
+  -->
+	<ItemGroup>
+		<AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+			<_Parameter1>Banned.Video.Tests</_Parameter1>
+		</AssemblyAttribute>
+		<AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+			<_Parameter1>Banned.Video.Sandbox</_Parameter1>
+		</AssemblyAttribute>
+	</ItemGroup>
+
+	<!--
     内置 GLSL 450 着色器清单。源文件只跟踪 .vert/.frag；.spv 生成到 $(IntermediateOutputPath)shaders/，
     由 .gitignore 的 **/Shaders/**/*.spv 与 [Oo]bj/ 规则排除，不进入仓库。
   -->

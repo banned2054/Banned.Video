@@ -2,7 +2,7 @@
 
 	<!--
     Banned.Video.Tests — NUnit 单元测试。
-    覆盖：色彩数学、10-bit 归一化与回退决策、MpvHookParser、RpnEvaluator、VulkanGlsl450Rewriter。
+    覆盖：色彩数学、10-bit 归一化与回退决策、MpvHookParser、RpnEvaluator、HookShaderSet、VulkanGlsl450Rewriter。
   -->
 	<PropertyGroup>
 		<RootNamespace>Banned.Video.Tests</RootNamespace>
@@ -21,6 +21,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
+		<ProjectReference Include="..\Banned.Video.Vulkan\Banned.Video.Vulkan.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>
