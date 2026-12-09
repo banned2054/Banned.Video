@@ -47,6 +47,8 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
     private uint _pendingWidth;
     private uint _pendingHeight;
     private int _frameIndex;
+    // 快照通过 Volatile.Read 读取、Interlocked.CompareExchange 发布；字段本身不加 volatile，才能以 ref 形式交给这些原子操作。
+    private HookShaderSet _hookSnapshot = HookShaderSet.Empty;
     private bool _initialized;
     private bool _hasPendingResize;
     private bool _recreateRequested;
@@ -89,6 +91,132 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
             _renderOptions = value;
         }
     }
+
+    /// <summary>
+    ///     <para>设置当前激活的 mpv <c>.hook</c> 着色器列表；传空集合表示清除所有外部着色器。</para>
+    ///     <para>Sets the active mpv <c>.hook</c> shaders; an empty collection clears all external hook shaders.</para>
+    /// </summary>
+    /// <param name="shaders">
+    ///     <para>按加载顺序排列的着色器模型；本方法复制引用快照，不保留调用方的集合。</para>
+    ///     <para>Shader models in load order; this method copies a snapshot of the references and never retains the caller's collection.</para>
+    /// </param>
+    /// <remarks>
+    ///     <para>
+    ///         世代号只在快照内容（引用序列）变化时递增：传入与当前快照同序且同引用的列表不改变任何状态。
+    ///         方法可由任意线程调用：并发写入通过比较并交换重试，不会丢失更新或回退世代号，
+    ///         渲染线程读到的是始终一致的不可变快照。
+    ///     </para>
+    ///     <para>
+    ///         The generation increments only when the snapshot content (the reference sequence) changes: passing a list with
+    ///         the same references in the same order changes nothing. The method may be called from any thread: concurrent
+    ///         writes retry through compare-and-swap, so updates are never lost and the generation never regresses, and the
+    ///         rendering thread always observes a consistent immutable snapshot.
+    ///     </para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">
+    ///     <para><paramref name="shaders" /> 为 <see langword="null" />。</para>
+    ///     <para><paramref name="shaders" /> is <see langword="null" />.</para>
+    /// </exception>
+    public void SetHookShaders(IReadOnlyList<MpvHookShader> shaders)
+    {
+        ArgumentNullException.ThrowIfNull(shaders);
+
+        HookShaderSet current = Volatile.Read(ref _hookSnapshot);
+
+        // 读-改-写不是原子操作：CAS 失败说明快照已被其他线程更新，重新读取后基于最新世代重试，避免丢失更新或世代号回退。
+        while (true)
+        {
+            HookShaderSet updated = current.With(shaders);
+            if (ReferenceEquals(updated, current)) return;
+
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _hookSnapshot, updated, current), current)) return;
+
+            current = Volatile.Read(ref _hookSnapshot);
+        }
+    }
+
+    /// <summary>
+    ///     <para>获取外部 mpv <c>.hook</c> 的建图诊断；引擎或沙盒可在任意时刻读取最近一次建图结果。</para>
+    ///     <para>Gets the graph-build diagnostics of the external mpv <c>.hook</c> shaders; the engine or sandbox may read the latest build result at any time.</para>
+    /// </summary>
+    internal IReadOnlyList<HookDiagnostic> HookDiagnostics => _renderer?.LastHookDiagnostics ?? Array.Empty<HookDiagnostic>();
+
+    internal (int CacheMisses, int CompileCount, string? LoadedPath) HookCompilerDiagnostics =>
+        _renderer?.HookCompilerDiagnostics ?? default;
+
+    internal VkExtent2D SwapchainExtent => _swapchain?.Extent ?? default;
+
+    /// <summary>
+    ///     <para>获取 <c>LUMA</c> 阶段是否有可执行 Pass，即 Stage 1 当前是否在采样 hook 输出。</para>
+    ///     <para>Gets whether the <c>LUMA</c> stage has executable passes, that is, whether Stage 1 currently samples the hook output.</para>
+    /// </summary>
+    internal bool IsLumaHookActive => _renderer?.IsLumaHookActive ?? false;
+
+    /// <summary>
+    ///     <para>获取 <c>MAIN</c> 阶段是否有可执行 Pass，即 Stage 4/5 当前是否在采样 hook 输出。</para>
+    ///     <para>Gets whether the <c>MAIN</c> stage has executable passes, that is, whether Stage 4/5 currently sample the hook output.</para>
+    /// </summary>
+    internal bool IsMainHookActive => _renderer?.IsMainHookActive ?? false;
+
+    /// <summary>
+    ///     <para>获取 <c>LUMA</c> 阶段最终输出尺寸；阶段未激活时为 0×0。</para>
+    ///     <para>Gets the <c>LUMA</c> stage's final output size, or 0×0 when the stage is inactive.</para>
+    /// </summary>
+    internal VkExtent2D LumaOutputExtent => _renderer?.LumaOutputExtent ?? default;
+
+    /// <summary>
+    ///     <para>获取 <c>MAIN</c> 阶段最终输出尺寸；阶段未激活时为 0×0。</para>
+    ///     <para>Gets the <c>MAIN</c> stage's final output size, or 0×0 when the stage is inactive.</para>
+    /// </summary>
+    internal VkExtent2D MainOutputExtent => _renderer?.MainOutputExtent ?? default;
+
+    /// <summary>
+    ///     <para>获取外部着色器渲染图已重建的次数。</para>
+    ///     <para>Gets how many times the external shader graph has been rebuilt.</para>
+    /// </summary>
+    internal int HookGraphRebuildCount => _renderer?.HookRebuildCount ?? 0;
+
+    /// <summary>
+    ///     <para>获取最近一次外部着色器建图是否因 GPU 图构建失败（编译失败、规划异常等）而整体回退；单个 Pass 因尺寸非法被跳过时为 <see langword="false" />。</para>
+    ///     <para>Gets whether the most recent external-shader graph build failed as a whole (compilation failure, planning exception, and so on); it is <see langword="false" /> when individual passes were merely skipped for an illegal size.</para>
+    /// </summary>
+    internal bool HookGraphBuildFailed => _renderer?.HookGraphBuildFailed ?? false;
+
+    /// <summary>
+    ///     <para>获取当前渲染图中 <c>LUMA</c> 阶段声明的 Pass 总数；无图时为 0。</para>
+    ///     <para>Gets the total number of passes the current graph declares for the <c>LUMA</c> stage, or 0 when no graph exists.</para>
+    /// </summary>
+    internal int LumaDeclaredPassCount => _renderer?.LumaDeclaredPassCount ?? 0;
+
+    /// <summary>
+    ///     <para>获取当前渲染图中 <c>LUMA</c> 阶段仅因 <c>//!WHEN</c> 求值为假被剪除的 Pass 数；无图时为 0。</para>
+    ///     <para>Gets how many passes of the <c>LUMA</c> stage the current graph pruned solely because <c>//!WHEN</c> evaluated to false, or 0 when no graph exists.</para>
+    /// </summary>
+    internal int LumaWhenPrunedPassCount => _renderer?.LumaWhenPrunedPassCount ?? 0;
+
+    /// <summary>
+    ///     <para>获取当前渲染图中 <c>MAIN</c> 阶段声明的 Pass 总数；无图时为 0。</para>
+    ///     <para>Gets the total number of passes the current graph declares for the <c>MAIN</c> stage, or 0 when no graph exists.</para>
+    /// </summary>
+    internal int MainDeclaredPassCount => _renderer?.MainDeclaredPassCount ?? 0;
+
+    /// <summary>
+    ///     <para>获取当前渲染图中 <c>MAIN</c> 阶段仅因 <c>//!WHEN</c> 求值为假被剪除的 Pass 数；无图时为 0。</para>
+    ///     <para>Gets how many passes of the <c>MAIN</c> stage the current graph pruned solely because <c>//!WHEN</c> evaluated to false, or 0 when no graph exists.</para>
+    /// </summary>
+    internal int MainWhenPrunedPassCount => _renderer?.MainWhenPrunedPassCount ?? 0;
+
+    /// <summary>
+    ///     <para>获取当前激活的外部着色器数量。</para>
+    ///     <para>Gets the number of active external hook shaders.</para>
+    /// </summary>
+    public int HookShaderCount => Volatile.Read(ref _hookSnapshot).Shaders.Count;
+
+    /// <summary>
+    ///     <para>获取外部着色器快照的世代号；仅在快照内容（引用序列）变化时递增，同一引用序列重复设置保持原值。</para>
+    ///     <para>Gets the generation of the external shader snapshot; it increments only when the snapshot content (the reference sequence) changes, so re-applying an identical list keeps the current value.</para>
+    /// </summary>
+    public int HookShaderGeneration => Volatile.Read(ref _hookSnapshot).Generation;
 
     /// <summary>
     ///     <para>获取或设置是否强制 10-bit 像素格式走 <c>R8G8_UNORM</c> / <c>R8G8B8A8_UNORM</c> 打包回退路径，便于在支持 16-bit 纹理的设备上对比验收。</para>
@@ -341,6 +469,9 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
         VkDeviceApi deviceApi = _context.DeviceApi;
         VkSwapchainKHR swapchainHandle = swapchain.Handle;
 
+        // 外部着色器快照在这里交给渲染器：只比较引用，世代未变时不触发任何重建。
+        renderer.SetHookShaders(Volatile.Read(ref _hookSnapshot));
+
         // 先等待该槽上次提交完成，保证图像获取 Semaphore 没有被未完成的等待操作引用。
         try
         {
@@ -379,6 +510,22 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
                 if (!IsFrameScopedRebuildFailure(exception)) _frameFailed = true;
                 throw;
             }
+
+            // 源域图像与上传器描述符集都换了新对象，旧渲染图引用已悬垂，必须一并重建。
+            renderer.InvalidateHookGraph();
+        }
+
+        // 外部着色器渲染图在 GPU 空闲期重建：失败只记录诊断并回退直通，不中断帧调度。
+        if (_uploader.HasSubmittedFrame && renderer.NeedsHookGraphRebuild(_renderOptions.DebandEnabled))
+        {
+            VkResult hookIdleResult = deviceApi.vkDeviceWaitIdle();
+            if (hookIdleResult != VkResult.Success)
+            {
+                FailFrameAndThrow(hookIdleResult, "等待设备空闲以重建外部着色器渲染图");
+                return;
+            }
+
+            renderer.RebuildHookGraph(_renderOptions.DebandEnabled);
         }
 
         VkResult acquireResult = deviceApi.vkAcquireNextImageKHR(
@@ -576,6 +723,9 @@ public sealed unsafe partial class VulkanRenderEngine : IVideoRenderEngine
 
         _frameSync = new VulkanFrameSync(_context);
         _renderer = new VulkanRenderer(_context, swapchain);
+
+        // 新渲染器的 hook 世代从"未建图"开始：把当前快照先交过去，首帧就会按需建图。
+        _renderer.SetHookShaders(Volatile.Read(ref _hookSnapshot));
 
         // 蓝噪声抖动查找表每次挂载只上传一次；放在 _renderer 登记之后，上传失败时由统一的释放路径销毁已创建的句柄。
         _renderer.UploadStaticResources();
