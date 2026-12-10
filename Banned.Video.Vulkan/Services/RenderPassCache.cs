@@ -79,6 +79,32 @@ internal sealed unsafe class RenderPassCache : IDisposable
         format, VkAttachmentLoadOp.Clear, VkImageLayout.ColorAttachmentOptimal, VkImageLayout.ColorAttachmentOptimal));
 
     /// <summary>
+    ///     <para>获取或创建用于写入外部共享纹理的颜色附件渲染通道，初始与最终布局均为 <c>GENERAL</c>。</para>
+    ///     <para>Gets or creates the color attachment render pass writing into an external shared texture, with <c>GENERAL</c> at both ends.</para>
+    /// </summary>
+    /// <param name="format">
+    ///     <para>共享纹理的图像格式。</para>
+    ///     <para>The image format of the shared texture.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>该附件配置对应的渲染通道。</para>
+    ///     <para>The render pass matching that attachment configuration.</para>
+    /// </returns>
+    /// <remarks>
+    ///     <para>
+    ///         外部共享图像必须停在 <c>VK_IMAGE_LAYOUT_GENERAL</c> 才能交给外部消费者，因此通道首尾布局都用 <c>GENERAL</c>；
+    ///         子通道颜色引用仍为 <c>COLOR_ATTACHMENT_OPTIMAL</c>，布局转换由渲染方在通道之外用显式屏障承担。
+    ///     </para>
+    ///     <para>
+    ///         An external shared image must settle in <c>VK_IMAGE_LAYOUT_GENERAL</c> before it is handed to an external consumer, so the
+    ///         pass uses <c>GENERAL</c> at both ends; the subpass color reference stays <c>COLOR_ATTACHMENT_OPTIMAL</c> and layout
+    ///         transitions are owned by the renderer through explicit barriers outside the pass.
+    ///     </para>
+    /// </remarks>
+    internal VkRenderPass GetPresentExternal(VkFormat format) =>
+        GetOrCreate(new RenderPassKey(format, VkAttachmentLoadOp.Clear, VkImageLayout.General, VkImageLayout.General));
+
+    /// <summary>
     ///     <para>销毁全部缓存的渲染通道。</para>
     ///     <para>Destroys every cached render pass.</para>
     /// </summary>

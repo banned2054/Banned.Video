@@ -43,7 +43,7 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
     private readonly VkDescriptorSetLayout _descriptorSetLayout;
     private readonly uint _textureBinding;
     private readonly TextureDomain _source = new(SourceImagesPerSlot);
-    private readonly TextureDomain _target = new(TargetImagesPerSlot);
+    private TextureDomain _target = new(TargetImagesPerSlot);
     private bool _disposed;
 
     /// <summary>
@@ -197,8 +197,8 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
         _source.Layouts[GetSourceArrayIndex(slot, index)] = layout;
 
     /// <summary>
-    ///     <para>确保目标分辨率域的双帧槽 <c>RGBA16F</c> 纹理按指定像素尺寸存在；尺寸变化时重建目标域图像。</para>
-    ///     <para>Ensures the two-slot target-resolution <c>RGBA16F</c> textures exist at the specified pixel size, recreating target-domain images when dimensions change.</para>
+    ///     <para>分配新尺寸的目标域纹理，保留当前目标域。</para>
+    ///     <para>Allocates target-domain textures at the new size while keeping the current target domain.</para>
     /// </summary>
     /// <param name="width">
     ///     <para>目标纹理像素宽度，必须大于 0。</para>
@@ -212,11 +212,19 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
     ///     <para>调用方必须先保证 GPU 空闲；本方法不触碰源分辨率域资源。</para>
     ///     <para>The caller must ensure the GPU is idle first; this method does not touch source-resolution domain resources.</para>
     /// </remarks>
-    internal void EnsureTargetSize(uint width, uint height)
+    internal TextureDomain CreateTargetDomain(uint width, uint height)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        EnsureDomainSize(_target, width, height);
+        TextureDomain target = new(TargetImagesPerSlot);
+        EnsureDomainSize(target, width, height);
+        return target;
     }
+
+    /// <summary>
+    ///     <para>接管新目标域。调用方须先释放旧目标域。</para>
+    ///     <para>Takes ownership of the new target domain after the caller releases the old one.</para>
+    /// </summary>
+    internal void AdoptTargetDomain(TextureDomain target) => _target = target;
 
     /// <summary>
     ///     <para>释放目标分辨率域的全部图像、视图、采样器、描述符集与描述符池；不影响源域。</para>
@@ -233,16 +241,6 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
     ///     <para>Frame slot index (0 or 1).</para>
     /// </param>
     internal VkImage GetTargetImage(int slot) => _target.Images[ValidateSlot(slot)];
-
-    /// <summary>
-    ///     <para>获取目标分辨率域指定帧槽的中间图像视图。</para>
-    ///     <para>Gets the target-domain intermediate image view for the specified frame slot.</para>
-    /// </summary>
-    /// <param name="slot">
-    ///     <para>帧槽索引（0 或 1）。</para>
-    ///     <para>Frame slot index (0 or 1).</para>
-    /// </param>
-    internal VkImageView GetTargetView(int slot) => _target.Views[ValidateSlot(slot)];
 
     /// <summary>
     ///     <para>获取目标分辨率域指定帧槽的采样描述符集（布局固定为 <c>SHADER_READ_ONLY_OPTIMAL</c>）。</para>
@@ -332,7 +330,11 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
         domain.Height = height;
     }
 
-    private void ReleaseDomain(TextureDomain domain)
+    /// <summary>
+    ///     <para>释放指定纹理域，含尚未接管的候选目标域。</para>
+    ///     <para>Releases the specified texture domain, including an uncommitted target domain.</para>
+    /// </summary>
+    internal void ReleaseDomain(TextureDomain domain)
     {
         if (!_context.HasDevice)
         {
@@ -559,7 +561,11 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
         deviceApi.vkUpdateDescriptorSets(write);
     }
 
-    private sealed class TextureDomain
+    /// <summary>
+    ///     <para>同一分辨率域的双帧槽纹理资源。</para>
+    ///     <para>Two frame slots of texture resources for one resolution domain.</para>
+    /// </summary>
+    internal sealed class TextureDomain
     {
         internal readonly VkImage[] Images;
         internal readonly VkDeviceMemory[] Memories;

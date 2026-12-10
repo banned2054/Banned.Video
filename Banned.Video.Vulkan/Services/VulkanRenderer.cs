@@ -47,13 +47,13 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     private static readonly byte[] s_mainEntryPoint = "main\0"u8.ToArray();
 
     private readonly VulkanContext _context;
-    private readonly VulkanSwapchain _swapchain;
+    private readonly VulkanSwapchain? _swapchain;
     private readonly VkDeviceApi _deviceApi;
     private readonly RenderPassCache _renderPassCache;
     private readonly VulkanTexturePool _texturePool;
     private readonly VkFramebuffer[] _sourceFramebuffers =
         new VkFramebuffer[VulkanTexturePool.FrameSlotCount * VulkanTexturePool.SourceImagesPerSlot];
-    private readonly VkFramebuffer[] _targetFramebuffers = new VkFramebuffer[VulkanTexturePool.FrameSlotCount];
+    private VkFramebuffer[] _targetFramebuffers = Array.Empty<VkFramebuffer>();
 
     private VkShaderModule _fullscreenVertexModule;
     private VkShaderModule _yuvToRgbFragmentModule;
@@ -83,6 +83,7 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     private VkRenderPass _intermediateRenderPass;
     private VkRenderPass _presentRenderPass = VkRenderPass.Null;
     private VkFormat _presentFormat = VkFormat.Undefined;
+    private bool _presentExternal;
     private float _presentDitherScale;
 
     private VkFramebuffer[] _presentFramebuffers = Array.Empty<VkFramebuffer>();
@@ -102,14 +103,14 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     ///     <para>The Vulkan context with a created logical device.</para>
     /// </param>
     /// <param name="swapchain">
-    ///     <para>呈现目标；其 Swapchain 与格式可以在构造后才创建。</para>
-    ///     <para>The presentation target; its swapchain and format may be created after construction.</para>
+    ///     <para>直出呈现的 Swapchain；共享纹理合成路径传 <see langword="null" />，此时由 <see cref="CreateTargetResources" /> 直接提供呈现目标。</para>
+    ///     <para>The swapchain used for direct presentation; the shared texture composition path passes <see langword="null" /> and supplies the presentation target through <see cref="CreateTargetResources" /> instead.</para>
     /// </param>
     /// <exception cref="InvalidOperationException">
     ///     <para>逻辑设备尚未创建、Push Constant 布局字节数与着色器契约不符，或嵌入的 SPIR-V 资源缺失或损坏。</para>
     ///     <para>The logical device is missing, push-constant struct sizes do not match the shader contract, or an embedded SPIR-V resource is missing or malformed.</para>
     /// </exception>
-    internal VulkanRenderer(VulkanContext context, VulkanSwapchain swapchain)
+    internal VulkanRenderer(VulkanContext context, VulkanSwapchain? swapchain)
     {
         if (sizeof(YuvToRgbPushConstants) != YuvPushConstantSize)
             throw new InvalidOperationException($"YuvToRgbPushConstants 大小应为 {YuvPushConstantSize} 字节，实际为 {sizeof(YuvToRgbPushConstants)} 字节。");
@@ -180,6 +181,12 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     internal VkDescriptorSetLayout YuvDescriptorSetLayout => _yuvDescriptorSetLayout;
 
     /// <summary>
+    ///     <para>获取当前呈现目标是否为外部共享纹理；为真时 Stage 6 的渲染通道首尾布局均为 <c>GENERAL</c>。</para>
+    ///     <para>Gets whether the current presentation target is an external shared texture; when true the Stage 6 render pass uses <c>GENERAL</c> at both ends.</para>
+    /// </summary>
+    internal bool IsExternalTarget { get; private set; }
+
+    /// <summary>
     ///     <para>确保源分辨率中间纹理与源帧缓冲匹配指定的视频帧尺寸；尺寸未变化时直接复用。</para>
     ///     <para>Ensures source-resolution intermediate textures and framebuffers match the specified video frame size, reusing them when unchanged.</para>
     /// </summary>
@@ -238,33 +245,76 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     ///     <para>Rebuilds target-resolution intermediate textures, target and presentation framebuffers at the current swapchain extent, and ensures the presentation pipeline matches the swapchain format.</para>
     /// </summary>
     /// <remarks>
-    ///     <para>调用方必须先保证 GPU 空闲；本方法不释放或重建源分辨率域资源。</para>
-    ///     <para>The caller must ensure the GPU is idle first; this method does not release or rebuild source-resolution domain resources.</para>
+    ///     <para>调用方必须先确认 GPU 完成。新目标帧缓冲全部建成后才替换旧目标，共享尺寸变更沿用相同呈现格式。</para>
+    ///     <para>The caller must first confirm GPU completion. The old target is replaced once all new framebuffers are ready. Shared resize keeps the presentation format.</para>
     /// </remarks>
     internal void CreateSwapchainResources()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_swapchain.Handle.IsNull) throw new InvalidOperationException("Swapchain 尚未创建，无法建立呈现资源。");
 
-        VkExtent2D extent = _swapchain.Extent;
-        if (extent.width == 0 || extent.height == 0) throw new InvalidOperationException("Swapchain 尺寸为零，无法建立呈现资源。");
+        VulkanSwapchain swapchain = _swapchain ?? throw new InvalidOperationException("本渲染器没有直出 Swapchain，无法建立呈现资源。");
+        if (swapchain.Handle.IsNull) throw new InvalidOperationException("Swapchain 尚未创建，无法建立呈现资源。");
 
-        DestroySwapchainResources();
+        CreateTargetResources(swapchain.Format, swapchain.Extent, swapchain.Views, external: false);
+    }
+
+    /// <summary>
+    ///     <para>按给定格式、尺寸与呈现图像视图建立目标分辨率中间纹理、目标帧缓冲、呈现管线与呈现帧缓冲，供直出 Swapchain 与外部共享纹理两种呈现目标共用。</para>
+    ///     <para>Creates the target-resolution intermediate textures, target framebuffers, presentation pipeline, and presentation framebuffers for the given format, extent, and presentation image views, shared by the direct swapchain and external shared texture presentation targets.</para>
+    /// </summary>
+    /// <param name="format">
+    ///     <para>呈现目标图像的格式；决定抖动量化步长与呈现渲染通道。</para>
+    ///     <para>Format of the presentation target image, deciding the dither quantization step and the presentation render pass.</para>
+    /// </param>
+    /// <param name="extent">
+    ///     <para>呈现目标像素尺寸，必须非零。</para>
+    ///     <para>Presentation target extent in pixels; must be non-zero.</para>
+    /// </param>
+    /// <param name="views">
+    ///     <para>逐帧可写的呈现图像视图；外部共享路径传入纹理环全部槽位的视图。</para>
+    ///     <para>Per-frame writable presentation image views; the external sharing path passes the views of every ring slot.</para>
+    /// </param>
+    /// <param name="external">
+    ///     <para>为 <see langword="true" /> 时按外部共享图像建立渲染通道，初始与最终布局均为 <c>GENERAL</c>。</para>
+    ///     <para>When <see langword="true" />, builds the render pass for an external shared image with <c>GENERAL</c> at both ends.</para>
+    /// </param>
+    /// <remarks>
+    ///     <para>调用方必须先保证 GPU 空闲；本方法不释放或重建源分辨率域资源。</para>
+    ///     <para>The caller must ensure the GPU is idle first; this method does not release or rebuild source-resolution domain resources.</para>
+    /// </remarks>
+    internal void CreateTargetResources(VkFormat format, VkExtent2D extent, VkImageView[] views, bool external)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(views);
+        if (extent.width == 0 || extent.height == 0) throw new InvalidOperationException("呈现目标尺寸为零，无法建立呈现资源。");
+
+        VkFramebuffer[] targetFramebuffers = new VkFramebuffer[VulkanTexturePool.FrameSlotCount];
+        VkFramebuffer[] presentFramebuffers = new VkFramebuffer[views.Length];
+        VulkanTexturePool.TextureDomain target = _texturePool.CreateTargetDomain(extent.width, extent.height);
 
         try
         {
-            _texturePool.EnsureTargetSize(extent.width, extent.height);
-            CreateTargetFramebuffers(extent);
-            EnsurePresentPipeline();
-            CreatePresentFramebuffers(extent);
+            EnsurePresentPipeline(format, external);
+            CreateFramebuffers(_intermediateRenderPass, extent, target.Views, targetFramebuffers);
+            CreateFramebuffers(_presentRenderPass, extent, views, presentFramebuffers);
         }
         catch
         {
-            DestroySwapchainResources();
+            DestroyFramebuffers(presentFramebuffers);
+            DestroyFramebuffers(targetFramebuffers);
+            _texturePool.ReleaseDomain(target);
             throw;
         }
 
+        // 两组帧缓冲均已建成后再释放旧目标。共享 resize 沿用原有格式和呈现管线。
+        DestroySwapchainResources();
+        _texturePool.AdoptTargetDomain(target);
+        _targetFramebuffers = targetFramebuffers;
+        _presentFramebuffers = presentFramebuffers;
+
+        // hook 的 OUTPUT_size 取自 _extent，必须在建立目标资源时同步，共享纹理路径也依赖这一赋值。
         _extent = extent;
+        IsExternalTarget = external;
         _swapchainResourcesCreated = true;
     }
 
@@ -278,22 +328,14 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
 
         if (_context.HasDevice)
         {
-            VkDeviceApi deviceApi = _context.DeviceApi;
-
-            for (int i = 0; i < _targetFramebuffers.Length; i++)
-            {
-                if (_targetFramebuffers[i].IsNotNull) deviceApi.vkDestroyFramebuffer(_targetFramebuffers[i]);
-            }
-
-            for (int i = 0; i < _presentFramebuffers.Length; i++)
-            {
-                if (_presentFramebuffers[i].IsNotNull) deviceApi.vkDestroyFramebuffer(_presentFramebuffers[i]);
-            }
+            DestroyFramebuffers(_targetFramebuffers);
+            DestroyFramebuffers(_presentFramebuffers);
         }
 
-        Array.Clear(_targetFramebuffers);
+        _targetFramebuffers = Array.Empty<VkFramebuffer>();
         _presentFramebuffers = Array.Empty<VkFramebuffer>();
         _extent = default;
+        IsExternalTarget = false;
 
         _texturePool.ReleaseTarget();
     }
@@ -691,6 +733,7 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
         _presentRenderPass = VkRenderPass.Null;
         _intermediateRenderPass = VkRenderPass.Null;
         _presentFormat = VkFormat.Undefined;
+        _presentExternal = false;
         _presentFramebuffers = Array.Empty<VkFramebuffer>();
         _sourceExtent = default;
         _extent = default;
@@ -733,31 +776,25 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
             throw new ArgumentOutOfRangeException(nameof(imageIndex), imageIndex, "Swapchain 图像索引超出范围。");
     }
 
-    private void CreateTargetFramebuffers(VkExtent2D extent)
+    private void CreateFramebuffers(VkRenderPass renderPass, VkExtent2D extent, VkImageView[] views, VkFramebuffer[] framebuffers)
     {
-        for (int slot = 0; slot < VulkanTexturePool.FrameSlotCount; slot++)
-        {
-            _targetFramebuffers[slot] = CreateFramebuffer(_intermediateRenderPass, _texturePool.GetTargetView(slot), extent);
-        }
-    }
-
-    private void CreatePresentFramebuffers(VkExtent2D extent)
-    {
-        VkImageView[] views = _swapchain.Views;
-        VkFramebuffer[] framebuffers = new VkFramebuffer[views.Length];
-
         for (int i = 0; i < views.Length; i++)
         {
-            framebuffers[i] = CreateFramebuffer(_presentRenderPass, views[i], extent);
+            framebuffers[i] = CreateFramebuffer(renderPass, views[i], extent);
         }
-
-        _presentFramebuffers = framebuffers;
     }
 
-    private void EnsurePresentPipeline()
+    private void DestroyFramebuffers(VkFramebuffer[] framebuffers)
     {
-        VkFormat format = _swapchain.Format;
-        if (_presentPipeline.IsNotNull && _presentFormat == format) return;
+        for (int i = 0; i < framebuffers.Length; i++)
+        {
+            if (framebuffers[i].IsNotNull) _deviceApi.vkDestroyFramebuffer(framebuffers[i]);
+        }
+    }
+
+    private void EnsurePresentPipeline(VkFormat format, bool external)
+    {
+        if (_presentPipeline.IsNotNull && _presentFormat == format && _presentExternal == external) return;
 
         if (_presentPipeline.IsNotNull)
         {
@@ -773,10 +810,11 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
             _ => throw new NotSupportedException($"呈现格式 {format} 没有对应的抖动量化步长。"),
         };
 
-        _presentRenderPass = _renderPassCache.GetPresent(format);
+        _presentRenderPass = external ? _renderPassCache.GetPresentExternal(format) : _renderPassCache.GetPresent(format);
         _presentPipeline = CreatePipeline(
             _presentRenderPass, _presentPipelineLayout, _fullscreenVertexModule, _presentVideoFragmentModule, "present_video");
         _presentFormat = format;
+        _presentExternal = external;
     }
 
     private VkFramebuffer CreateFramebuffer(VkRenderPass renderPass, VkImageView view, VkExtent2D extent)
@@ -874,6 +912,80 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
             newLayout = newLayout,
             srcQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
             dstQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
+            image = image,
+            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
+        };
+
+        _deviceApi.vkCmdPipelineBarrier(cmd, srcStage, dstStage, VkDependencyFlags.None,
+                                        Span<VkMemoryBarrier>.Empty, Span<VkBufferMemoryBarrier>.Empty, barriers);
+    }
+
+    /// <summary>
+    ///     <para>在 Stage 6 渲染通道之外录制外部共享图像的所有权获取屏障：把队列族所有权从外部消费者移交给图形队列，并转换到 <c>GENERAL</c>。</para>
+    ///     <para>Records the ownership-acquire barrier of an external shared image outside the Stage 6 render pass: it transfers queue-family ownership from the external consumer to the graphics queue and transitions to <c>GENERAL</c>.</para>
+    /// </summary>
+    /// <param name="cmd">
+    ///     <para>处于录制状态的命令缓冲。</para>
+    ///     <para>Command buffer currently in recording state.</para>
+    /// </param>
+    /// <param name="image">
+    ///     <para>本帧即将写入的共享槽位图像。</para>
+    ///     <para>Shared slot image about to be written this frame.</para>
+    /// </param>
+    /// <param name="firstUse">
+    ///     <para>该槽位首次使用时为 <see langword="true" />：源布局为 <c>UNDEFINED</c> 且不等待任何先前的访问；复用槽位时为 <see langword="false" />，源布局为 <c>GENERAL</c> 并等待消费者读取完成。</para>
+    ///     <para><see langword="true" /> on the slot's first use, with <c>UNDEFINED</c> as the source layout and no prior access to wait for; <see langword="false" /> when reusing the slot, with <c>GENERAL</c> as the source layout and a wait for the consumer's reads.</para>
+    /// </param>
+    /// <remarks>
+    ///     <para>调用方必须在 <c>vkQueueSubmit</c> 的 <c>pNext</c> 链挂载 <c>VkWin32KeyedMutexAcquireReleaseInfoKHR</c>，屏障本身不承担跨 API 互斥。</para>
+    ///     <para>The caller must mount <c>VkWin32KeyedMutexAcquireReleaseInfoKHR</c> on the <c>vkQueueSubmit</c> <c>pNext</c> chain; the barrier itself does not provide cross-API mutual exclusion.</para>
+    /// </remarks>
+    internal void RecordExternalAcquireBarrier(VkCommandBuffer cmd, VkImage image, bool firstUse)
+    {
+        RecordQueueFamilyBarrier(cmd, image,
+                                 firstUse ? VkPipelineStageFlags.BottomOfPipe : VkPipelineStageFlags.TopOfPipe,
+                                 firstUse ? VkAccessFlags.None : VkAccessFlags.MemoryRead,
+                                 VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
+                                 firstUse ? VkImageLayout.Undefined : VkImageLayout.General, VkImageLayout.General,
+                                 VulkanApi.VK_QUEUE_FAMILY_EXTERNAL, _context.GraphicsQueueFamily);
+    }
+
+    /// <summary>
+    ///     <para>在 Stage 6 渲染通道之外录制外部共享图像的所有权释放屏障：把队列族所有权归还外部消费者，图像保持 <c>GENERAL</c> 布局。</para>
+    ///     <para>Records the ownership-release barrier of an external shared image outside the Stage 6 render pass: it returns queue-family ownership to the external consumer while the image stays in <c>GENERAL</c>.</para>
+    /// </summary>
+    /// <param name="cmd">
+    ///     <para>处于录制状态的命令缓冲。</para>
+    ///     <para>Command buffer currently in recording state.</para>
+    /// </param>
+    /// <param name="image">
+    ///     <para>本帧已写入完成的共享槽位图像。</para>
+    ///     <para>Shared slot image already written this frame.</para>
+    /// </param>
+    internal void RecordExternalReleaseBarrier(VkCommandBuffer cmd, VkImage image)
+    {
+        RecordQueueFamilyBarrier(cmd, image,
+                                 VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
+                                 VkPipelineStageFlags.BottomOfPipe, VkAccessFlags.None,
+                                 VkImageLayout.General, VkImageLayout.General,
+                                 _context.GraphicsQueueFamily, VulkanApi.VK_QUEUE_FAMILY_EXTERNAL);
+    }
+
+    // 队列族所有权移交屏障：与同族布局转换共用附件范围，只替换队列族索引。
+    private void RecordQueueFamilyBarrier(
+        VkCommandBuffer cmd, VkImage image, VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
+        VkPipelineStageFlags dstStage, VkAccessFlags dstAccess, VkImageLayout oldLayout, VkImageLayout newLayout,
+        uint srcQueueFamilyIndex, uint dstQueueFamilyIndex)
+    {
+        Span<VkImageMemoryBarrier> barriers = stackalloc VkImageMemoryBarrier[1];
+        barriers[0] = new VkImageMemoryBarrier
+        {
+            srcAccessMask = srcAccess,
+            dstAccessMask = dstAccess,
+            oldLayout = oldLayout,
+            newLayout = newLayout,
+            srcQueueFamilyIndex = srcQueueFamilyIndex,
+            dstQueueFamilyIndex = dstQueueFamilyIndex,
             image = image,
             subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
         };
