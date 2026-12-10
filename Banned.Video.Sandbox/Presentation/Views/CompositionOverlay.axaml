@@ -1,0 +1,69 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Banned.Video.Sandbox.Presentation.Views.CompositionOverlay"
+             IsHitTestVisible="False">
+    <!-- 整层透明命中测试：根容器自身不绘制任何不透明底色，只有控制栏、圆角容器与 OSD 三项自带可见像素。 -->
+    <Grid x:Name="RootGrid"
+          IsHitTestVisible="False"
+          RowDefinitions="*,Auto">
+        <!-- 圆角裁剪容器：默认隐藏，由宿主/自检开关切换；四角应透出下方视频。
+             显式 Clip 几何与固定尺寸一致，保证四角裁剪不依赖 Border 的隐式裁剪行为。 -->
+        <Border x:Name="ClipContainer"
+                Grid.Row="0"
+                Width="440"
+                Height="280"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                CornerRadius="24"
+                ClipToBounds="True"
+                IsVisible="False">
+            <Border.Clip>
+                <RectangleGeometry Rect="0,0,440,280"
+                                   RadiusX="24"
+                                   RadiusY="24" />
+            </Border.Clip>
+            <Rectangle x:Name="ClipFill"
+                       Fill="#FFFF6D00" />
+        </Border>
+
+        <!-- 动态 OSD / 弹幕：位置由代码驱动，横向滚动。 -->
+        <Canvas x:Name="OsdCanvas"
+                Grid.Row="0"
+                IsHitTestVisible="False" />
+
+        <!-- 半透明悬浮控制栏：底色 alpha 约 70%，可与下方视频做像素级混合取证。 -->
+        <Border x:Name="ControlBar"
+                Grid.Row="1"
+                Height="52"
+                Margin="16,0,16,16"
+                CornerRadius="12"
+                Background="#B3121A22"
+                BorderBrush="#33FFFFFF"
+                BorderThickness="1">
+            <Grid ColumnDefinitions="Auto,*,Auto"
+                  Margin="14,0">
+                <TextBlock x:Name="PlayPauseGlyph"
+                           Grid.Column="0"
+                           VerticalAlignment="Center"
+                           Foreground="#F2F6FA"
+                           FontSize="18"
+                           Text="▶" />
+                <Slider x:Name="ProgressSlider"
+                        Grid.Column="1"
+                        Margin="12,0"
+                        VerticalAlignment="Center"
+                        Minimum="0"
+                        Maximum="100"
+                        Value="0"
+                        IsHitTestVisible="False" />
+                <TextBlock x:Name="TimeText"
+                           Grid.Column="2"
+                           VerticalAlignment="Center"
+                           Foreground="#F2F6FA"
+                           FontSize="13"
+                           FontFamily="Cascadia Mono,Consolas"
+                           Text="00:00 / 02:00" />
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

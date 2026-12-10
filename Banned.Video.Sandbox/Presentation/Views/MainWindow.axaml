@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:video="using:Banned.Video.Avalonia.Presentation.Controls"
+        xmlns:local="using:Banned.Video.Sandbox.Presentation.Views"
         x:Class="Banned.Video.Sandbox.Presentation.Views.MainWindow"
         Title="Banned.Video Sandbox"
         Width="1280"
@@ -300,6 +301,43 @@
                             Click="OnClearHookClick" />
                 </WrapPanel>
 
+                <WrapPanel Orientation="Horizontal"
+                           ItemSpacing="10"
+                           LineSpacing="6">
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center">
+                        <TextBlock VerticalAlignment="Center"
+                                   Foreground="#9AA6B2"
+                                   FontSize="12"
+                                   Text="Presentation" />
+                        <ComboBox x:Name="PresentationModeComboBox"
+                                  MinWidth="168"
+                                  FontSize="12"
+                                  SelectedIndex="0"
+                                  SelectionChanged="OnPresentationModeChanged">
+                            <ComboBoxItem Content="DirectSwapchain" />
+                            <ComboBoxItem Content="SharedComposition" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <CheckBox x:Name="OverlayToggleCheckBox"
+                              VerticalAlignment="Center"
+                              Foreground="#D0D8E0"
+                              FontSize="12"
+                              Content="Overlay UI"
+                              IsChecked="False"
+                              IsCheckedChanged="OnOverlayToggleChanged" />
+
+                    <CheckBox x:Name="ClipScenarioCheckBox"
+                              VerticalAlignment="Center"
+                              Foreground="#D0D8E0"
+                              FontSize="12"
+                              Content="Rounded Clip"
+                              IsChecked="False"
+                              IsCheckedChanged="OnClipScenarioChanged" />
+                </WrapPanel>
+
                 <!-- 诊断文本限高：shaderc 失败会把整段编译错误写进这里，窄窗口下换行后能撑高面板并把视频控件压到 0 高，
                      使自检的 resize 行以 view=0x0 失败。限高加裁切后，视频区尺寸不再受诊断文本长度影响。 -->
                 <TextBlock x:Name="HookStatusText"
@@ -329,5 +367,12 @@
                          Margin="0,10,0,0"
                          HorizontalAlignment="Stretch"
                          VerticalAlignment="Stretch" />
+
+        <!-- 叠层位于 VideoView 之后的同一行，直出模式受 Airspace 限制、共享合成模式下真实混合在视频之上。 -->
+        <local:CompositionOverlay x:Name="CompositionOverlay"
+                                  Grid.Row="1"
+                                  Margin="0,10,0,0"
+                                  HorizontalAlignment="Stretch"
+                                  VerticalAlignment="Stretch" />
     </Grid>
 </Window>

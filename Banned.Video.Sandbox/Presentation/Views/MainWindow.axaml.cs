@@ -201,6 +201,10 @@ internal readonly record struct LetterboxConstraintPlan(int NaturalWidthPx, int 
 public sealed partial class MainWindow : Window
 {
     private const byte PaddingSentinel = 0xAA;
+
+    private static readonly TimeSpan CloseStatusDelay = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan SelfTestDrainTimeout = TimeSpan.FromSeconds(30);
+
     private const int SmpteWidth = 1280;
     private const int SmpteHeight = 720;
     private const int DiagonalGridWidth = 320;
@@ -266,9 +270,17 @@ public sealed partial class MainWindow : Window
     private MpvHookShader? _loadedHookShader;
     private string? _hookLoadError;
     private string? _startupError;
+    private string? _presentationModeNote;
     private bool _suppressUiEvents;
     private bool _reattachPending;
+    private ClosePhase _closePhase;
+    private Task? _closeDrain;
+    private string? _closeFailure;
+    private bool? _closeDrainInitiallyPending;
+    private bool _closeDrainDelayed;
     private bool _closed;
+
+    private bool CloseStarted => _closePhase != ClosePhase.Open;
 
     /// <summary>
     ///     <para>以常规交互模式初始化沙盒主窗口。</para>
@@ -361,6 +373,7 @@ public sealed partial class MainWindow : Window
 
         _diagnosticsTimer.Start();
         Opened += OnWindowOpened;
+        Closing += OnWindowClosing;
         Closed += OnClosed;
     }
 
@@ -633,6 +646,233 @@ public sealed partial class MainWindow : Window
     internal void RenderSingleFrame() => VideoView.RenderSingleFrame();
 
     /// <summary>
+    ///     <para>获取视频呈现控件当前使用的呈现模式。</para>
+    ///     <para>Gets the presentation mode currently used by the video view.</para>
+    /// </summary>
+    internal VideoPresentationMode CurrentPresentationMode => VideoView.PresentationMode;
+
+    /// <summary>
+    ///     <para>切换视频呈现模式：共享合成模式下不给原生子窗口留任何位置，切回直出时保证叠层仍在视觉树最上层；相同模式重复调用为幂等操作。</para>
+    ///     <para>Switches the presentation mode: shared composition leaves no room for a native child window, and switching back to direct keeps the overlay as the topmost visual; repeated calls with the same mode are idempotent.</para>
+    /// </summary>
+    /// <param name="mode">
+    ///     <para>目标呈现模式。</para>
+    ///     <para>Target presentation mode.</para>
+    /// </param>
+    internal void ApplyPresentationMode(VideoPresentationMode mode)
+    {
+        if (_closed) return;
+
+        // 能力不足时只记录原因并保持当前模式：切到不支持的共享路径会让宿主进入不可恢复的停止态。
+        if (mode == VideoPresentationMode.SharedComposition &&
+            !_engine.IsSharedTextureSupported(SharedTextureHandleKind.D3D11NtHandle, SharedTextureSyncKind.Win32KeyedMutex))
+        {
+            _presentationModeNote = "shared composition unsupported: device lacks D3D11 NT handle + KeyedMutex (D3D11NtHandle/Win32KeyedMutex)";
+            SyncPresentationModeSelection();
+            UpdateDiagnostics();
+            return;
+        }
+
+        _presentationModeNote = null;
+        VideoView.PresentationMode = mode;
+        RaiseOverlayToTop();
+
+        // 自检会直接调用本方法：把下拉框同步到实际生效模式，避免界面与实际呈现模式不一致。
+        SyncPresentationModeSelection();
+        UpdateDiagnostics();
+    }
+
+    private void SyncPresentationModeSelection()
+    {
+        _suppressUiEvents = true;
+        try
+        {
+            PresentationModeComboBox.SelectedIndex = VideoView.PresentationMode == VideoPresentationMode.SharedComposition ? 1 : 0;
+        }
+        finally
+        {
+            _suppressUiEvents = false;
+        }
+    }
+
+    /// <summary>
+    ///     <para>设置叠层控制栏与 OSD 的整体显隐，并同步勾选状态。</para>
+    ///     <para>Sets whether the overlay control bar and OSD are shown and synchronizes the check state.</para>
+    /// </summary>
+    /// <param name="visible">
+    ///     <para>为 <see langword="true" /> 时显示控制栏与 OSD。</para>
+    ///     <para><see langword="true" /> shows the control bar and OSD.</para>
+    /// </param>
+    internal void SetOverlayVisible(bool visible)
+    {
+        _suppressUiEvents = true;
+        try
+        {
+            OverlayToggleCheckBox.IsChecked = visible;
+        }
+        finally
+        {
+            _suppressUiEvents = false;
+        }
+
+        CompositionOverlay.SetOverlayVisible(visible);
+    }
+
+    /// <summary>
+    ///     <para>启用或收起圆角裁剪场景，并同步勾选状态。</para>
+    ///     <para>Enables or collapses the rounded clipping scenario and synchronizes the check state.</para>
+    /// </summary>
+    /// <param name="enabled">
+    ///     <para>为 <see langword="true" /> 时显示圆角裁剪容器。</para>
+    ///     <para><see langword="true" /> shows the rounded clip container.</para>
+    /// </param>
+    internal void SetClipScenario(bool enabled)
+    {
+        _suppressUiEvents = true;
+        try
+        {
+            ClipScenarioCheckBox.IsChecked = enabled;
+        }
+        finally
+        {
+            _suppressUiEvents = false;
+        }
+
+        CompositionOverlay.SetClipScenarioEnabled(enabled);
+    }
+
+    /// <summary>
+    ///     <para>设置叠层进度条百分比。</para>
+    ///     <para>Sets the overlay progress percentage.</para>
+    /// </summary>
+    /// <param name="percent">
+    ///     <para>进度条百分比，允许范围 <c>[0, 100]</c>。</para>
+    ///     <para>Progress percentage within <c>[0, 100]</c>.</para>
+    /// </param>
+    internal void SetProgress(double percent) => CompositionOverlay.SetProgressValue(percent);
+
+    /// <summary>
+    ///     <para>确定性推进叠层动画；不依赖真实时间，供自动化自检复现同一组位置。</para>
+    ///     <para>Advances the overlay animation deterministically without wall-clock time so self-tests reproduce the same positions.</para>
+    /// </summary>
+    /// <param name="seconds">
+    ///     <para>推进的秒数。</para>
+    ///     <para>Seconds to advance.</para>
+    /// </param>
+    internal void AdvanceOverlay(double seconds) => CompositionOverlay.AdvanceOverlay(seconds);
+
+    /// <summary>
+    ///     <para>获取最近一次共享合成失败的可读描述；没有失败时为 <see langword="null" />。</para>
+    ///     <para>Gets a readable description of the latest shared composition failure, or <see langword="null" /> when none occurred.</para>
+    /// </summary>
+    internal string? CompositionError => VideoView.LastPresentationError;
+
+    /// <summary>
+    ///     <para>获取共享合成视觉层当前是否已成功挂载。</para>
+    ///     <para>Gets whether the shared composition visual layer is currently attached.</para>
+    /// </summary>
+    internal bool IsSharedCompositionActive => VideoView.IsCompositionAttached;
+
+    /// <summary>
+    ///     <para>获取已成功交付给合成器的共享帧数量。</para>
+    ///     <para>Gets the number of shared frames successfully delivered to the compositor.</para>
+    /// </summary>
+    internal long SharedFramesDelivered => VideoView.SharedFramesDelivered;
+
+    /// <summary>
+    ///     <para>获取合成提交路径累计分配的字节数；仅用于诊断，不参与引擎零分配考核。</para>
+    ///     <para>Gets the cumulative bytes allocated by the shared submission path; diagnostics only and never part of the engine zero-allocation budget.</para>
+    /// </summary>
+    internal long SharedUpdateAllocations => VideoView.SharedUpdateAllocations;
+
+    /// <summary>
+    ///     <para>获取合成器当前导入的共享纹理槽位数量。</para>
+    ///     <para>Gets the number of shared texture slots currently imported into the compositor.</para>
+    /// </summary>
+    internal int SharedSlotCount => VideoView.SharedSlotCount;
+
+    /// <summary>
+    ///     <para>按当前布局和 DPI 计算视频控件的物理像素尺寸。</para>
+    ///     <para>Computes the video view's physical pixel extent from its current layout and DPI.</para>
+    /// </summary>
+    internal PixelSize VideoViewPixelExtent => new((int)Math.Round(VideoView.Bounds.Width * RenderScaling),
+                                                   (int)Math.Round(VideoView.Bounds.Height * RenderScaling));
+
+    /// <summary>
+    ///     <para>尝试获取叠层控制栏在物理屏幕坐标系中的矩形，供自检在控制栏区域取样。</para>
+    ///     <para>Attempts to obtain the overlay control bar rectangle in physical screen coordinates so self-tests can sample inside it.</para>
+    /// </summary>
+    /// <param name="topLeft">
+    ///     <para>成功时返回控制栏左上角的物理屏幕像素坐标。</para>
+    ///     <para>When successful, receives the physical screen coordinates of the control bar's top-left corner.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>成功时返回控制栏的物理像素宽度。</para>
+    ///     <para>When successful, receives the control bar's physical pixel width.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>成功时返回控制栏的物理像素高度。</para>
+    ///     <para>When successful, receives the control bar's physical pixel height.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>控制栏已布局且尺寸为正时返回 <see langword="true" />。</para>
+    ///     <para><see langword="true" /> when the control bar is laid out with a positive size.</para>
+    /// </returns>
+    internal bool TryGetOverlayControlBarScreenRect(out PixelPoint topLeft, out int width, out int height) =>
+        TryGetOverlayLocalRectOnScreen(CompositionOverlay.GetControlBarRectInLocal(), out topLeft, out width, out height);
+
+    /// <summary>
+    ///     <para>尝试获取圆角裁剪容器在物理屏幕坐标系中的矩形，供自检验证四角裁剪。</para>
+    ///     <para>Attempts to obtain the rounded clip container rectangle in physical screen coordinates so self-tests can verify corner clipping.</para>
+    /// </summary>
+    /// <param name="topLeft">
+    ///     <para>成功时返回裁剪容器左上角的物理屏幕像素坐标。</para>
+    ///     <para>When successful, receives the physical screen coordinates of the clip container's top-left corner.</para>
+    /// </param>
+    /// <param name="width">
+    ///     <para>成功时返回裁剪容器的物理像素宽度。</para>
+    ///     <para>When successful, receives the clip container's physical pixel width.</para>
+    /// </param>
+    /// <param name="height">
+    ///     <para>成功时返回裁剪容器的物理像素高度。</para>
+    ///     <para>When successful, receives the clip container's physical pixel height.</para>
+    /// </param>
+    /// <returns>
+    ///     <para>裁剪容器已显示且布局有效时返回 <see langword="true" />。</para>
+    ///     <para><see langword="true" /> when the clip container is visible with a valid layout.</para>
+    /// </returns>
+    internal bool TryGetOverlayClipScreenRect(out PixelPoint topLeft, out int width, out int height) =>
+        TryGetOverlayLocalRectOnScreen(CompositionOverlay.GetClipRectInLocal(), out topLeft, out width, out height);
+
+    /// <summary>
+    ///     <para>获取叠层圆角裁剪容器使用的逻辑圆角半径。</para>
+    ///     <para>Gets the logical corner radius used by the overlay's rounded clip container.</para>
+    /// </summary>
+    internal double ClipCornerRadius => CompositionOverlay.ClipCornerRadius;
+
+    // 叠层局部矩形换算到屏幕物理像素矩形：两个角各自经 PointToScreen 换算，DPI 缩放由 Avalonia 处理。
+    private bool TryGetOverlayLocalRectOnScreen(Rect localRect, out PixelPoint topLeft, out int width, out int height)
+    {
+        topLeft = default;
+        width   = 0;
+        height  = 0;
+
+        if (_closed || localRect.Width <= 0.0 || localRect.Height <= 0.0) return false;
+        if (!IsVisible) return false;
+
+        PixelPoint tl = CompositionOverlay.PointToScreen(localRect.TopLeft);
+        PixelPoint br = CompositionOverlay.PointToScreen(localRect.BottomRight);
+        int w = br.X - tl.X;
+        int h = br.Y - tl.Y;
+        if (w <= 0 || h <= 0) return false;
+
+        topLeft = tl;
+        width   = w;
+        height  = h;
+        return true;
+    }
+
+    /// <summary>
     ///     <para>获取当前已加载的外部 mpv 着色器；未加载或已清除时为 <see langword="null" />。</para>
     ///     <para>Gets the currently loaded external mpv shader, or <see langword="null" /> when none is loaded or after clearing.</para>
     /// </summary>
@@ -735,7 +975,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnLoadHookClick(object? sender, RoutedEventArgs e)
     {
-        if (_closed) return;
+        if (CloseStarted || _closed) return;
 
         try
         {
@@ -746,16 +986,20 @@ public sealed partial class MainWindow : Window
                 FileTypeFilter  = [HookFileType, AllFilesFileType],
             });
 
-            if (files.Count == 0 || _closed) return;
+            if (files.Count == 0 || CloseStarted || _closed) return;
 
             IStorageFile file = files[0];
             await using Stream stream = await file.OpenReadAsync();
             using MemoryStream buffer = new();
             await stream.CopyToAsync(buffer);
+            if (CloseStarted || _closed) return;
+
             TryApplyHookSource(file.Name, Encoding.UTF8.GetString(buffer.ToArray()));
         }
         catch (Exception exception)
         {
+            if (CloseStarted || _closed) return;
+
             _hookLoadError = $"打开脚本失败 / Failed to open the shader: {exception.GetType().Name}: {exception.Message}";
             UpdateDiagnostics();
         }
@@ -912,8 +1156,27 @@ public sealed partial class MainWindow : Window
         VideoView.SetRenderPaused(true);
         // 原生子窗口的销毁可能延后；断开引用以免它再分离新宿主的表面。
         VideoView.Engine = null;
+
         _engine.DetachSurface();
         DetachSurfaceNow();
+    }
+
+    /// <summary>
+    ///     <para>从专项自检借用后恢复主窗口的测试帧，显示真实的共享合成窗口供关闭验收。</para>
+    ///     <para>Restores the main window's test frame after the hook checks and shows it in shared composition for close verification.</para>
+    /// </summary>
+    internal void ShowSharedCompositionForCloseSelfTest()
+    {
+        VideoView.Engine = _engine;
+        _engine.ForcePacked10BitFallback = ForceFallbackCheckBox.IsChecked == true;
+        _engine.RenderOptions = BuildRenderOptions();
+        VideoView.SetHookShaders(_loadedHookShader is { } shader ? [shader] : []);
+        SubmitCurrentTestFrame();
+
+        ApplyPresentationMode(VideoPresentationMode.SharedComposition);
+        ReattachSurfaceNow();
+        Show();
+        VideoView.SetRenderPaused(false);
     }
 
     /// <summary>
@@ -925,6 +1188,7 @@ public sealed partial class MainWindow : Window
         if (_videoHost is null || _closed || ReferenceEquals(VideoView.Parent, _videoHost)) return;
 
         _videoHost.Children.Add(VideoView);
+        RaiseOverlayToTop();
         SurfaceToggleButton.Content = "分离表面 / Detach Surface";
     }
 
@@ -1131,14 +1395,9 @@ public sealed partial class MainWindow : Window
 
         if (_selfTestReportPath is null || _closed) return;
 
-        _selfTestRunner = new SelfTestRunner(this, _selfTestReportPath, _selfTestScreenSelector, OnSelfTestFinished);
+        _selfTestRunner = new SelfTestRunner(this, _selfTestReportPath, _selfTestScreenSelector,
+                                            exitCode => _selfTestCompleted?.Invoke(exitCode));
         _selfTestRunner.Start();
-    }
-
-    private void OnSelfTestFinished(int exitCode)
-    {
-        _selfTestCompleted?.Invoke(exitCode);
-        if (!_closed) Close();
     }
 
     private void OnFrameOptionChanged(object? sender, SelectionChangedEventArgs e)
@@ -1330,32 +1589,177 @@ public sealed partial class MainWindow : Window
         _reattachPending              = false;
         SurfaceToggleButton.IsEnabled = true;
 
-        if (_videoHost is null || _closed || ReferenceEquals(VideoView.Parent, _videoHost)) return;
+        if (_videoHost is null || CloseStarted || _closed || ReferenceEquals(VideoView.Parent, _videoHost)) return;
 
         _videoHost.Children.Add(VideoView);
+        RaiseOverlayToTop();
         SurfaceToggleButton.Content = "分离表面 / Detach Surface";
+    }
+
+    private void OnPresentationModeChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || _closed) return;
+
+        VideoPresentationMode mode = PresentationModeComboBox.SelectedIndex == 1
+            ? VideoPresentationMode.SharedComposition
+            : VideoPresentationMode.DirectSwapchain;
+
+        // 能力不足时 ApplyPresentationMode 只记录原因；下拉框随后被回写成实际生效的模式。
+        ApplyPresentationMode(mode);
+    }
+
+    private void OnOverlayToggleChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || _closed) return;
+
+        CompositionOverlay.SetOverlayVisible(OverlayToggleCheckBox.IsChecked == true);
+    }
+
+    private void OnClipScenarioChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || _closed) return;
+
+        CompositionOverlay.SetClipScenarioEnabled(ClipScenarioCheckBox.IsChecked == true);
+    }
+
+    // 叠层必须始终位于 VideoView 之后（即更高层）：已在末尾时不动，否则移出再加回以重新排到子级末尾。
+    private void RaiseOverlayToTop()
+    {
+        if (_videoHost is null) return;
+
+        int index = _videoHost.Children.IndexOf(CompositionOverlay);
+        if (index < 0 || index == _videoHost.Children.Count - 1) return;
+
+        _videoHost.Children.RemoveAt(index);
+        _videoHost.Children.Add(CompositionOverlay);
+    }
+
+    private async void OnWindowClosing(object? sender, WindowClosingEventArgs e)
+    {
+        if (_closePhase is ClosePhase.Confirmed or ClosePhase.Exiting) return;
+
+        // Windows 注销可能由 Avalonia 作为 ApplicationShutdown 上报；两种关停均须立即放行。
+        if (e.CloseReason is WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown)
+        {
+            ExitWithoutDisposal($"Host requested {e.CloseReason} before cleanup was confirmed.");
+            return;
+        }
+
+        if (!e.IsProgrammatic && e.CloseReason == WindowCloseReason.WindowClosing &&
+            (_closePhase == ClosePhase.Failed ||
+             (_closePhase == ClosePhase.Delayed && _closeDrain is { IsCompleted: false })))
+        {
+            ExitWithoutDisposal("The user confirmed exit while the drain was unconfirmed.");
+            return;
+        }
+
+        e.Cancel = true;
+        if (CloseStarted || _selfTestRunner?.IsHookHostActive == true) return;
+
+        _closePhase = ClosePhase.Draining;
+        try
+        {
+            _diagnosticsTimer.Stop();
+            _reattachTimer.Stop();
+            if (Content is Control content) content.IsEnabled = false;
+            _selfTestRunner?.StopForClose();
+            DiagnosticsText.Text = "正在等待视频资源排空 / Waiting for video resources to drain.";
+
+            // 即使排空任务已经完成，也让首次 Closing 先返回，再重新调用 Close。
+            await Dispatcher.Yield();
+            if (_closed || _closePhase == ClosePhase.Exiting) return;
+
+            Task drain = _closeDrain = VideoView.BeginShutdownDrain();
+            _closeDrainInitiallyPending = !drain.IsCompleted;
+            if (!drain.IsCompleted && await Task.WhenAny(drain, Task.Delay(CloseStatusDelay)) != drain)
+            {
+                if (_closed || _closePhase == ClosePhase.Exiting) return;
+
+                _closePhase = ClosePhase.Delayed;
+                _closeDrainDelayed = true;
+                if (_selfTestReportPath is null)
+                {
+                    Title = "仍在清理，关闭窗口可直接退出 / Still draining. Close again to exit.";
+                    DiagnosticsText.Text = Title;
+                }
+            }
+
+            if (_selfTestReportPath is not null && _closeDrainDelayed)
+                await drain.WaitAsync(SelfTestDrainTimeout);
+            else
+                await drain;
+
+            if (_closed || _closePhase == ClosePhase.Exiting) return;
+
+            if (_engine.IsSharedTargetAttached)
+                throw new InvalidOperationException("The shared composition host still owns an attached engine target.");
+
+            // 共享目标由合成宿主释放。此时窗口句柄仍有效，Dispose 可以释放引擎剩余资源。
+            _engine.Dispose();
+            if (_engine.IsInitialized)
+                throw new InvalidOperationException("Engine disposal did not complete.");
+
+            _closePhase = ClosePhase.Confirmed;
+        }
+        catch (Exception exception)
+        {
+            if (_closed || _closePhase == ClosePhase.Exiting) return;
+
+            _closePhase = ClosePhase.Failed;
+            _closeFailure = $"{exception.GetType().Name}: {exception.Message}";
+            Debug.WriteLine($"[Sandbox] 关闭失败: {_closeFailure}");
+            Title = "清理失败，关闭窗口可直接退出 / Cleanup failed. Close again to exit.";
+            DiagnosticsText.Text = $"关闭失败 / Close failed: {_closeFailure}";
+
+            if (_selfTestReportPath is not null)
+            {
+                // 保留仍可能被 GPU 使用的资源，写入失败证据后由进程退出回收。
+                try
+                {
+                    ReportSelfTestClose(_closeFailure);
+                }
+                finally
+                {
+                    Environment.Exit(1);
+                }
+            }
+
+            return;
+        }
+
+        Close();
+    }
+
+    private void ExitWithoutDisposal(string reason)
+    {
+        _closePhase = ClosePhase.Exiting;
+        _closeFailure ??= reason;
+        VideoView.AbandonForProcessExit();
     }
 
     private void OnClosed(object? sender, EventArgs e)
     {
         _closed = true;
-        _selfTestRunner?.Stop();
         _diagnosticsTimer.Stop();
         _reattachTimer.Stop();
+        Closing -= OnWindowClosing;
         Closed -= OnClosed;
+        ReportSelfTestClose(_closePhase == ClosePhase.Confirmed
+            ? null
+            : _closeFailure ?? "The window closed before drain and engine disposal were confirmed.");
+    }
 
-        // 关闭时视觉树分离顺序不确定，此处显式分离表面，保证 Dispose 前不再持有原生句柄。
-        VideoView.Engine = null;
-        try
-        {
-            _engine.DetachSurface();
-        }
-        catch (Exception exception)
-        {
-            Debug.WriteLine($"[Sandbox] 关闭时分离表面失败: {exception.GetType().Name}: {exception.Message}");
-        }
+    private void ReportSelfTestClose(string? failure) =>
+        _selfTestRunner?.FinishAfterClose(failure, _closed, _closeDrainInitiallyPending, _closeDrainDelayed, _closeDrain?.Status);
 
-        _engine.Dispose();
+    private enum ClosePhase
+    {
+        Open,
+        Draining,
+        Delayed,
+        Failed,
+        Confirmed,
+        Exiting,
     }
 
     private void SubmitCurrentTestFrame()
@@ -1587,7 +1991,18 @@ public sealed partial class MainWindow : Window
         builder.Append("hot-path max alloc: ").Append(VideoView.MaxAllocatedBytesSteadyState)
                .Append(" B/frame (frames=").Append(VideoView.SteadyStateFrames).Append(')')
                .AppendLine()
-               .Append("hot-path last alloc: ").Append(VideoView.AllocatedBytesLastFrame).Append(" B");
+               .Append("hot-path last alloc: ").Append(VideoView.AllocatedBytesLastFrame).Append(" B")
+               .Append(" | presentation: ").Append(VideoView.PresentationMode)
+               .Append(" | shared: attached=").Append(VideoView.IsCompositionAttached)
+               .Append(", delivered=").Append(VideoView.SharedFramesDelivered)
+               .Append(", slots=").Append(VideoView.SharedSlotCount)
+               .Append(", updateAlloc=").Append(VideoView.SharedUpdateAllocations);
+
+            if (!string.IsNullOrEmpty(_presentationModeNote))
+                builder.AppendLine().Append("presentation note: ").Append(_presentationModeNote);
+
+            if (VideoView.LastPresentationError is { } compositionError)
+                builder.AppendLine().Append("composition error: ").Append(compositionError);
 
         DiagnosticsText.Text = builder.ToString();
         UpdateHookStatus();

@@ -41,6 +41,7 @@ internal sealed class HookSelfTestRunner
     private readonly Window _window;
     private readonly Action<string, bool, string> _record;
     private readonly Action<string, string> _skip;
+    private bool _hostEnding;
 
     private HookSelfTestRunner(VulkanRenderEngine engine, PixelRect? area, Action<string, bool, string> record, Action<string, string> skip)
     {
@@ -59,6 +60,7 @@ internal sealed class HookSelfTestRunner
             ShowActivated = false,
             Title = "Banned.Video M5 self-test",
         };
+        _window.Closing += OnWindowClosing;
     }
 
     /// <summary>
@@ -77,17 +79,28 @@ internal sealed class HookSelfTestRunner
         }
         finally
         {
-            runner._view.SetRenderPaused(true);
-            runner._view.Engine = null;
-            try
+            if (!runner._hostEnding)
             {
-                engine.DetachSurface();
-            }
-            finally
-            {
-                if (runner._window.IsVisible) runner._window.Close();
+                runner._view.SetRenderPaused(true);
+                runner._view.Engine = null;
+                try
+                {
+                    engine.DetachSurface();
+                }
+                finally
+                {
+                    if (runner._window.IsVisible) runner._window.Close();
+                }
             }
         }
+    }
+
+    private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
+    {
+        if (e.CloseReason is not (WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown)) return;
+
+        _hostEnding = true;
+        _view.AbandonForProcessExit();
     }
 
     private async Task VerifyAsync()

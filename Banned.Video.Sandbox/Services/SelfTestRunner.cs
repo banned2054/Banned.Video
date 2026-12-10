@@ -231,6 +231,10 @@ internal sealed class SelfTestRunner
     private int _failedCount;
     private int _skippedCount;
     private bool _finished;
+    private bool _closeRequested;
+    private bool _closeObserved;
+    private string? _hookState;
+    private string? _shadercState;
     private bool _letterboxWidthConstrained;
     private bool _hdrSteadyStatsReset;
     private long _presentedFramesAtSceneSwitch;
@@ -292,13 +296,23 @@ internal sealed class SelfTestRunner
     public void Start() => _timer.Start();
 
     /// <summary>
-    ///     <para>停止自动化验收状态机定时器。</para>
-    ///     <para>Stops the automated self-test state machine timer.</para>
+    ///     <para>专项自检暂时借用主窗口引擎时为真。</para>
+    ///     <para>True while the hook self-test is borrowing the main window's engine.</para>
     /// </summary>
-    public void Stop()
+    internal bool IsHookHostActive { get; private set; }
+
+    /// <summary>
+    ///     <para>在主窗口取消首次关闭时停止测试节拍并记录拆除前的现场。</para>
+    ///     <para>Stops test ticks and records pre-teardown evidence when the main window cancels its first close.</para>
+    /// </summary>
+    internal void StopForClose()
     {
         _timer.Stop();
-        _window.SetRenderPaused(false);
+        _closeObserved = true;
+        if (!_closeRequested)
+            RecordResult("SelfTestAborted", false, "The main window was closed before the self-test finished.");
+
+        CaptureHookState();
     }
 
     private void BuildSteps()
@@ -426,7 +440,6 @@ internal sealed class SelfTestRunner
 
         // 8. 画质核心：抖动对照、Deband 对照、阈值响应、细线文字保持、静止帧时间稳定性、HDR 全管线与稳态零分配
         AppendM4Steps();
-
     }
 
     // A/B 回退分支的自检步骤：两步都自行装载脚本，显式传入 --hook 时整体跳过——它们会覆盖用户脚本，
@@ -911,7 +924,7 @@ internal sealed class SelfTestRunner
 
     private void OnTick(object? sender, EventArgs e)
     {
-        if (_finished) return;
+        if (_finished || _closeObserved || IsHookHostActive) return;
 
         try
         {
@@ -954,9 +967,8 @@ internal sealed class SelfTestRunner
         }
         catch (Exception exception)
         {
-            _window.SetRenderPaused(false);
             RecordResult($"UnhandledException_Step{_stepIndex}", false, $"{exception.GetType().Name}: {exception.Message}");
-            CompleteAndWriteReport();
+            RequestClose();
         }
     }
 
@@ -969,16 +981,12 @@ internal sealed class SelfTestRunner
     private async Task CompleteWithHookChecksAsync()
     {
         _timer.Stop();
-        _window.SetRenderPaused(true);
-        string? hookState = null;
-        string? shadercState = null;
+        IsHookHostActive = true;
         try
         {
-            EvaluateHookRequirement();
-            hookState = BuildHookStateLine();
-            shadercState = BuildShadercStateLine();
+            CaptureHookState();
 
-            // 专项窗口复用同一引擎；在卸下原表面前先记录外部脚本与编译器的现场。
+            // 专项窗口复用主窗口引擎。
             PixelRect? area = GetWorkingArea();
             _window.ReleaseSurfaceForHookSelfTest();
             _window.Hide();
@@ -992,8 +1000,16 @@ internal sealed class SelfTestRunner
         }
         finally
         {
-            CompleteAndWriteReport(hookState, shadercState);
+            IsHookHostActive = false;
         }
+
+        RequestClose();
+    }
+
+    private void RequestClose()
+    {
+        _closeRequested = true;
+        _window.Close();
     }
 
     private void VerifyInitReady()
@@ -4718,21 +4734,64 @@ internal sealed class SelfTestRunner
             $"main={engine.IsMainHookActive} {engine.MainOutputExtent.width}x{engine.MainOutputExtent.height}, rebuilds={engine.HookGraphRebuildCount}]");
     }
 
-    private void CompleteAndWriteReport(string? hookState = null, string? shadercState = null)
+    private void CaptureHookState()
+    {
+        if (_hookState is not null) return;
+
+        EvaluateHookRequirement();
+        _hookState = BuildHookStateLine();
+        _shadercState = BuildShadercStateLine();
+    }
+
+    /// <summary>
+    ///     <para>将实际关闭结果写入报告，再回调自检进程的退出码。</para>
+    ///     <para>Writes the actual close result to the report before passing back the self-test process exit code.</para>
+    /// </summary>
+    /// <param name="failure">
+    ///     <para>关闭失败原因。收到已确认的 Closed 事件时为空。</para>
+    ///     <para>The reason for a failed close, or null after the confirmed Closed event.</para>
+    /// </param>
+    /// <param name="windowClosed">
+    ///     <para>是否收到实际关窗事件。</para>
+    ///     <para>Whether the actual window closed event arrived.</para>
+    /// </param>
+    /// <param name="drainInitiallyPending">
+    ///     <para>启动排空时任务是否仍在等待，未启动则为空。</para>
+    ///     <para>Whether the task was pending when drain started, or null if it never started.</para>
+    /// </param>
+    /// <param name="drainDelayed">
+    ///     <para>是否超过常规关闭的等待提示阈值。</para>
+    ///     <para>Whether the drain exceeded the normal close status threshold.</para>
+    /// </param>
+    /// <param name="drainStatus">
+    ///     <para>生成证据时的排空任务状态，未启动则为空。</para>
+    ///     <para>The drain task state when recording evidence, or null if it never started.</para>
+    /// </param>
+    internal void FinishAfterClose(string? failure, bool windowClosed, bool? drainInitiallyPending, bool drainDelayed, TaskStatus? drainStatus)
     {
         if (_finished) return;
         _finished = true;
         _timer.Stop();
 
-        if (hookState is null)
+        bool passed = false;
+        string closeEvidence = $"closingCanceled={_closeObserved}, windowClosed={windowClosed}, " +
+                               $"drainInitiallyPending={drainInitiallyPending?.ToString() ?? "unknown"}, drainDelayed={drainDelayed}";
+        if (failure is null && windowClosed)
         {
-            EvaluateHookRequirement();
-            hookState = BuildHookStateLine();
-            shadercState = BuildShadercStateLine();
+            VulkanDiagnostics diagnostics = _window.Engine.Diagnostics;
+            passed = _closeObserved && diagnostics is { ValidationErrorCount: 0, ValidationWarningCount: 0 };
+            closeEvidence += $", drain=confirmed, engineDisposed=True, validationErrors={diagnostics.ValidationErrorCount}, " +
+                             $"validationWarnings={diagnostics.ValidationWarningCount}";
+        }
+        else
+        {
+            closeEvidence += $", drainStatus={drainStatus?.ToString() ?? "not started"}, engineDisposal=unconfirmed, closeFailure={failure}";
         }
 
-        _reportLines.Add(hookState);
-        if (shadercState is not null) _reportLines.Add(shadercState);
+        RecordResult("WindowClose", passed ? SelfTestOutcome.Pass : SelfTestOutcome.Fail, closeEvidence, false);
+
+        if (_hookState is not null) _reportLines.Add(_hookState);
+        if (_shadercState is not null) _reportLines.Add(_shadercState);
 
         if (!WriteReport(_reportPath, _reportLines, _passedCount, _failedCount, _skippedCount, _allPassed))
             _allPassed = false;
