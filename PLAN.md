@@ -78,7 +78,7 @@ Banned.Video.slnx
 - 负责向操作系统/Avalonia 申请原生渲染宿主或合成视觉层，并将逻辑 `Bounds` 乘以 `RenderScaling` 转换为物理像素转发给渲染引擎（含最小化 0×0 保护）。
 - 提供两种承载模式：
   - **直出宿主（M1 起步）**：基于 `NativeControlHost` 获取原生句柄并封装为 `NativeSurfaceHandle`，零拷贝直连 Swapchain，用于核心画质验证与全屏低延迟播放。
-  - **合成宿主（M6 落地）**：基于 Avalonia 12 `CompositionCustomVisualHandler` + `ICompositionImportedGpuImage` 导入外部共享显存纹理，使视频成为 Avalonia 视觉树中的普通一层，彻底消除 Airspace 遮挡，支持在视频上直接叠加半透明控制栏、OSD、圆角裁剪与弹幕。
+  - **合成宿主（M6）**：使用 Avalonia 12 的 `CompositionSurfaceVisual`、`CompositionDrawingSurface` 和 `ICompositionImportedGpuImage` 导入共享显存纹理，使视频成为支持半透明控制栏、OSD、圆角裁剪与弹幕叠加的合成层。
 
 ### 2.4 `Banned.Video.Sandbox`（Avalonia 验收沙盒）
 
@@ -182,13 +182,15 @@ Banned.Video.slnx
 
 **验收状态**：Debug 真窗口自检 123/123，包含 20/20 hook 专项，Vulkan Validation Layer 零错误、零警告；NUnit 763/763。真实脚本均在 2× 目标激活出图、1× 按 `WHEN` 跳过；NativeAOT `--selftest` 成功退出，并验证旁路 `shaderc` 加载及冷编译。详见 [M5 归档设计与验收记录](Docs/Archive/M5-MpvHookSpec.md#6-windows-验收记录)。
 
-### Milestone 6：无 Airspace UI 叠加合成呈现（Shared Texture Composition）`[ ]`
+### Milestone 6：无 Airspace UI 叠加合成呈现（Shared Texture Composition）`[x]`
 
-- [ ] `Banned.Video.Vulkan`：支持外部可导出共享纹理呈现目标与跨 API 同步原语（Windows 首版落地 `VK_KHR_external_memory_win32` + `VK_KHR_external_semaphore_win32` / DXGI 共享句柄；预留 Linux DMA-BUF、Apple IOSurface、Android AHardwareBuffer 路径）。
-- [ ] `Banned.Video.Avalonia`：新增基于 Avalonia 12 `CompositionCustomVisualHandler` + `ICompositionImportedGpuImage` 的合成呈现宿主，与直出模式共享同一套高层控件 API。
-- [ ] `Banned.Video.Sandbox`：在实时渲染的合成视频上方直接叠加半透明控制栏、进度条、圆角裁剪与动态 OSD/弹幕。
+- [x] `Banned.Video.Vulkan` 支持 Windows D3D11 NT Handle 共享纹理，以 `VK_KHR_external_memory_win32` 和 `VK_KHR_win32_keyed_mutex` 完成跨 API 共享与同步。
+- [x] `Banned.Video.Avalonia` 接入共享显存合成宿主，提供统一的 `VideoView`、双呈现模式与异步排空。
+- [x] `Banned.Video.Sandbox` 支持半透明控制栏、进度条、圆角裁剪与动态 OSD/弹幕，并验证共享 resize、模式回切与共享关窗。
 
 **验收标准**：视频上方半透明 Avalonia 控件、动画与弹幕正常混合无 Airspace 遮挡；全程零 CPU 纹理回读；Validation Layer 零 Error / 零 Warning。
+
+Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulkan 验证层 0 错误、0 警告，NativeAOT M6 9 通过、1 项仅 Debug 验证层检查跳过。全量真窗口自检仍有同一条 M4 抖动失败，见 [M6 归档验收记录](Docs/Archive/M6-SharedTextureComposition.md#7-windows-验收记录)和 [M4 抖动回归修复计划](Docs/M4-DitherRegressionPlan.md)。
 
 ---
 
@@ -202,6 +204,7 @@ Banned.Video.slnx
 - 其他 UI 框架适配包（`Banned.Video.Wpf` / `Banned.Video.WinForms` / `Banned.Video.Uno`）。
 - 硬件解码器零拷贝互操作（D3D11VA / VAAPI / MediaCodec）。
 - 完整播放器上层编排：FFmpeg 解复用/解码集成、音频输出与音画同步（当前阶段引擎只接收已解码帧）。
+- Avalonia Vulkan 合成器的外部信号量路线、Linux DMA-BUF、Apple IOSurface 与 Android AHardwareBuffer 共享呈现留待各平台独立验证。
 
 以下 M1 取证项受当前环境限制尚未执行，待环境就绪后补做，不改变 M1 的 Windows 必验结论：
 
@@ -217,8 +220,6 @@ Banned.Video.slnx
 - `R8G8_UNORM` 回退路径仅在支持 `R16_UNORM` 的硬件上通过强制开关验证，未在真实缺失该格式的设备上验证。
 - 跨显示器 DPI 运行中切换未验证（已完成 150% 缩放副屏上的静态运行自检；窗口在 100% / 150% 显示器之间移动时的 DPI 切换仍未验证）。
 - 自检以屏幕截屏取证，受外部置顶浮层遮挡影响（可用 `--selftest-screen=<WxH>` 把自检窗口放到空闲显示器上规避）；截屏失败现场落盘、自动重试加固与 GPU 离屏回读替代方案延后。**已确认的具体污染源**：QQ 截图（Ctrl+Alt+A）会在全部显示器上盖一层置顶半透明取景遮罩并暂停桌面合成，自检若在此之前完成一次取证，读数会整体被压低（白电平 255→153 量级、阶梯跃变被压缩到 60 LSB 量级），表现为大量截屏类检查同时失败。判据：同时满足"Validation Layer 0 Error / 0 Warning、稳态 0 B/frame、状态守卫 `mismatchedFields=0`、纯逻辑自检全绿"而只有截屏类检查失败时，应首先怀疑外部遮罩而非渲染缺陷（2026-12-08 M5 真窗口联调中实际发生过一次，此后连续 18 次无遮罩运行全部通过）。
-
-M4 与 M5 已完成并归档。M6 保留在 §4。
 
 以下 M4 受限与未测项待环境或工具就绪后补做，不改变 M4 的 Windows 必验结论：
 

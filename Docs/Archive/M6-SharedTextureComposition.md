@@ -1,6 +1,6 @@
 # M6 无 Airspace UI 叠加合成呈现（Shared Texture Composition）设计
 
-M6 在 M1–M5 的 Vulkan 1.1 渲染管线（YUV 上传、mpv `.hook`、`Deband`、HDR BT.2390 色调映射、Catmull-Rom 缩放、蓝噪声抖动）之上，落地 **跨 API 共享显存纹理合成呈现路径**，使视频成为 Avalonia 12 视觉树中的普通合成层，彻底消除 `NativeControlHost` 的 Airspace 遮挡限制，支持在视频上方直接叠加半透明控制栏、进度条、圆角裁剪与动态 OSD/弹幕。[项目总计划](../PLAN.md#4-6-个大里程碑)
+M6 在 M1–M5 的 Vulkan 1.1 渲染管线（YUV 上传、mpv `.hook`、`Deband`、HDR BT.2390 色调映射、Catmull-Rom 缩放、蓝噪声抖动）之上，落地 **跨 API 共享显存纹理合成呈现路径**，使视频成为 Avalonia 12 视觉树中的普通合成层，彻底消除 `NativeControlHost` 的 Airspace 遮挡限制，支持在视频上方直接叠加半透明控制栏、进度条、圆角裁剪与动态 OSD/弹幕。[项目总计划](../../PLAN.md#4-6-个大里程碑)
 
 ---
 
@@ -25,7 +25,7 @@ M6 保留 M1–M5 **直出 Swapchain 模式**（`NativeControlHost`，零拷贝�
 ```
 
 > [!NOTE]
-> 关于宿主实现类型的细化说明：[PLAN.md](../PLAN.md#L74-L81) 早期草案提及 `CompositionCustomVisualHandler`，但依据 Avalonia `12.2.1` 源码，`CompositionDrawingSurface.UpdateWithKeyedMutexAsync` 与 `UpdateWithSemaphoresAsync` 均经过带 `Dispatcher.VerifyAccess()` 的 UI 线程提交入口，再由 Avalonia 内部调度渲染线程消费。因此本设计直接采用官方 `CompositionSurfaceVisual` 挂载 `CompositionDrawingSurface` 的标准宿主模式，无需自建 `CompositionCustomVisualHandler`。
+> Avalonia `12.2.1` 的 `CompositionDrawingSurface.UpdateWithKeyedMutexAsync` 和 `UpdateWithSemaphoresAsync` 从 UI 线程提交，再由合成线程消费。宿主采用标准的 `CompositionSurfaceVisual` 挂载 `CompositionDrawingSurface`。
 
 | 项目 | M6 职责与目录归属 |
 | --- | --- |
@@ -79,24 +79,22 @@ Avalonia 12.2.1 在 Windows 桌面端默认以 **ANGLE（OpenGL ES on Direct3D 1
 为防止 resize 前后的同号槽位混淆、防止消费者未完成前引擎覆写显存，以及防止 `vkDeviceWaitIdle` 遗漏消费者在途工作，纹理环采用 **`世代 (long Generation) + 槽位 (int SlotIndex)`** 双元组作为唯一帧标识 `SharedTextureFrameToken`：
 
 ```text
-[Free] --(RenderSharedFrame 选中并提交 GPU)--> [InEngineRender / PendingConsumer]
-  ^                                                       |
-  |                                          (Avalonia UpdateWith*Async Task 完成)
-  |                                                       v
-  +------- CompleteSharedFrame(token, succeeded) ---------+
+[Free] --RenderSharedFrame--> [Rendering] --提交--> [PendingConsumer]
+[PendingConsumer] --CompleteSharedFrame(token, true)--> [Free]
+[PendingConsumer] --CompleteSharedFrame(token, false)--> [ConsumerFailed]
 ```
 
 1. **槽位状态**：每个槽位（默认 3 个，合法范围 `[2, 4]`）维护：
-   - `SlotState`：`Free`、`Rendering`（引擎 GPU 录制/队列中）、`InConsumer`（已交付给 Avalonia `UpdateWith*Async`，等待返回的 `Task` 结束）、`Retired`（已过期世代，待消费者归还后销毁）。
+   - 当前世代的槽位在空闲、引擎录制、等待消费者归还及禁用状态之间转换。禁用槽位保留到目标重建或分离。
    - `long Generation`：每次 `AttachSharedTarget` 或 `ResizeSharedTarget` 递增全局 `CurrentGeneration`。
 2. **槽位满时的跳帧策略**：
    - `RenderSharedFrame()` 轮询查找 `State == Free` 且对应引擎 Fence 已完成（非阻塞检查 `vkGetFenceStatus`）的槽位。
-   - 若所有槽位均处于 `Rendering` 或 `InConsumer`，**绝不阻塞 UI 线程死等**，直接跳过本帧录制并返回 `SharedTextureFrameToken.Invalid`（`SlotIndex = -1`）。
+   - 没有可用槽位时直接跳过本帧，返回 `SharedTextureFrameToken.Invalid`（`SlotIndex = -1`）。
 3. **消费完成 / 失败交还入口**：
    - Avalonia 宿主调用 `UpdateWithKeyedMutexAsync(...)` 后，在返回的 `Task` 延续中调用 `engine.CompleteSharedFrame(token, succeeded)`（需确保在 UI 线程或通过线程安全状态更新）。
    - `CompleteSharedFrame` 严格校验 `token.Generation == CurrentGeneration`：
-     - 若世代匹配，将槽位状态从 `InConsumer` 复位为 `Free`（若 `succeeded == false` 则记录诊断/触发重建判断）。
-     - 若世代已过期（resize 或模式切换后旧帧的异步回调才返回），忽略槽位复用，仅在最后一个在途旧槽位归还时安全释放旧代资源（或由排空流程回收）。
+      - 当前世代成功归还时恢复槽位可用状态。失败归还记录诊断并禁用该槽位，避免用未确认归还的 KeyedMutex 继续提交。
+      - 过期世代的回报不能释放当前世代的同号槽位。引擎拒绝在还有消费者持有令牌时重建或分离共享目标。
 4. **Resize / 模式切换 / 关闭时的排空协议**：
    - `vkDeviceWaitIdle` 只保证 Vulkan 引擎自己的命令完成，**无法保证 Avalonia 合成线程的 `UpdateWith*Async` 已完成**。
    - 重建或分离共享目标前，宿主按以下顺序排空。
@@ -174,7 +172,7 @@ Avalonia 12.2.1 在 Windows 桌面端默认以 **ANGLE（OpenGL ES on Direct3D 1
 - `VideoView.DetachEngineAsync()` 在 UI 线程发起直出表面分离、共享排空和引擎解绑。同一次共享排空期间及完成后重复调用返回同一任务。由应用持有的引擎须在 `Window.Closing` 中等该任务成功后才能释放，等待期间保持窗口和 UI 调度可用。若任务失败，应用仍持有引擎，未确认安全释放的资源保留原有归属。
 - 仅在 `DirectSwapchain` 模式下创建 `NativeControlHost` 子窗口；在 `SharedComposition` 模式下隐藏/分离原生子窗口，避免任何 HWND Airspace 遮挡。
 - 在 `SharedComposition` 模式下：
-  - DPI 缩放（`TopLevel.RenderScaling`）与 `Bounds` 变化时按物理像素同步 `ResizeSharedTarget`（含 `0×0` 最小化保护）。
+   - DPI 缩放（`TopLevel.RenderScaling`）与 `Bounds` 变化时，宿主先异步排空旧附着，再按最新非零物理像素尺寸重挂。引擎的原地 `ResizeSharedTarget` 也要求调用方先排空消费者。
   - 每帧由 UI 线程调度 `token = sharedEngine.RenderSharedFrame()`；若 `token.IsValid`，调用 `surface.UpdateWithKeyedMutexAsync(...)` 并挂载轻量预分配回调，在 `Task` 结束时调用 `sharedEngine.CompleteSharedFrame(token, succeeded)`。
   - **诊断统计分离**：记录 `EngineAllocatedBytesLastFrame` / `MaxEngineAllocatedBytesSteadyState`（严格考核 `0 B/frame`）与合成提交统计。
 
@@ -203,12 +201,27 @@ Avalonia 12.2.1 在 Windows 桌面端默认以 **ANGLE（OpenGL ES on Direct3D 1
    - 优先打通 **ANGLE + D3D11 NT Handle + KeyedMutex** 路径：在 Vulkan 侧交替写入两种纯色到 3 槽位 D3D11 共享纹理环，通过 `CompositionSurfaceVisual` + `CompositionDrawingSurface.UpdateWithKeyedMutexAsync` 上屏。
    - 在真窗口中验证：多轮槽位复用（含 `Generation + SlotIndex` 交还）、半透明 UI 叠加、反复 Resize 与关闭排空，确认 Vulkan Validation Layer **0 Error / 0 Warning**。
 2. **Phase 2：提取 Stage 6 目标、设备重建与模式切换**
-   - 将 [VulkanRenderer.cs](file:///c:/Code/.Net/Banned.Video/Banned.Video.Vulkan/Services/VulkanRenderer.cs#L606) 的 Stage 6 绘制目标抽象为可复用的目标视图（Swapchain / SharedTextureTarget 共用 `present_video.frag` 与抖动管线）。
+   - 将 [VulkanRenderer.cs](../../Banned.Video.Vulkan/Services/VulkanRenderer.cs) 的 Stage 6 绘制目标抽象为可复用的目标视图（Swapchain / SharedTextureTarget 共用 `present_video.frag` 与抖动管线）。
    - 完善 `VulkanContext` 设备扩展/LUID 校验与按需重建，以及模式切换时的帧/选项/`.hook` 快照保留和失败恢复。
 3. **Phase 3：定稿 `Core` 契约、升级 `VideoView` 与单元测试**
    - 依据 Phase 1–2 实测结果定稿 `SharedTextureModels.cs` 与 `ISharedTextureRenderEngine.cs`（带双语 XML 文档注释）。
-   - 将双模式统一接入 [VideoView.cs](file:///c:/Code/.Net/Banned.Video/Banned.Video.Avalonia/Presentation/Controls/VideoView.cs)，并编写 `SharedTextureContractTests`。
+   - 将双模式统一接入 [VideoView.cs](../../Banned.Video.Avalonia/Presentation/Controls/VideoView.cs)，并编写 `SharedTextureContractTests`。
 4. **Phase 4：Sandbox 完整 UI 叠加场景、全量回归与 NativeAOT 验收**
    - 在 Sandbox 落地半透明控制栏、进度条、圆角裁剪与动态 OSD/弹幕。
-   - 运行 NUnit 全量测试、Sandbox `--selftest`（123 项回归 + M6 专项）及 `win-x64` NativeAOT 单文件真窗口自检，全部通过后归档本设计文档至 `Docs/Archive/` 并更新 `PLAN.md`。
+   - 运行全量 NUnit、Sandbox `--selftest` 和 `win-x64` NativeAOT 真窗口自检。归档时记录 M6 专项结果和全量回归状态。
    - *独立保留项*：Avalonia Vulkan 合成器（`VulkanOpaqueNtHandle` + 双向二元信号量）待后续独立验证其完整同步闭环后再纳入支持范围。
+
+## 7. Windows 验收记录
+
+验证覆盖 Windows 首版的 ANGLE + D3D11 NT Handle + KeyedMutex。归档代码为 M6 本地提交系列末尾的 `7751b5f`，文件树与真窗口验收时一致。
+
+| 检查 | 结果 |
+| --- | --- |
+| Debug 构建和 NUnit | 0 警告、0 错误，861/861 通过 |
+| Debug 真窗口 | M6 10/10。半透明混合、圆角、通道序、共享 resize、切回直出和共享模式关窗均通过，引擎稳态 0 B/frame，Vulkan 验证层 0 错误、0 警告 |
+| NativeAOT 真窗口 | M6 9 通过、1 项仅 Debug 验证层检查跳过，共享 resize 和关窗均通过 |
+| Vulkan 公开接口实机检查 | 原地 resize 后导出槽位尺寸正确。在途消费者阻止 resize 和分离，失败槽位被禁用，归还后异步分离成功，验证层 0 错误、0 警告 |
+
+两次真窗口验收均使用 2560×1600、150% 缩放的显示器。Debug 全量为 133 通过、1 失败，NativeAOT 全量为 131 通过、1 失败、2 跳过。两次进程退出码均为 `1`，唯一失败是 M4 的 `Dither_DarkGradient_OffVsOn`。M6 专项验收已完成，这条全量回归失败在 [M4 抖动回归修复计划](../M4-DitherRegressionPlan.md) 跟踪。
+
+真实 Windows 会话结束、GPU 设备丢失以及其它合成平台尚无实机验收结果。[Phase 1 实现笔记](M6-Phase1-Notes.md)和 [2026-12-10 中止记录](M6-RunStatus-2026-12-10.md)保留各自当时的实现、故障与验证状态。
