@@ -9,6 +9,9 @@
 		<AssemblyName>Banned.Video.Tests</AssemblyName>
 		<IsPackable>false</IsPackable>
 		<IsTestProject>true</IsTestProject>
+		<!-- Avalonia 的引用程序集禁止实现导入图像接口，测试替身只在此项目中使用实现程序集。 -->
+		<AvaloniaAccessUnstablePrivateApis>true</AvaloniaAccessUnstablePrivateApis>
+		<MSBuildWarningsAsMessages>$(MSBuildWarningsAsMessages);AVA3001</MSBuildWarningsAsMessages>
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -20,6 +23,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<ProjectReference Include="..\Banned.Video.Avalonia\Banned.Video.Avalonia.csproj" />
 		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
 		<ProjectReference Include="..\Banned.Video.Vulkan\Banned.Video.Vulkan.csproj" />
 	</ItemGroup>
