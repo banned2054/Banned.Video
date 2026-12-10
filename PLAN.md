@@ -41,7 +41,8 @@ Banned.Video.slnx
 
 | 组件 | 职责 |
 | --- | --- |
-| `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放、`SetHookShaders` 设置外部 `.hook` 着色器快照。Core 中唯一定义的 GPU 抽象。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着表面后建立。 |
+| `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放、`SetHookShaders` 设置外部 `.hook` 着色器快照。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着表面后建立。 |
+| `ISharedTextureRenderEngine` | 可选共享纹理呈现能力，管理目标与帧槽位交还。宿主释放消费者后调用 `DetachSharedTargetAsync()`，任务成功后方可重新附着或销毁引擎。 |
 | `NativeSurfaceHandle` | 纯值类型跨平台原生表面句柄（Win32 `HWND`/`HINSTANCE`、Xlib `Display`/`Window`、Wayland `Display`/`Surface`、Android `ANativeWindow`、Apple `CAMetalLayer`），用于解耦 UI 框架与渲染后端。 |
 | `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、10-bit 归一化与 `R8G8_UNORM` 解包、Catmull-Rom 权重、SMPTE ST.2084 PQ EOTF/OETF、BT.2100 HLG OETF/逆 OETF/OOTF、BT.2390 PQ 域 Hermite 滚降、CIE 1931 色域矩阵推导（BT.2020/BT.601 → BT.709）与保亮度去饱和、sRGB/BT.1886 EOTF/OETF、`ComputeHdrToneMapParameters` 与内容峰值、HLG OOTF 参考显示峰值的独立解析，以及 Deband 阶段参数解析（`ComputeDebandParameters`）、PCG-RXS-M-XS-32 空间哈希、源像素空间旋转正交对称采样偏移、三重保边度量与多半径累积解析、双线性 `CLAMP_TO_EDGE` 参考采样与 2D CPU 参考 `ApplyDeband`（SIMD 友好、零堆分配）。 |
 | `MpvHookParser` | mpv `.hook` 文件解析（`//!DESC`、`//!HOOK`、`//!BIND`、`//!SAVE`、`//!WIDTH`、`//!HEIGHT`、`//!WHEN`、`//!COMPONENTS`、`//!OFFSET`）；`//!COMPUTE`、`//!TEXTURE`、`//!PARAM` 与未知指令显式报错并附带行号；跳过首个 `//!` 之前的注释头与 BOM、同一 Pass 支持多行 `//!HOOK` 累加、行尾 `//` 注释剥离、`//!BIND NATIVE` 与表达式运行时变量在解析期显式拒绝，并为不支持的挂接阶段产出 `HookDiagnostic`。`[GeneratedRegex]` + `ReadOnlySpan<char>`，源码 SHA-256 摘要随结果返回。 |
