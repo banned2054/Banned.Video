@@ -1669,7 +1669,9 @@ public sealed partial class MainWindow : Window
             await Dispatcher.Yield();
             if (_closed || _closePhase == ClosePhase.Exiting) return;
 
+            _selfTestRunner?.PrepareCloseDrainEvidence();
             Task drain = _closeDrain = VideoView.BeginShutdownDrain();
+            _selfTestRunner?.CaptureCloseDrainBaseline();
             _closeDrainInitiallyPending = !drain.IsCompleted;
             if (!drain.IsCompleted && await Task.WhenAny(drain, Task.Delay(CloseStatusDelay)) != drain)
             {
