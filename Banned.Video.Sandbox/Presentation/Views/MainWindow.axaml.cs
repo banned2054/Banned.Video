@@ -8,6 +8,7 @@ using Avalonia.Threading;
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Utils;
 using Banned.Video.Sandbox.Services;
+using Banned.Video.Sandbox.Utils;
 using Banned.Video.Vulkan.Models;
 using Banned.Video.Vulkan.Services;
 using System;
@@ -406,6 +407,12 @@ public sealed partial class MainWindow : Window
     ///     <para>Gets whether the video presentation control is currently attached to the host visual tree.</para>
     /// </summary>
     internal bool IsSurfaceAttached => _videoHost is not null && ReferenceEquals(VideoView.Parent, _videoHost);
+
+    /// <summary>
+    ///     <para>尝试获取直出子窗口客户区在物理屏幕坐标中的矩形。</para>
+    ///     <para>Attempts to get the direct child window's client rectangle in physical screen coordinates.</para>
+    /// </summary>
+    internal bool TryGetDirectVideoScreenRect(out PixelRect rect) => ScreenCapture.TryGetClientScreenRect(VideoView.DirectSurfaceHwnd, out rect);
 
     /// <summary>
     ///     <para>获取视频呈现控件在稳态阶段已统计的连续渲染帧数。</para>

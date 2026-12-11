@@ -3545,7 +3545,8 @@ internal sealed class SelfTestRunner
     {
         long presentedAtSwitch    = _m4PresentedAtSwitch;
         long presentedNow         = _window.Engine.PresentedFrameCount;
-        bool roiReady             = !requireDarkChartRoi || M4DarkChartRoiReady();
+        bool captureReady         = TryGetM4CaptureRegion(out PixelRect captureRegion);
+        bool roiReady             = !requireDarkChartRoi || (captureReady && M4DarkChartRoiReady(captureRegion));
         M4SceneGuardResult result = EvaluateM4SceneGuard(_window.LastSubmittedDescriptor, _window.Engine.RenderOptions, _window.Engine.Diagnostics.ActiveUploadPath,
                                                          presentedAtSwitch, presentedNow, requirePresentation, _window.Engine.IsInitialized, roiReady,
                                                          scene, quality, expectDebandPass, expectToneMapPass);
@@ -3554,9 +3555,11 @@ internal sealed class SelfTestRunner
             ? $"presentedAtSwitch={presentedAtSwitch}, presentedNow={presentedNow} (need >= {MinPresentedFramesAfterSwitch} since the switch)"
             : $"presentedAtSwitch={presentedAtSwitch}, presentedNow={presentedNow} (not required)";
         _window.TryGetVideoViewScreenRect(out _, out int viewWidth, out int viewHeight);
+        var extent = _window.Engine.SwapchainExtent;
         string detail =
             string.Format(CultureInfo.InvariantCulture,
-                          "mismatchedFields={0}{1}, {2}, presentedSinceSwitch={3}, engineHoldsSceneFrame={4}, uploadPath=\"{5}\", deband.NeedsPass={6} (expected {7}), toneMap.NeedsPass={8} (expected {9}), view={10}x{11}",
+                          "mismatchedFields={0}{1}, {2}, presentedSinceSwitch={3}, engineHoldsSceneFrame={4}, uploadPath=\"{5}\", deband.NeedsPass={6} (expected {7}), toneMap.NeedsPass={8} (expected {9}), " +
+                          "layout={10}x{11}, client=({12},{13}) {14}x{15}, swapchain={16}x{17}",
                           result.Guard.MismatchCount,
                           result.Guard.MismatchCount == 0 ? string.Empty : " [" + result.Guard.Differences + "]",
                           presentation,
@@ -3568,21 +3571,41 @@ internal sealed class SelfTestRunner
                           result.ToneMapNeedsPass,
                           expectToneMapPass,
                           viewWidth,
-                          viewHeight);
+                          viewHeight,
+                          captureRegion.X,
+                          captureRegion.Y,
+                          captureRegion.Width,
+                          captureRegion.Height,
+                          extent.width,
+                          extent.height);
 
         RecordResult(resultName, result.MaySample, detail);
         return result;
     }
 
-    // 截图 ROI 前提：视频控件矩形有效，且按 16:9 内容矩形换算后顶区与中区各自放得下一个 64 行块。
-    private bool M4DarkChartRoiReady()
+    // 使用直出子窗口的原生像素矩形。高 DPI 下，Avalonia 布局坐标换算出的边界可能与原生客户区相差一像素。
+    private bool TryGetM4CaptureRegion(out PixelRect region)
     {
-        if (!_window.TryGetVideoViewScreenRect(out _, out int viewWidth, out int viewHeight))
-            return false;
+        if (!_window.TryGetDirectVideoScreenRect(out region)) return false;
 
-        DarkCaptureGeometry geometry = GetDarkCaptureGeometry(viewWidth, viewHeight);
-        return TryGetDarkTopRoi(geometry, viewWidth, out _, out _, out _, out _) &&
-               TryGetDarkBandedRoi(geometry, viewWidth, out _, out _, out _, out _);
+        var extent = _window.Engine.SwapchainExtent;
+        return region.Width == extent.width && region.Height == extent.height;
+    }
+
+    private CapturedImage CaptureM4VideoView()
+    {
+        if (!TryGetM4CaptureRegion(out PixelRect region))
+            throw new InvalidOperationException("The direct video client rectangle is unavailable or does not match the swapchain.");
+
+        return ScreenCapture.CaptureRegion(region.X, region.Y, region.Width, region.Height);
+    }
+
+    // 顶区与中区各自至少放得下一个 64 行块。
+    private static bool M4DarkChartRoiReady(PixelRect region)
+    {
+        DarkCaptureGeometry geometry = GetDarkCaptureGeometry(region.Width, region.Height);
+        return TryGetDarkTopRoi(geometry, region.Width, out _, out _, out _, out _) &&
+               TryGetDarkBandedRoi(geometry, region.Width, out _, out _, out _, out _);
     }
 
     // 由场景常量重建画质场景对应的渲染选项，供纯逻辑自检使用，不读取任何活对象。
@@ -3928,7 +3951,7 @@ internal sealed class SelfTestRunner
         M4SceneGuardResult guard =
             VerifyM4StateGuard("Dither_DarkGradient_OffVsOn_OffStateGuard", M4SdrDarkScene, M4DitherOffQuality,
                                expectDebandPass: false, expectToneMapPass: false, requirePresentation: true, requireDarkChartRoi: true);
-        _m4DitherOffCapture = guard.MaySample ? CaptureVideoView() : null;
+        _m4DitherOffCapture = guard.MaySample ? CaptureM4VideoView() : null;
     }
 
     // 抖动开启后的同一活状态（Deband 关、抖动开）同时是 Deband 对照的关闭侧：三个守卫行都针对它记录，截图两用。
@@ -3946,7 +3969,7 @@ internal sealed class SelfTestRunner
             return;
         }
 
-        CapturedImage onCapture = CaptureVideoView();
+        CapturedImage onCapture = CaptureM4VideoView();
         _m4DebandOffCapture = onCapture;
 
         // 关闭抖动的对照截图由上一步保存；缺失或尺寸不同（窗口在两步之间被改动）时无法比较。
@@ -4102,7 +4125,7 @@ internal sealed class SelfTestRunner
             return;
         }
 
-        CapturedImage onCapture = CaptureVideoView();
+        CapturedImage onCapture = CaptureM4VideoView();
         _m4DebandOnCapture = onCapture;
         // 静止帧对照以这次截图时的已呈现帧计数为起点。
         _m4PresentedAtDebandOnCapture = _window.Engine.PresentedFrameCount;
@@ -4246,7 +4269,7 @@ internal sealed class SelfTestRunner
             return;
 
         _m4PresentedAtTemporalStatic = _window.Engine.PresentedFrameCount;
-        _m4TemporalStaticCapture     = CaptureVideoView();
+        _m4TemporalStaticCapture     = CaptureM4VideoView();
 
         _window.SetRenderPaused(true);
         _window.SubmitDarkGradientParityMarker(M4TemporalMarkerSourceSize, brightMarker: true);
@@ -4260,7 +4283,7 @@ internal sealed class SelfTestRunner
         if (_m4TemporalStaticCapture is null)
             return;
 
-        _m4TemporalParityFirstCapture = CaptureVideoView();
+        _m4TemporalParityFirstCapture = CaptureM4VideoView();
 
         _window.SubmitDarkGradientParityMarker(M4TemporalMarkerSourceSize, brightMarker: false);
         _window.RenderSingleFrame();
@@ -4294,7 +4317,7 @@ internal sealed class SelfTestRunner
                 return;
             }
 
-            CapturedImage parityDarkCapture = CaptureVideoView();
+            CapturedImage parityDarkCapture = CaptureM4VideoView();
             long          staticFrames      = _m4PresentedAtTemporalStatic - _m4PresentedAtDebandOnCapture;
             long          parityStep        = _m4PresentedAtTemporalParitySecond - _m4PresentedAtTemporalParityFirst;
             bool          oppositeParity    = parityStep == 1L && ((_m4PresentedAtTemporalParityFirst & 1L) != (_m4PresentedAtTemporalParitySecond & 1L));
@@ -4425,7 +4448,7 @@ internal sealed class SelfTestRunner
             return;
         }
 
-        CapturedImage capture = CaptureVideoView();
+        CapturedImage capture = CaptureM4VideoView();
         // 关闭侧与默认阈值侧的跃变、RMSE 是按它们各自截图尺寸算出的，低阈值截图必须与之一致才可比。
         if (capture.Width != _m4BandedCaptureWidth || capture.Height != _m4BandedCaptureHeight)
         {
@@ -4481,7 +4504,7 @@ internal sealed class SelfTestRunner
         M4SceneGuardResult guard =
             VerifyM4StateGuard("M4_HdrPq_DebandBanded_OffVsOn_OffStateGuard", M4PqDarkScene, M4DebandOffQuality,
                                expectDebandPass: false, expectToneMapPass: true, requirePresentation: true, requireDarkChartRoi: true);
-        _m4HdrBandedOffCapture = guard.MaySample ? CaptureVideoView() : null;
+        _m4HdrBandedOffCapture = guard.MaySample ? CaptureM4VideoView() : null;
     }
 
     // HDR 全管线中的 Deband：中区阶梯在输出端的相邻列最大跃变，开启 Deband 后必须显著下降。
@@ -4501,7 +4524,7 @@ internal sealed class SelfTestRunner
             return;
         }
 
-        CapturedImage onCapture = CaptureVideoView();
+        CapturedImage onCapture = CaptureM4VideoView();
         if (offCapture.Width != onCapture.Width || offCapture.Height != onCapture.Height)
         {
             RecordResult(resultName, false, "not evaluated: captures differ in size");
@@ -4574,7 +4597,7 @@ internal sealed class SelfTestRunner
             return;
         }
 
-        CapturedImage capture  = CaptureVideoView();
+        CapturedImage capture  = CaptureM4VideoView();
         GrayCode[]    measured  = MeasureHdrStepGrays(capture, SyntheticTestBench.PqStepCount);
         int[]         reference = ComputePqReferenceCodes(PqStepChartFrame, HdrBaselineOptions);
         (int maxDiff, int channelSpread) = MeasureGrayAccuracy(measured, reference, 0, measured.Length - 1);

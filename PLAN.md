@@ -190,7 +190,7 @@ Banned.Video.slnx
 
 **验收标准**：视频上方半透明 Avalonia 控件、动画与弹幕正常混合无 Airspace 遮挡；全程零 CPU 纹理回读；Validation Layer 零 Error / 零 Warning。
 
-Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulkan 验证层 0 错误、0 警告，NativeAOT M6 9 通过、1 项仅 Debug 验证层检查跳过。全量真窗口自检仍有同一条 M4 抖动失败，见 [M6 归档验收记录](Docs/Archive/M6-SharedTextureComposition.md#7-windows-验收记录)和 [M4 抖动回归修复计划](Docs/M4-DitherRegressionPlan.md)。
+Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulkan 验证层 0 错误、0 警告，NativeAOT M6 9 通过、1 项仅 Debug 验证层检查跳过。归档时全量真窗口自检唯一的失败是 M4 的暗场抖动行，根因是 Sandbox 取证矩形在 150% 缩放下比原生视频区高 1 像素，已改为按原生客户区取证。1920×1080、100% 和 2560×1600、150% 两块物理屏幕的全量真窗口自检均通过，Debug 各 134/134，NativeAOT 各 132 通过、2 跳过，四轮退出码均为 0，见 [M6 归档验收记录](Docs/Archive/M6-SharedTextureComposition.md#7-windows-验收记录)和 [M4 抖动回归验收记录](Docs/Archive/M4-DitherRegressionPlan.md#双屏实机复验)。
 
 ---
 

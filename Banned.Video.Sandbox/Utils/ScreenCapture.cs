@@ -1,3 +1,4 @@
+using Avalonia;
 using Banned.Video.Sandbox.Models;
 using System;
 using System.Runtime.InteropServices;
@@ -14,6 +15,27 @@ internal static class ScreenCapture
     private const uint DibRgbColors = 0;
     private const uint BiRgb = 0;
     private const uint BitmapInfoHeaderSize = 40;
+
+    /// <summary>
+    ///     <para>尝试获取 Win32 客户区在物理屏幕坐标中的矩形。</para>
+    ///     <para>Attempts to get the Win32 client rectangle in physical screen coordinates.</para>
+    /// </summary>
+    internal static bool TryGetClientScreenRect(nint hwnd, out PixelRect rect)
+    {
+        rect = default;
+        NativePoint origin = default;
+        if (hwnd == nint.Zero ||
+            !GetClientRect(hwnd, out NativeRect client) ||
+            client.Right <= 0 ||
+            client.Bottom <= 0 ||
+            !ClientToScreen(hwnd, ref origin))
+        {
+            return false;
+        }
+
+        rect = new PixelRect(origin.X, origin.Y, client.Right, client.Bottom);
+        return true;
+    }
 
     /// <summary>
     ///     <para>按物理屏幕像素坐标捕获指定矩形区域并读取为 32-bit 自顶向下 BGRA 像素数组。</para>
@@ -118,6 +140,14 @@ internal static class ScreenCapture
 
     // LibraryImport 需要项目级 AllowUnsafeBlocks，而 unsafe 只允许出现在 Vulkan 互操作层，故此处使用 DllImport。
     [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetClientRect(nint hwnd, out NativeRect rect);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ClientToScreen(nint hwnd, ref NativePoint point);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetDC(nint hWnd);
 
     [DllImport("user32.dll", ExactSpelling = true)]
@@ -150,6 +180,22 @@ internal static class ScreenCapture
     private static extern int GetDIBits(
         nint hDc, nint hBmp, uint start, uint cLines,
         [Out] byte[] lpvBits, ref BitmapInfo lpbmi, uint usage);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct BitmapInfoHeader

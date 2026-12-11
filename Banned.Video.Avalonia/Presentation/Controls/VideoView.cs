@@ -207,6 +207,12 @@ public sealed class VideoView : Panel
     internal bool IsCompositionAttached => _shared.IsAttached;
 
     /// <summary>
+    ///     <para>获取直出交换链当前附着的 Win32 子窗口句柄，未附着时为零。</para>
+    ///     <para>Gets the Win32 child window handle attached to the direct swapchain, or zero when detached.</para>
+    /// </summary>
+    internal nint DirectSurfaceHwnd => _surfaceHwnd;
+
+    /// <summary>
     ///     <para>获取最近一次共享合成或帧调度失败的可读描述；没有失败时为 <see langword="null" />。</para>
     ///     <para>Gets a readable description of the latest shared composition or frame scheduling failure, or <see langword="null" /> when none occurred.</para>
     /// </summary>
