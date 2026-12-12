@@ -36,7 +36,6 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
     private VkImageView[] _views = Array.Empty<VkImageView>();
     private VkSemaphore[] _presentSemaphores = Array.Empty<VkSemaphore>();
     private bool[] _imagePresented = Array.Empty<bool>();
-    private uint _imageCount;
     private bool _disposed;
 
     /// <summary>
@@ -68,12 +67,6 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
     internal VkFormat Format { get; private set; } = VkFormat.Undefined;
 
     /// <summary>
-    ///     <para>获取 Swapchain 图像句柄，用于在命令缓冲中记录布局转换。</para>
-    ///     <para>Gets the swapchain image handles used to record layout transitions in a command buffer.</para>
-    /// </summary>
-    internal VkImage[] Images => _images;
-
-    /// <summary>
     ///     <para>获取与 Swapchain 图像一一对应的图像视图。</para>
     ///     <para>Gets the image views matching the swapchain images one to one.</para>
     /// </summary>
@@ -84,12 +77,6 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
     ///     <para>Gets the present semaphores allocated per swapchain image index.</para>
     /// </summary>
     internal VkSemaphore[] PresentSemaphores => _presentSemaphores;
-
-    /// <summary>
-    ///     <para>获取 Swapchain 图像数量。</para>
-    ///     <para>Gets the swapchain image count.</para>
-    /// </summary>
-    internal uint ImageCount => _imageCount;
 
     /// <summary>
     ///     <para>获取可用于诊断输出的格式与色彩空间描述。</para>
@@ -196,7 +183,6 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
         _images = Array.Empty<VkImage>();
         _views = Array.Empty<VkImageView>();
         _presentSemaphores = Array.Empty<VkSemaphore>();
-        _imageCount = 0;
 
         // 通过 oldSwapchain 交接旧句柄，避免同名原生窗口仍被旧 Swapchain 占用时创建失败。
         CreateResources(surface, requestedWidth, requestedHeight, retiredHandle);
@@ -319,7 +305,6 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
         Format = surfaceFormat.format;
         Extent = extent;
         FormatName = surfaceFormat.format + " / " + surfaceFormat.colorSpace;
-        _imageCount = actualImageCount;
         _images = images;
         _views = new VkImageView[images.Length];
         _imagePresented = new bool[images.Length];
@@ -362,7 +347,6 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
         _views = Array.Empty<VkImageView>();
         _presentSemaphores = Array.Empty<VkSemaphore>();
         _imagePresented = Array.Empty<bool>();
-        _imageCount = 0;
         Extent = default;
         Format = VkFormat.Undefined;
         FormatName = "n/a";

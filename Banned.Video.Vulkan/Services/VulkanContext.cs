@@ -138,12 +138,6 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal uint ValidationWarningCount => (uint)Volatile.Read(ref s_validationWarningCount);
 
     /// <summary>
-    ///     <para>获取 Vulkan 实例句柄；未初始化时为 <see cref="VkInstance.Null" />。</para>
-    ///     <para>Gets the Vulkan instance handle, or <see cref="VkInstance.Null" /> before initialization.</para>
-    /// </summary>
-    internal VkInstance Instance => _instance;
-
-    /// <summary>
     ///     <para>获取实例级函数表；未初始化时抛出 <see cref="InvalidOperationException" />。</para>
     ///     <para>Gets the instance-level function table; throws <see cref="InvalidOperationException" /> before initialization.</para>
     /// </summary>
@@ -1362,10 +1356,7 @@ internal sealed unsafe class VulkanContext : IDisposable
         internal bool LuidValid => Identity.LuidValid;
     }
 
-    private readonly record struct AdapterIdentity(ulong Luid, UInt128 Uuid, bool LuidValid)
-    {
-        internal static AdapterIdentity Unknown => new(0, UInt128.Zero, false);
-    }
+    private readonly record struct AdapterIdentity(ulong Luid, UInt128 Uuid, bool LuidValid);
 
     // 通过 vkGetPhysicalDeviceProperties2 链入 VkPhysicalDeviceIDProperties 读取 LUID/UUID；
     // fixed buffer 需用 unsafe 指针读取，deviceLUIDValid 为假时按"无 LUID"处理。
