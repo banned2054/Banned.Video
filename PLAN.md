@@ -10,7 +10,7 @@
 
 **`Banned.Video`** 的目标是面向 .NET 开发者的跨平台嵌入式媒体播放引擎。应用只需引用对应 GUI 框架的一个 NuGet 包（首个为 `Banned.Video.Avalonia`），即可通过普通控件播放视频，在同一窗口叠加半透明控制栏、字幕和弹幕。项目原创代码采用 Apache-2.0，第三方依赖保留各自许可。
 
-**当前进度**　M1～M6 已完成 Windows 渲染基线。M7 从 Windows 实机和 Android 打包开始，M10 交付本地音视频播放与 Avalonia 单包接入，M17 按已验证的支持范围准备稳定版 NuGet。
+**当前进度**　M1～M7 主线已完成。Windows 已验证渲染、普通控件合成与独立消费者。Android ARM64 已验证打包、回读合成和文件首帧，回读性能受限，详见[逐平台验收](Docs/Archive/M7-CrossPlatformComposition.md#m7-results)。下一阶段 M8 接入持续解复用与视频软解。M10 交付本地音视频播放与 Avalonia 单包接入，M17 按已验证的支持范围准备稳定版 NuGet。
 
 核心定位：
 
@@ -55,19 +55,23 @@
 Banned.Video.slnx
 ├── Banned.Video.Core        # 零图形 API 与零 UI 依赖的核心层
 ├── Banned.Video.Vulkan      # Vulkan 1.1 渲染后端（严禁引用 UI 框架）
+├── Banned.Video.FFmpeg      # 原生依赖加载与受控首帧探测
 ├── Banned.Video.Avalonia    # Avalonia 12+ 薄 UI 适配层
 ├── Banned.Video.Sandbox     # Avalonia 画质验收沙盒
 └── Banned.Video.Tests       # NUnit 单元测试
 ```
 
 所有项目平铺在仓库根目录，不设 `src/` 与 `tests/` 中间层。
+`Banned.Video.Consumer` 是解决方案外的独立验收应用，仅通过本地 NuGet 消费框架入口包。
 
 ### 2.1 `Banned.Video.Core`（零图形 API / 零 UI 依赖）
 
 | 组件 | 职责 |
 | --- | --- |
-| `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放、`SetHookShaders` 设置外部 `.hook` 着色器快照。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着表面后建立。 |
+| `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放、`SetHookShaders` 设置外部 `.hook` 着色器快照。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着对应目标时按需建立。 |
 | `ISharedTextureRenderEngine` | 可选共享纹理呈现能力，管理目标与帧槽位交还。宿主释放消费者后调用 `DetachSharedTargetAsync()`，任务成功后方可重新附着或销毁引擎。 |
+| `ISharedTextureProbe` / `ISharedFrameSubmission`（内部） | 区分共享能力缺失与探测故障，区分 GPU 暂忙、源帧被拒绝与异常停帧。 |
+| `IReadbackRenderEngine`（内部） | 可选离屏合成。宿主先取已完成帧，再尝试提交下一帧，分离排空成功后才能重用引擎。 |
 | `NativeSurfaceHandle` | 纯值类型跨平台原生表面句柄（Win32 `HWND`/`HINSTANCE`、Xlib `Display`/`Window`、Wayland `Display`/`Surface`、Android `ANativeWindow`、Apple `CAMetalLayer`），用于解耦 UI 框架与渲染后端。 |
 | `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、10-bit 归一化与 `R8G8_UNORM` 解包、Catmull-Rom 权重、SMPTE ST.2084 PQ EOTF/OETF、BT.2100 HLG OETF/逆 OETF/OOTF、BT.2390 PQ 域 Hermite 滚降、CIE 1931 色域矩阵推导（BT.2020/BT.601 → BT.709）与保亮度去饱和、sRGB/BT.1886 EOTF/OETF、`ComputeHdrToneMapParameters` 与内容峰值、HLG OOTF 参考显示峰值的独立解析，以及 Deband 阶段参数解析（`ComputeDebandParameters`）、PCG-RXS-M-XS-32 空间哈希、源像素空间旋转正交对称采样偏移、三重保边度量与多半径累积解析、双线性 `CLAMP_TO_EDGE` 参考采样与 2D CPU 参考 `ApplyDeband`（SIMD 友好、零堆分配）。 |
 | `MpvHookParser` | mpv `.hook` 文件解析（`//!DESC`、`//!HOOK`、`//!BIND`、`//!SAVE`、`//!WIDTH`、`//!HEIGHT`、`//!WHEN`、`//!COMPONENTS`、`//!OFFSET`）；`//!COMPUTE`、`//!TEXTURE`、`//!PARAM` 与未知指令显式报错并附带行号；跳过首个 `//!` 之前的注释头与 BOM、同一 Pass 支持多行 `//!HOOK` 累加、行尾 `//` 注释剥离、`//!BIND NATIVE` 与表达式运行时变量在解析期显式拒绝，并为不支持的挂接阶段产出 `HookDiagnostic`。`[GeneratedRegex]` + `ReadOnlySpan<char>`，源码 SHA-256 摘要随结果返回。 |
@@ -86,6 +90,7 @@ Banned.Video.slnx
 | `VulkanContext` | Instance / Device / Queue / 1.1 能力探测 / Validation Layer 启停；设备不可用标记（`IsDeviceUnusable` / `MarkDeviceUnusable`）与完成态未确认的在途资源托管队列（`RetainPendingResources` / `TryReleaseRetainedResources`），状态未确认期间禁止复用与销毁逻辑设备。 |
 | `VulkanSwapchain` / `VulkanFrameSync` | 基于 `NativeSurfaceHandle` 的平台表面创建、Swapchain 重建、2 Frames in Flight、呈现同步（直出模式）。 |
 | `VulkanSharedTextureTarget` | 供 UI 合成器导入的共享纹理呈现目标。M6 已验证 Windows DXGI，其他平台的共享路径从 M7 起分别验证。 |
+| `VulkanReadbackTarget` | 无需窗口表面的离屏呈现目标，向宿主位图交付已完成的最终量化帧。 |
 | `VulkanTexturePool` | 中间纹理与 Staging Buffer 生命周期、格式协商、按尺寸复用；源分辨率域 Ping-Pong 双缓冲 `RGBA16F`（`SourceA` / `SourceB`，按 `(帧槽, Ping-Pong 索引)` 平铺、各自独立跟踪布局；Deband 关闭时索引 1 存放色调映射输出，两者同时开启时 Deband 写索引 1、色调映射回写索引 0）与目标分辨率域 `RGBA16F` 中间纹理。 |
 | `VulkanBlueNoiseTexture` | 64×64 `VK_FORMAT_R32_SFLOAT` 蓝噪声纹理：构造期创建图像 / 内存 / 视图 / 采样器（`Nearest` + `Repeat`）与容量 1 的独立描述符池并预填 Staging，`Upload()` 用一次性 `Transient` 命令池与 Fence 提交上传，按 `vkQueueSubmit` / `vkWaitForFences` 结果分流清理；设备丢失或完成态无法确认时标记设备不可用并把在途句柄登记到 `VulkanContext` 的挂起资源队列，禁止复用与该设备销毁直到完成态确认。常驻 `ShaderReadOnlyOptimal`，热路径零更新、零分配。 |
 | `RenderPassCache` | `VkRenderPass` 按附件配置缓存与失效策略；`VkFramebuffer` 与实际附件视图、尺寸同生命周期。 |
@@ -95,7 +100,7 @@ Banned.Video.slnx
 | `BlueNoiseLut` | 洁净室 Ulichney (1993) Void-and-Cluster 64×64 蓝噪声：进程内以环面高斯核与 `ArrayPool` 临时缓冲一次性构造 `0..4095` 秩表并缓存，暴露零均值居中偏移表（`(rank + 0.5)/4096 − 0.5`）、按 64 周期环绕的偏移查询与逐通道显式保住 `0.0` / `1.0` 端点的 CPU 有序抖动参考 `ApplyOrderedDither`；访问零分配。 |
 | 内置 GLSL 450 着色器 | `Shaders/` 下的矩阵、Deband、HDR、缩放、抖动着色器源码与 MSBuild `glslc` 编译管线（含 `deband.frag` 单 Pass 多半径对称 4 点采样，与 `present_video.frag` 的同尺寸 `texelFetch` + `set = 1` 蓝噪声 + 逐通道端点保真抖动）。 |
 
-**约束**：只通过 `IVideoRenderEngine` 对外暴露；严禁引用任何 UI 框架包；不向 Core 泄漏任何 Vulkan 类型。
+**约束**：通过 `IVideoRenderEngine` 及其可选能力提供整帧渲染；严禁引用任何 UI 框架包；不向 Core 泄漏任何 Vulkan 类型。
 
 ### 2.3 `Banned.Video.Avalonia`（Avalonia 12+ 薄 UI 适配层）
 
@@ -104,7 +109,7 @@ Banned.Video.slnx
 - 提供两种承载模式：
   - **直出宿主（M1 起步）**：基于 `NativeControlHost` 获取原生句柄并封装为 `NativeSurfaceHandle`，零拷贝直连 Swapchain，用于核心画质验证与全屏低延迟播放。
   - **合成宿主（M6）**：使用 Avalonia 12 的 `CompositionSurfaceVisual`、`CompositionDrawingSurface` 和 `ICompositionImportedGpuImage` 导入共享显存纹理，使视频成为支持半透明控制栏、OSD、圆角裁剪与弹幕叠加的合成层。
-- **M7 控件契约**：将默认模式从直出改为合成。优先共享 GPU 纹理，无法共享时评估 CPU 回读合成，保持 UI 叠加、裁剪与输入行为。直出仅供显式选择和沙盒对照，禁止自动回退到遮挡 UI 的原生子窗口。
+- **M7 控件契约**　默认合成，优先共享 GPU 纹理，无法共享时通过离屏回读合成，保持 UI 叠加、裁剪与输入行为。直出仅供显式选择和沙盒对照，禁止自动回退到遮挡 UI 的原生子窗口。控件只依赖 Core 渲染契约，入口包传递引入 Vulkan 和 FFmpeg。
 
 ### 2.4 `Banned.Video.Sandbox`（Avalonia 验收沙盒）
 
@@ -116,9 +121,9 @@ Banned.Video.slnx
 
 覆盖色彩数学、10-bit 归一化与回退决策、RPN 求值器、`.hook` 解析器、GLSL 450 改写器、`NativeSurfaceHandle` 契约校验。核心算法必须有数值断言（容差明确），不得只测"不抛异常"。
 
-### 2.6 播放器与后续后端（规划）
+### 2.6 原生依赖、播放器与后续后端
 
-- `Banned.Video.FFmpeg` 负责原生库加载、解复用、解码和原生帧生命周期。默认配套使用同一 FFmpeg 版本系列的 `FFmpeg.AutoGen` 托管绑定和 `DevEnvy.FFmpeg.Binaries.LGPLv3.Runtime.*` 原生包，排除 GPL 和 nonfree 构建。依赖由框架入口包传递引入。
+- `Banned.Video.FFmpeg` 在 M7 负责原生库加载、版本校验与受控样本首帧探测，M8 扩展至持续解复用、解码和原生帧生命周期。配套使用同一 FFmpeg 版本系列的 `FFmpeg.AutoGen` 托管绑定和 `DevEnvy.FFmpeg.Binaries.LGPLv3.Runtime.*` 原生包，排除 GPL 和 nonfree 构建。
 - `Banned.Video.Playback` 统一管理播放状态、时钟、队列、音画同步和轨道。GUI 适配包只处理控件、绑定、输入和宿主生命周期。Core 与渲染后端保持独立于 FFmpeg。
 - 图形 API、硬件解码和控件呈现分别选择，按实际互操作能力组合。Vulkan、Metal、Direct3D 共用 `IVideoRenderEngine` 整帧契约、帧模型、色彩数学、画质配置与 Hook 解析。引入第二个后端时按实际重复提取共用逻辑，避免预建细粒度 RHI。
 
@@ -144,14 +149,14 @@ Banned.Video.slnx
 [Stage 5]   Bicubic Scaling            Catmull-Rom 核
     |                                   -> RGBA16F
 [Stage 6]   Blue-Noise Dithering       64x64 蓝噪声有序抖动，写入最终呈现目标前的最后一步
-    |                                   -> Swapchain 或 外部共享呈现纹理 (B8G8R8A8_UNORM / R8G8B8A8_UNORM)
+    |                                   -> Swapchain、共享纹理或离屏回读目标 (B8G8R8A8_UNORM / R8G8B8A8_UNORM)
 ```
 
 **精度契约**：
 
 - 所有中间 Pass 默认 `VK_FORMAT_R16G16B16A16_SFLOAT`；单通道用 `R16_SFLOAT`，双通道用 `R16G16_SFLOAT`。
 - 10-bit 上传前按像素格式探测 16-bit 纹理能力（`YUV420P10LE` 需 `VK_FORMAT_R16_UNORM`；`P010` 另需 `VK_FORMAT_R16G16_UNORM`）；缺失时回退 `R8G8_UNORM` 打包采样。
-- 只有 Stage 6 输出到最终 8-bit 呈现目标（Swapchain 或共享纹理）时才发生最终量化。
+- 只有 Stage 6 输出到最终 8-bit 呈现目标时才发生最终量化，兼容路径直接回读该结果。
 
 ---
 
@@ -232,7 +237,15 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
 
 以下各阶段均按 [§1.1](#platform-acceptance) 验收。设备可用后，按依赖顺序补测前置阶段。
 
-- [ ] **[M7　普通控件合成与原生依赖](Docs/M7-CrossPlatformComposition.md)**。Windows 验证 Avalonia 合成、UI 交互、资源释放、FFmpeg 加载和独立 NuGet 消费。Android 验证宿主及原生依赖打包，具备真机时补运行。完成跨平台适配设计与音频、字幕选型。
+- [x] **[M7　普通控件合成与原生依赖](Docs/Archive/M7-CrossPlatformComposition.md)**。2026-12-12 主线验收通过。各平台实现和运行范围见[验收表](Docs/Archive/M7-CrossPlatformComposition.md#m7-results)，补验见 [§5](#deferred)。
+  - [x] M7.1 控件契约。默认合成，显式选择直出。
+  - [x] M7.2 Windows。验证 GPU 共享、兼容回读与直出回归。
+  - [x] M7.3 Linux。核查 X11、原生 Wayland 边界与缺口，完成 x64 交叉构建。
+  - [x] M7.4 Apple。核查 macOS 与 iOS 的适配和工具链缺口，完成 macOS ARM64 交叉构建。
+  - [x] M7.5 Android。完成 ARM64 打包和 K Pad 回读、输入、生命周期与首帧实测。
+  - [x] M7.6 生命周期。验证异步排空、异常回滚与模拟上下文恢复。
+  - [x] M7.7 原生依赖。验证 FFmpeg 文件首帧和错误诊断，完成音频与字幕选型。
+  - [x] M7.8 独立消费。通过单一 Avalonia 入口包还原并验证 Windows 与 Android 产物。
 - [ ] **M8　解复用与视频软解**。读取本地媒体和轨道，按时间戳调度有界帧队列，将真实 8/10-bit 视频帧、色彩及 HDR 元数据接入现有渲染管线，验证变帧率、宽高比和播放结束。
 - [ ] **M9　音频与音画同步**。完成音频解码、重采样、设备输出、音量与静音，以音频时钟同步视频，覆盖无音轨、设备切换、系统中断及恢复。
 - [ ] **M10　播放控制与 Avalonia 单包接入**。统一异步打开、取消、播放、暂停、停止、定位、变速、循环和状态通知。独立应用只引用 `Banned.Video.Avalonia` 即可通过可绑定的 `VideoView` 播放本地音视频，按平台记录接入结果。
@@ -266,13 +279,17 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
 - OpenGL / GLES 自研后端仅在出现明确的设备或宿主兼容需求时评估，暂不排期。
 - 非默认 FFmpeg 构建（如 LGPLv2.1）按实际分发需求评估。
 
-**M7 起跨阶段的平台补验**（归档时更新对应阶段、实现情况和证据链接）
+**M7 起跨阶段的平台补验**　[平台边界与复测条件](Docs/Archive/M7-CrossPlatformComposition.md#51-平台代码边界与复测顺序) · [逐平台结果与证据](Docs/Archive/M7-CrossPlatformComposition.md#m7-results)
+
+- Windows 的上下文失效采用模拟与注入，物理设备故障和跨屏 DPI 切换仍待实测。补验全新无 Vulkan SDK 环境部署。保留 [Catmull-Rom 严格纯色对照失败](Docs/Archive/M7-CrossPlatformComposition.md#79-外部-hook-缺库与补充对照)，复测缩放、半精度和抖动组合。
+- Linux x64 与 macOS ARM64 交叉构建仅覆盖 `a6`，未验证原生运行。iOS 应用尚未构建。非 Windows GPU 共享均未实现。
 
 | 平台 | 补验条件 | 优先次序 |
 | --- | --- | --- |
-| Android | 可安装测试包的 ARM64 真机 | M7 安装、加载、合成和旋转恢复 → M8～M10 本地音视频 → 后续对应功能 |
-| Linux | Linux 构建环境及可用图形会话 | 原生依赖与单包还原 → X11 / Wayland 实测 → 播放与 VAAPI |
-| macOS / iOS | Apple 工具链、对应设备及必要签名条件 | 分平台构建与安装 → MoltenVK 合成 → 播放与 VideoToolbox → Metal 专项 |
+| Android | ARM64 真机，16 KB 页设备单列 | [K Pad 实测](Docs/Archive/M7-CrossPlatformComposition.md#710-android-运行记录)在 3008×1880 回读约 5.17 交付帧/秒。优化回读性能，补验屏幕像素、持续负载多轮生命周期、16 KB 真机与 AHardwareBuffer 共享 → M8～M10 本地音视频 → 后续对应功能 |
+| Linux | Linux 构建环境及 X11、原生 Wayland 会话 | 对应 RID 的 FFmpeg 与单包还原 → 分宿主验证离屏合成、外部 FD 和同步，XWayland 单列 → 播放与 VAAPI |
+| macOS | Apple 工具链、Apple Silicon 与签名环境 | MoltenVK 和 FFmpeg 加载 → Retina 合成、IOSurface 同步与窗口重建 → 播放与 VideoToolbox → Metal 专项 |
+| iOS | iOS workload、Xcode、签名与 ARM64 真机 | 移动宿主与 Framework 嵌入 → MoltenVK、FFmpeg、合成与挂起恢复 → 播放与 VideoToolbox → Metal 专项 |
 
 以下 M1 取证项受当前环境限制尚未执行，待环境就绪后补做，不改变 M1 的 Windows 必验结论：
 
