@@ -29,8 +29,6 @@ namespace Banned.Video.Sandbox.Services;
 /// </summary>
 internal sealed partial class SelfTestRunner
 {
-    private const int DiagonalGridWidth = 320;
-    private const int DiagonalGridHeight = 180;
     private const int HdrChartWidth = 1280;
     private const int HdrChartHeight = 720;
     private const int SteadyStateTargetFrames = 80;
@@ -48,17 +46,6 @@ internal sealed partial class SelfTestRunner
     // 场景切换后采样前至少要呈交呈现引擎的帧数：两个在途帧槽各完成一次当前场景的上传与呈现，再加一帧确认。
     // 以引擎只在 vkQueuePresentKHR 成功时递增的帧计数为准，稳态帧计数只用作预热条件。
     private const int MinPresentedFramesAfterSwitch = 3;
-
-    // 窗口客户区左右两侧留给根 Grid 边距的合计宽度（逻辑单位），用于确认视频控件恢复拉伸填充。
-    private const double WindowContentSideMargin = 20.0;
-
-    // Letterbox 预置窗口（逻辑单位）：横向铺开、纵向适中，使视频控件在扣除顶部面板后仍宽于 16/9。
-    // 客户区 1400x560 时控件自然宽约 1380，自然高至多 530（560 减上下边距 20 与控件上边距 10），1380×9 > 530×16，
-    // 宽度约束分支必然被选中；工作区不足时按实测工作区分别夹取宽高，不做宽高联动收窄。
-    private const double LetterboxWindowWidth  = 1400.0;
-    private const double LetterboxWindowHeight = 560.0;
-
-    private const string LetterboxCenteringFailure = "video view is not horizontally centered in the window client area (left and right gaps differ by more than 1 px)";
 
     // HDR 测试图为上 75% 顶区、下 25% 底区，采样点取两区的竖直中线。
     private const float HdrTopRegionFraction = 0.375f;
@@ -150,9 +137,6 @@ internal sealed partial class SelfTestRunner
     private readonly List<string> _reportLines = [];
     private readonly Stopwatch _phaseStopwatch = new();
 
-    private CapturedImage? _nativeYuv420P10Capture;
-    private CapturedImage? _nativeP010Capture;
-    private CapturedImage? _bilinearGridCapture;
     private CapturedImage? _hdrPqBaselineCapture;
     private CapturedImage? _hdrPqPeak1000Capture;
 
@@ -217,13 +201,8 @@ internal sealed partial class SelfTestRunner
     private string? _sharedCloseEvidence;
     private string? _hookState;
     private string? _shadercState;
-    private bool _letterboxWidthConstrained;
     private bool _hdrSteadyStatsReset;
     private long _presentedFramesAtSceneSwitch;
-    private double _letterboxTargetWidth;
-    private double _letterboxTargetHeight;
-    private LetterboxConstraintPlan _letterboxPlan;
-
     /// <summary>
     ///     <para>使用目标主窗口、报告输出路径、可选的目标屏选择器与完成回调初始化自动化验收运行器。</para>
     ///     <para>Initializes the automated self-test runner with the target main window, report output path, optional target display selector, and completion callback.</para>
@@ -334,14 +313,16 @@ internal sealed partial class SelfTestRunner
             VerifyPureLogicGuards));
 
         // 2. 4 种像素格式 SMPTE 彩条验证（原生路径）
-        _steps.Add(CreateSmpteFormatStep(PixelFormat.Yuv420P, 18, false, null));
-        _steps.Add(CreateSmpteFormatStep(PixelFormat.Nv12, 18, false, null));
-        _steps.Add(CreateSmpteFormatStep(PixelFormat.Yuv420P10Le, 18, false, img => _nativeYuv420P10Capture = img));
-        _steps.Add(CreateSmpteFormatStep(PixelFormat.P010, 18, false, img => _nativeP010Capture = img));
+        CapturedImage? nativeYuv = null;
+        CapturedImage? nativeP010 = null;
+        _steps.Add(CreateSmpteFormatStep(PixelFormat.Yuv420P));
+        _steps.Add(CreateSmpteFormatStep(PixelFormat.Nv12));
+        _steps.Add(CreateSmpteFormatStep(PixelFormat.Yuv420P10Le, img => nativeYuv = img));
+        _steps.Add(CreateSmpteFormatStep(PixelFormat.P010, img => nativeP010 = img));
 
         // 3. 10-bit 强制 R8G8_UNORM 回退一致性对比
-        _steps.Add(CreateFallbackCompareStep(PixelFormat.Yuv420P10Le, () => _nativeYuv420P10Capture));
-        _steps.Add(CreateFallbackCompareStep(PixelFormat.P010, () => _nativeP010Capture));
+        _steps.Add(CreateFallbackCompareStep(PixelFormat.Yuv420P10Le, () => TakeCapture(ref nativeYuv)));
+        _steps.Add(CreateFallbackCompareStep(PixelFormat.P010, () => TakeCapture(ref nativeP010)));
 
         // 4. 矩阵与 Range 切换 + Range 有效性交叉验证
         _steps.Add(CreateMatrixRangeStep(ColorMatrix.Bt601, ColorRange.Limited));
@@ -366,6 +347,7 @@ internal sealed partial class SelfTestRunner
             VerifyRangeRestoredBlack));
 
         // 5. 斜线网格 (320x180) + Bilinear vs Catmull-Rom + Pillarbox / Letterbox 黑边
+        CapturedImage? bilinear = null;
         _steps.Add(new TestStep(
             "DiagonalGrid_Pillarbox_Bilinear",
             20,
@@ -374,13 +356,13 @@ internal sealed partial class SelfTestRunner
                 SetWindowSizeSafe(1200, 520);
                 _window.ApplyConfiguration(SandboxPattern.DiagonalGrid, PixelFormat.Yuv420P, ColorMatrix.Bt709, ColorRange.Limited, ScalingFilter.Bilinear, false);
             },
-            VerifyPillarboxBilinear));
+            () => bilinear = VerifyPillarboxBilinear()));
 
         _steps.Add(new TestStep(
             "DiagonalGrid_Pillarbox_CatmullRom",
             18,
             () => _window.ApplyConfiguration(SandboxPattern.DiagonalGrid, PixelFormat.Yuv420P, ColorMatrix.Bt709, ColorRange.Limited, ScalingFilter.CatmullRom, false),
-            VerifyPillarboxCatmullRom));
+            () => VerifyPillarboxCatmullRom(TakeCapture(ref bilinear))));
 
         // Letterbox 先落位再施加宽度约束：窗口按横向铺开落位，实测自然几何后要求约束分支确实被选中。
         // 该步骤只施加约束并记下几何判定；约束后的实际宽度要等一次布局，由紧随其后的几何断言步骤独立报告。
@@ -556,163 +538,6 @@ internal sealed partial class SelfTestRunner
         _window.ApplyConfiguration(scene.Pattern, scene.Frame.PixelFormat, scene.Frame.ColorMatrix, scene.Frame.ColorRange, ScalingFilter.CatmullRom, false, scene.Options, scene.Frame.ColorPrimaries);
         _presentedFramesAtSceneSwitch = _window.Engine.PresentedFrameCount;
     }
-
-    private TestStep CreateSmpteFormatStep(
-        PixelFormat format,
-        int waitTicks,
-        bool forceFallback,
-        Action<CapturedImage>? saveCapture) =>
-        new(
-            $"Smpte_{format}",
-            waitTicks,
-            () => _window.ApplyConfiguration(SandboxPattern.Smpte, format, ColorMatrix.Bt709, ColorRange.Limited, ScalingFilter.CatmullRom, forceFallback),
-            () =>
-            {
-                CapturedImage capture = CaptureVideoView();
-                saveCapture?.Invoke(capture);
-                SmpteMetrics metrics = MeasureSmpte(capture);
-                VulkanDiagnostics diagnostics = _window.Engine.Diagnostics;
-
-                bool passed = metrics.MaxBarDiff <= 4 &&
-                              metrics.BlackMaxChannel <= 2 &&
-                              metrics.WhiteMinChannel >= 252;
-
-                string detail = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "uploadPath=\"{0}\", maxBarDiff={1}, blackMax={2}, whiteMin={3}",
-                    diagnostics.ActiveUploadPath,
-                    metrics.MaxBarDiff,
-                    metrics.BlackMaxChannel,
-                    metrics.WhiteMinChannel);
-
-                RecordResult($"Smpte_{format}", passed, detail);
-            });
-
-    private TestStep CreateFallbackCompareStep(PixelFormat format, Func<CapturedImage?> getNativeCapture) =>
-        new(
-            $"FallbackCompare_{format}",
-            18,
-            () => _window.ApplyConfiguration(SandboxPattern.Smpte, format, ColorMatrix.Bt709, ColorRange.Limited, ScalingFilter.CatmullRom, true),
-            () =>
-            {
-                CapturedImage fallbackCapture = CaptureVideoView();
-                CapturedImage? nativeCapture  = getNativeCapture();
-                SmpteMetrics metrics          = MeasureSmpte(fallbackCapture);
-                VulkanDiagnostics diagnostics = _window.Engine.Diagnostics;
-
-                bool pathMatched = string.Equals(diagnostics.ActiveUploadPath, "R8G8_UNORM fallback (forced)", StringComparison.Ordinal);
-                bool smpteOk     = metrics.MaxBarDiff <= 4 && metrics.BlackMaxChannel <= 2 && metrics.WhiteMinChannel >= 252;
-
-                int interiorMaxDiff = int.MaxValue;
-                int fullMaxDiff     = int.MaxValue;
-                double rmse         = double.MaxValue;
-
-                if (nativeCapture is { } native &&
-                    native.Width == fallbackCapture.Width &&
-                    native.Height == fallbackCapture.Height)
-                {
-                    (interiorMaxDiff, fullMaxDiff, rmse) = CompareSmpteCaptures(native, fallbackCapture);
-                }
-
-                bool passed = pathMatched && smpteOk && interiorMaxDiff <= 2 && rmse < 2.0;
-
-                string detail = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "uploadPath=\"{0}\", maxBarDiff={1}, blackMax={2}, whiteMin={3}, interiorMaxDiff={4}, fullMaxDiff={5}, rmse={6:F3}",
-                    diagnostics.ActiveUploadPath,
-                    metrics.MaxBarDiff,
-                    metrics.BlackMaxChannel,
-                    metrics.WhiteMinChannel,
-                    interiorMaxDiff,
-                    fullMaxDiff,
-                    rmse);
-
-                RecordResult($"FallbackCompare_{format}", passed, detail);
-            });
-
-    private TestStep CreateMatrixRangeStep(ColorMatrix matrix, ColorRange range) =>
-        new(
-            $"MatrixRange_{matrix}_{range}",
-            15,
-            () => _window.ApplyConfiguration(SandboxPattern.Smpte, PixelFormat.Yuv420P, matrix, range, ScalingFilter.CatmullRom, false),
-            () =>
-            {
-                CapturedImage capture = CaptureVideoView();
-                HdrToneMapParameters toneMapParameters =
-                    ColorPipelineMath.ComputeHdrToneMapParameters(_window.LastSubmittedDescriptor, _window.Engine.RenderOptions);
-                SmpteMetrics metrics = MeasureSmpte(capture, in toneMapParameters);
-                bool passed = metrics.MaxBarDiff <= 4 &&
-                              metrics.BlackMaxChannel <= 2 &&
-                              metrics.WhiteMinChannel >= 252;
-
-                string detail = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "maxBarDiff={0}, blackMax={1}, whiteMin={2}",
-                    metrics.MaxBarDiff,
-                    metrics.BlackMaxChannel,
-                    metrics.WhiteMinChannel);
-
-                RecordResult($"MatrixRange_{matrix}_{range}", passed, detail);
-            });
-
-    private TestStep CreateResizeStep(string name, double width, double height) =>
-        new(
-            name,
-            10,
-            () => SetWindowSizeSafe(width, height),
-            () =>
-            {
-                bool hasRect = _window.TryGetVideoViewScreenRect(out _, out int viewW, out int viewH);
-                RecordResult(name, hasRect && viewW > 0 && viewH > 0, $"view={viewW}x{viewH}");
-            });
-
-    // Letterbox 要求 VideoView 宽高比大于 16/9（即控件本身比 16:9 更宽），宽度约束分支才会被选中。
-    // 顶部面板（含 HDR 调行）在窄宽下折行后的高度只能实测，因此按横向铺开的窗口落位，并让宽高各自独立按工作区夹取：
-    // 宽高联动收窄会把窗口变成竖条，视频控件转而成为上下黑边比例，约束分支永远不执行。
-    private void SetLetterboxWindowSizeSafe(double requestedWidth, double requestedHeight)
-    {
-        double targetWidth  = requestedWidth;
-        double targetHeight = requestedHeight;
-
-        PixelRect? workingArea = GetWorkingArea();
-        if (workingArea is { Width: > 0, Height: > 0 } area)
-        {
-            double scaling = _window.RenderScaling > 0 ? _window.RenderScaling : 1.0;
-            targetWidth  = Math.Min(requestedWidth, Math.Max(360, area.Width / scaling - 24));
-            targetHeight = Math.Min(requestedHeight, Math.Max(240, area.Height / scaling - 24));
-        }
-
-        _letterboxTargetWidth  = targetWidth;
-        _letterboxTargetHeight = targetHeight;
-        SetWindowSizeSafe(targetWidth, targetHeight);    }
-
-    // 窗口请求尺寸已落地为实测客户区：宽高各自与请求值相差不超过 1 逻辑单位换算的物理像素，
-    // 否则说明量到的是落位前的布局，宽度约束判定不成立。
-    private bool LetterboxWindowSizeApplied(out string detail)
-    {
-        double scaling = _window.RenderScaling > 0 ? _window.RenderScaling : 1.0;
-        bool   hasWindow = _window.TryGetWindowScreenRect(out _, out int width, out int height);
-        int    expectedWidth  = (int)Math.Round(_letterboxTargetWidth * scaling);
-        int    expectedHeight = (int)Math.Round(_letterboxTargetHeight * scaling);
-        int    widthDelta     = hasWindow ? Math.Abs(width - expectedWidth) : int.MaxValue;
-        int    heightDelta    = hasWindow ? Math.Abs(height - expectedHeight) : int.MaxValue;
-
-        detail = string.Format(
-            CultureInfo.InvariantCulture,
-            "requested={0}x{1} logical, expectedClient={2}x{3} px, actualClient={4}x{5} px, widthDelta={6}, heightDelta={7}",
-            _letterboxTargetWidth,
-            _letterboxTargetHeight,
-            expectedWidth,
-            expectedHeight,
-            width,
-            height,
-            widthDelta,
-            heightDelta);
-
-        return hasWindow && widthDelta <= 2 && heightDelta <= 2;
-    }
-
-    // 实测窗口是否仍有足够的横向空间让视频控件宽于 16/9；不足时说明工作区过窄，宽度约束分支无法被选中。
 
     private void SetWindowSizeSafe(double requestedWidth, double requestedHeight)
     {
@@ -1127,103 +952,6 @@ internal sealed partial class SelfTestRunner
         scaling == 1.0
             ? Math.Ceiling(logical)
             : Math.Ceiling(Math.Round(logical, 8, MidpointRounding.ToZero) * scaling) / scaling;
-
-    private void VerifyRangeMismatchElevatedBlack()
-    {
-        CapturedImage capture = CaptureVideoView();
-        SmpteMetrics metrics  = MeasureSmpte(capture);
-        bool passed           = metrics.BlackMaxChannel >= 12 && metrics.BlackMaxChannel <= 20;
-
-        RecordResult(
-            "RangeMismatchCheck_LimitedAsFull",
-            passed,
-            $"blackMax={metrics.BlackMaxChannel} (expected 12..20)");
-    }
-
-    private void VerifyRangeRestoredBlack()
-    {
-        CapturedImage capture = CaptureVideoView();
-        SmpteMetrics metrics  = MeasureSmpte(capture);
-        bool passed           = metrics.BlackMaxChannel <= 2;
-
-        RecordResult(
-            "RangeMismatchCheck_RestoredLimited",
-            passed,
-            $"blackMax={metrics.BlackMaxChannel} (expected <= 2)");
-    }
-
-    private void VerifyPillarboxBilinear()
-    {
-        CapturedImage capture = CaptureVideoView();
-        _bilinearGridCapture  = capture;
-
-        Vector4 rect = ColorPipelineMath.ComputeLetterboxRect(DiagonalGridWidth, DiagonalGridHeight, capture.Width, capture.Height);
-        int leftBarWidth  = (int)MathF.Floor(rect.X * capture.Width);
-        int rightBarStart = (int)MathF.Ceiling(rect.Z * capture.Width);
-
-        int leftMax  = leftBarWidth >= 6 ? SampleRegionMaxChannel(capture, 2, 2, leftBarWidth - 2, capture.Height - 2) : 255;
-        int rightMax = capture.Width - rightBarStart >= 6 ? SampleRegionMaxChannel(capture, rightBarStart + 2, 2, capture.Width - 2, capture.Height - 2) : 255;
-
-        int contentX0  = Math.Clamp((int)MathF.Ceiling(rect.X * capture.Width) + 2, 0, capture.Width - 1);
-        int contentY0  = Math.Clamp((int)MathF.Ceiling(rect.Y * capture.Height) + 2, 0, capture.Height - 1);
-        int contentX1  = Math.Clamp((int)MathF.Floor(rect.Z * capture.Width) - 2, contentX0 + 1, capture.Width);
-        int contentY1  = Math.Clamp((int)MathF.Floor(rect.W * capture.Height) - 2, contentY0 + 1, capture.Height);
-        int contentMax = SampleRegionMaxChannel(capture, contentX0, contentY0, contentX1, contentY1);
-
-        bool passed = leftBarWidth >= 6 &&
-                      capture.Width - rightBarStart >= 6 &&
-                      leftMax <= 1 &&
-                      rightMax <= 1 &&
-                      contentMax >= 80;
-        RecordResult(
-            "DiagonalGrid_Pillarbox_Bilinear",
-            passed,
-            $"view={capture.Width}x{capture.Height}, leftBarW={leftBarWidth}, leftMax={leftMax}, rightMax={rightMax}, contentMax={contentMax}");
-    }
-
-    private void VerifyPillarboxCatmullRom()
-    {
-        CapturedImage catmullCapture = CaptureVideoView();
-        Vector4 rect = ColorPipelineMath.ComputeLetterboxRect(DiagonalGridWidth, DiagonalGridHeight, catmullCapture.Width, catmullCapture.Height);
-
-        int leftBarWidth  = (int)MathF.Floor(rect.X * catmullCapture.Width);
-        int rightBarStart = (int)MathF.Ceiling(rect.Z * catmullCapture.Width);
-        int leftMax       = leftBarWidth >= 6 ? SampleRegionMaxChannel(catmullCapture, 2, 2, leftBarWidth - 2, catmullCapture.Height - 2) : 255;
-        int rightMax      = catmullCapture.Width - rightBarStart >= 6 ? SampleRegionMaxChannel(catmullCapture, rightBarStart + 2, 2, catmullCapture.Width - 2, catmullCapture.Height - 2) : 255;
-
-        int contentX0 = Math.Clamp((int)MathF.Ceiling(rect.X * catmullCapture.Width) + 2, 0, catmullCapture.Width - 1);
-        int contentY0 = Math.Clamp((int)MathF.Ceiling(rect.Y * catmullCapture.Height) + 2, 0, catmullCapture.Height - 1);
-        int contentX1 = Math.Clamp((int)MathF.Floor(rect.Z * catmullCapture.Width) - 2, contentX0 + 1, catmullCapture.Width);
-        int contentY1 = Math.Clamp((int)MathF.Floor(rect.W * catmullCapture.Height) - 2, contentY0 + 1, catmullCapture.Height);
-
-        int filterMaxDiff       = 0;
-        double bilinearEnergy   = 0;
-        double catmullRomEnergy = ComputeLaplacianEnergy(catmullCapture, contentX0, contentY0, contentX1, contentY1);
-
-        if (_bilinearGridCapture is { } bilinear &&
-            bilinear.Width == catmullCapture.Width &&
-            bilinear.Height == catmullCapture.Height)
-        {
-            filterMaxDiff  = ComputeRegionMaxDiff(bilinear, catmullCapture, contentX0, contentY0, contentX1, contentY1);
-            bilinearEnergy = ComputeLaplacianEnergy(bilinear, contentX0, contentY0, contentX1, contentY1);
-        }
-
-        bool passed = leftMax <= 1 &&
-                      rightMax <= 1 &&
-                      filterMaxDiff > 5 &&
-                      catmullRomEnergy > bilinearEnergy;
-
-        string detail = string.Format(
-            CultureInfo.InvariantCulture,
-            "leftMax={0}, rightMax={1}, filterMaxDiff={2}, bilinearSharpness={3:F2}, catmullRomSharpness={4:F2}",
-            leftMax,
-            rightMax,
-            filterMaxDiff,
-            bilinearEnergy,
-            catmullRomEnergy);
-
-        RecordResult("DiagonalGrid_Pillarbox_CatmullRom", passed, detail);
-    }
 
     // HDR 验收的场景守卫：采样之前先以活的帧描述符与引擎渲染选项对照场景常量逐字段断言，并确认切换后的呈现证据。
     // 期望值一律由场景常量经 Core 的 CPU 参考管线生成，再辅以不依赖参考实现的方向性与绝对上界断言。
@@ -4441,6 +4169,24 @@ internal sealed partial class SelfTestRunner
     // 定向断言的失败位置：索引对应的阶梯亮度；未违反时为 none。
     private static string DescribeStepViolation(int index) =>
         index < 0 ? "none" : SyntheticTestBench.GetPqStepNits(index).ToString(CultureInfo.InvariantCulture) + "nits";
+
+    /// <summary>
+    ///     <para>等待直出模式下的当前场景完成足够次数的实际呈现。</para>
+    ///     <para>Waits for enough actual presentations of the current direct-mode scene.</para>
+    /// </summary>
+    private bool ScenePresented() =>
+        HasPresentedSinceSwitch(_presentedFramesAtSceneSwitch, _window.Engine.PresentedFrameCount, MinPresentedFramesAfterSwitch);
+
+    /// <summary>
+    ///     <para>取出仅供下一次对照使用的截图，让提前返回也能释放原引用。</para>
+    ///     <para>Takes a single-use comparison image and clears the stored reference even on early returns.</para>
+    /// </summary>
+    private static CapturedImage? TakeCapture(ref CapturedImage? saved)
+    {
+        CapturedImage? capture = saved;
+        saved = null;
+        return capture;
+    }
 
     // ReadyGate 为空时固定等待结束即校验；否则等到条件成立或超时后才校验。
     private readonly record struct TestStep(string Name, int WaitTicks, Action Setup, Action Verify, Func<bool>? ReadyGate = null);
