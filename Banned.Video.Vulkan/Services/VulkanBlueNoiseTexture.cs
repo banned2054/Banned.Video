@@ -1,4 +1,5 @@
 using Banned.Video.Core.Utils;
+using Banned.Video.Vulkan.Utils;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
@@ -254,7 +255,10 @@ internal sealed unsafe class VulkanBlueNoiseTexture : IDisposable
         }
     }
 
-    // 创建图像、设备内存、视图与采样器；每个句柄创建后直接写入实例字段。
+    /// <summary>
+    ///     <para>检查格式支持，创建蓝噪声纹理及其重复寻址采样器。</para>
+    ///     <para>Checks format support and creates the blue-noise texture and its repeating sampler.</para>
+    /// </summary>
     private void CreateTextureObjects()
     {
         // 与其他图像创建路径一致：先确认物理设备支持该格式与用途组合的 optimal 图像，不支持时直接失败，不做回退。
@@ -264,41 +268,12 @@ internal sealed unsafe class VulkanBlueNoiseTexture : IDisposable
         if (formatResult != VkResult.Success)
             throw new NotSupportedException($"物理设备不支持蓝噪声纹理格式 {TextureFormat}（Sampled|TransferDst）：{formatResult}。");
 
-        VkImageCreateInfo imageInfo = new()
-        {
-            imageType = VkImageType.Image2D,
-            format = TextureFormat,
-            extent = new VkExtent3D((uint)Size, (uint)Size, 1),
-            mipLevels = 1,
-            arrayLayers = 1,
-            samples = VkSampleCountFlags.Count1,
-            tiling = VkImageTiling.Optimal,
-            usage = VkImageUsageFlags.Sampled | VkImageUsageFlags.TransferDst,
-            sharingMode = VkSharingMode.Exclusive,
-            initialLayout = VkImageLayout.Undefined,
-        };
-        VulkanApi.CheckResult(_deviceApi.vkCreateImage(in imageInfo, out _image), "创建蓝噪声纹理图像失败。");
-
         _context.InstanceApi.vkGetPhysicalDeviceMemoryProperties(_context.PhysicalDevice, out VkPhysicalDeviceMemoryProperties memoryProperties);
-
-        _deviceApi.vkGetImageMemoryRequirements(_image, out VkMemoryRequirements imageRequirements);
-        VkMemoryAllocateInfo imageMemoryInfo = new()
-        {
-            allocationSize = imageRequirements.size,
-            memoryTypeIndex = FindMemoryType(imageRequirements.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal, memoryProperties),
-        };
-        VulkanApi.CheckResult(_deviceApi.vkAllocateMemory(&imageMemoryInfo, out _memory), "分配蓝噪声纹理内存失败。");
-        VulkanApi.CheckResult(_deviceApi.vkBindImageMemory(_image, _memory, 0), "绑定蓝噪声纹理内存失败。");
-
-        VkImageViewCreateInfo viewInfo = new()
-        {
-            image = _image,
-            viewType = VkImageViewType.Image2D,
-            format = TextureFormat,
-            components = VkComponentMapping.Identity,
-            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
-        };
-        VulkanApi.CheckResult(_deviceApi.vkCreateImageView(in viewInfo, out _view), "创建蓝噪声纹理视图失败。");
+        (_image, _memory, _view) =
+            VulkanImageOperations.CreateColorImage(_deviceApi, memoryProperties, new VkExtent2D(Size, Size), TextureFormat,
+                                                   VkImageUsageFlags.Sampled | VkImageUsageFlags.TransferDst,
+                                                   imageError: "创建蓝噪声纹理图像失败。", allocationError: "分配蓝噪声纹理内存失败。",
+                                                   bindError: "绑定蓝噪声纹理内存失败。", viewError: "创建蓝噪声纹理视图失败。");
 
         // 采样器只配合整数坐标取纹素使用：最近邻过滤、全维度重复寻址，关闭 LOD、各向异性与比较。
         VkSamplerCreateInfo samplerInfo = new()
@@ -336,16 +311,8 @@ internal sealed unsafe class VulkanBlueNoiseTexture : IDisposable
         };
         VulkanApi.CheckResult(_deviceApi.vkCreateDescriptorPool(in poolInfo, out _descriptorPool), "创建蓝噪声描述符池失败。");
 
-        VkDescriptorSetLayout* setLayouts = stackalloc VkDescriptorSetLayout[1];
-        setLayouts[0] = descriptorSetLayout;
-
-        VkDescriptorSetAllocateInfo allocateInfo = new()
-        {
-            descriptorPool = _descriptorPool,
-            descriptorSetCount = 1,
-            pSetLayouts = setLayouts,
-        };
-        VulkanApi.CheckResult(_deviceApi.vkAllocateDescriptorSets(in allocateInfo, out _descriptorSet), "分配蓝噪声描述符集失败。");
+        _descriptorSet = VulkanPipelineOperations.AllocateDescriptorSet(_deviceApi, _descriptorPool, descriptorSetLayout,
+                                                                        "分配蓝噪声描述符集失败。");
 
         // 描述符常驻声明 ShaderReadOnlyOptimal：图像在 Upload 成功后才进入该布局，在此之前调用方不得绑定该描述符集。
         VkDescriptorImageInfo* imageInfo = stackalloc VkDescriptorImageInfo[1];
@@ -386,7 +353,7 @@ internal sealed unsafe class VulkanBlueNoiseTexture : IDisposable
         VkMemoryAllocateInfo bufferMemoryInfo = new()
         {
             allocationSize = bufferRequirements.size,
-            memoryTypeIndex = FindMemoryType(
+            memoryTypeIndex = VulkanImageOperations.FindMemoryType(
                 bufferRequirements.memoryTypeBits,
                 VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
                 memoryProperties),
@@ -441,9 +408,10 @@ internal sealed unsafe class VulkanBlueNoiseTexture : IDisposable
         VulkanApi.CheckResult(beginResult, "开始录制蓝噪声上传命令失败。");
 
         // 新建图像的内容未定义，可以直接丢弃：Undefined -> TransferDstOptimal 不需要任何源访问。
-        RecordImageBarrier(VkPipelineStageFlags.TopOfPipe, VkAccessFlags.None,
-                           VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
-                           VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal);
+        VulkanImageOperations.RecordImageBarrier(_deviceApi, _uploadCommandBuffer, _image,
+                                                 VkPipelineStageFlags.TopOfPipe, VkAccessFlags.None,
+                                                 VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                                                 VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal);
 
         VkBufferImageCopy region = new()
         {
@@ -456,33 +424,12 @@ internal sealed unsafe class VulkanBlueNoiseTexture : IDisposable
         };
         _deviceApi.vkCmdCopyBufferToImage(_uploadCommandBuffer, _uploadStagingBuffer, _image, VkImageLayout.TransferDstOptimal, 1, &region);
 
-        RecordImageBarrier(VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
-                           VkPipelineStageFlags.FragmentShader, VkAccessFlags.ShaderRead,
-                           VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal);
+        VulkanImageOperations.RecordImageBarrier(_deviceApi, _uploadCommandBuffer, _image,
+                                                 VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                                                 VkPipelineStageFlags.FragmentShader, VkAccessFlags.ShaderRead,
+                                                 VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal);
 
         VulkanApi.CheckResult(_deviceApi.vkEndCommandBuffer(_uploadCommandBuffer), "结束录制蓝噪声上传命令失败。");
-    }
-
-    private void RecordImageBarrier(
-        VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
-        VkPipelineStageFlags dstStage, VkAccessFlags dstAccess,
-        VkImageLayout oldLayout, VkImageLayout newLayout)
-    {
-        Span<VkImageMemoryBarrier> barriers = stackalloc VkImageMemoryBarrier[1];
-        barriers[0] = new VkImageMemoryBarrier
-        {
-            srcAccessMask = srcAccess,
-            dstAccessMask = dstAccess,
-            oldLayout = oldLayout,
-            newLayout = newLayout,
-            srcQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-            dstQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-            image = _image,
-            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
-        };
-
-        _deviceApi.vkCmdPipelineBarrier(_uploadCommandBuffer, srcStage, dstStage, VkDependencyFlags.None,
-                                        Span<VkMemoryBarrier>.Empty, Span<VkBufferMemoryBarrier>.Empty, barriers);
     }
 
     // 销毁临时上传句柄：先解除映射，再依次销毁 Fence、CommandPool、Staging 缓冲并释放其内存。
@@ -577,17 +524,5 @@ internal sealed unsafe class VulkanBlueNoiseTexture : IDisposable
         _view = VkImageView.Null;
         _image = VkImage.Null;
         _memory = VkDeviceMemory.Null;
-    }
-
-    private static uint FindMemoryType(
-        uint memoryTypeBits, VkMemoryPropertyFlags requiredFlags, VkPhysicalDeviceMemoryProperties memoryProperties)
-    {
-        for (int i = 0; i < memoryProperties.memoryTypeCount; i++)
-        {
-            if ((memoryTypeBits & (1u << i)) == 0) continue;
-            if ((memoryProperties.memoryTypes[i].propertyFlags & requiredFlags) == requiredFlags) return (uint)i;
-        }
-
-        throw new NotSupportedException($"未找到满足内存属性 {requiredFlags} 的 Vulkan 内存类型。");
     }
 }

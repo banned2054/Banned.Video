@@ -1,6 +1,7 @@
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Utils;
 using Banned.Video.Vulkan.Models;
+using Banned.Video.Vulkan.Utils;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
@@ -274,8 +275,8 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
 
         try
         {
-            _linearSampler = CreateSampler(deviceApi, VkFilter.Linear);
-            _nearestSampler = CreateSampler(deviceApi, VkFilter.Nearest);
+            _linearSampler = VulkanImageOperations.CreateSampler(deviceApi, VkFilter.Linear, "创建帧平面采样器失败。");
+            _nearestSampler = VulkanImageOperations.CreateSampler(deviceApi, VkFilter.Nearest, "创建帧平面采样器失败。");
             CreateDescriptorPool(deviceApi);
 
             VkSampler lumaSampler = _nearestSampler;
@@ -290,14 +291,18 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
                 for (int p = 0; p < planeCount; p++)
                 {
                     int idx = PlaneIndex(slot, p);
-                    VkImage image = CreatePlaneImage(deviceApi, planeFormats[p], planeWidths[p], planeHeights[p]);
-                    _planeImages[idx] = image;
-                    _planeMemories[idx] = AllocateAndBindImageMemory(deviceApi, image, memoryProperties);
-                    _planeViews[idx] = CreatePlaneImageView(deviceApi, image, planeFormats[p]);
+                    VkFormat format = planeFormats[p];
+                    VkExtent2D extent = new(planeWidths[p], planeHeights[p]);
+                    (_planeImages[idx], _planeMemories[idx], _planeViews[idx]) =
+                        VulkanImageOperations.CreateColorImage(deviceApi, memoryProperties, extent, format,
+                                                               VkImageUsageFlags.TransferDst | VkImageUsageFlags.Sampled,
+                                                               imageError: $"创建平面纹理图像（{format}）失败。", allocationError: "为平面纹理分配设备内存失败。",
+                                                               bindError: "绑定平面纹理内存失败。", viewError: $"创建平面纹理视图（{format}）失败。");
                     _planeLayouts[idx] = VkImageLayout.Undefined;
                 }
 
-                _slotDescriptorSets[slot] = AllocateDescriptorSet(deviceApi);
+                _slotDescriptorSets[slot] =
+                    VulkanPipelineOperations.AllocateDescriptorSet(deviceApi, _descriptorPool, _yuvDescriptorSetLayout, "分配帧上传描述符集失败。");
                 WriteSlotDescriptors(deviceApi, slot, planeCount, lumaSampler, chromaSampler);
                 _uploadedGeneration[slot] = 0;
             }
@@ -379,9 +384,9 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
                     srcAccess = VkAccessFlags.None;
                 }
 
-                RecordImageBarrier(deviceApi, cmd, image, srcStage, srcAccess,
-                                   VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
-                                   oldLayout, VkImageLayout.TransferDstOptimal);
+                VulkanImageOperations.RecordImageBarrier(deviceApi, cmd, image, srcStage, srcAccess,
+                                                         VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                                                         oldLayout, VkImageLayout.TransferDstOptimal);
 
                 VkBufferImageCopy region = new()
                 {
@@ -396,10 +401,10 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
                 deviceApi.vkCmdCopyBufferToImage(
                     cmd, stagingBuffer, image, VkImageLayout.TransferDstOptimal, 1, &region);
 
-                RecordImageBarrier(deviceApi, cmd, image,
-                                   VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
-                                   VkPipelineStageFlags.FragmentShader, VkAccessFlags.ShaderRead,
-                                   VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal);
+                VulkanImageOperations.RecordImageBarrier(deviceApi, cmd, image,
+                                                         VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
+                                                         VkPipelineStageFlags.FragmentShader, VkAccessFlags.ShaderRead,
+                                                         VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal);
 
                 _planeLayouts[idx] = VkImageLayout.ShaderReadOnlyOptimal;
             }
@@ -669,7 +674,7 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
         _slotStagingBuffers[slot] = buffer;
 
         deviceApi.vkGetBufferMemoryRequirements(buffer, out VkMemoryRequirements requirements);
-        uint memoryTypeIndex = FindMemoryType(
+        uint memoryTypeIndex = VulkanImageOperations.FindMemoryType(
             requirements.memoryTypeBits,
             VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent,
             memoryProperties);
@@ -691,115 +696,6 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
 
         _slotMappedPtrs[slot] = (nint)mapped;
         _slotStagingSizes[slot] = size;
-    }
-
-    private static VkImage CreatePlaneImage(VkDeviceApi deviceApi, VkFormat format, uint width, uint height)
-    {
-        VkImageCreateInfo createInfo = new()
-        {
-            imageType = VkImageType.Image2D,
-            format = format,
-            extent = new VkExtent3D(width, height, 1),
-            mipLevels = 1,
-            arrayLayers = 1,
-            samples = VkSampleCountFlags.Count1,
-            tiling = VkImageTiling.Optimal,
-            usage = VkImageUsageFlags.TransferDst | VkImageUsageFlags.Sampled,
-            sharingMode = VkSharingMode.Exclusive,
-            initialLayout = VkImageLayout.Undefined,
-        };
-
-        VulkanApi.CheckResult(deviceApi.vkCreateImage(in createInfo, out VkImage image), $"创建平面纹理图像（{format}）失败。");
-        return image;
-    }
-
-    private static VkDeviceMemory AllocateAndBindImageMemory(
-        VkDeviceApi deviceApi, VkImage image, VkPhysicalDeviceMemoryProperties memoryProperties)
-    {
-        deviceApi.vkGetImageMemoryRequirements(image, out VkMemoryRequirements requirements);
-        uint memoryTypeIndex = FindMemoryType(
-            requirements.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal, memoryProperties);
-
-        VkMemoryAllocateInfo allocateInfo = new()
-        {
-            allocationSize = requirements.size,
-            memoryTypeIndex = memoryTypeIndex,
-        };
-
-        VulkanApi.CheckResult(deviceApi.vkAllocateMemory(&allocateInfo, out VkDeviceMemory memory), "为平面纹理分配设备内存失败。");
-
-        VkResult bindResult = deviceApi.vkBindImageMemory(image, memory, 0);
-        if (bindResult != VkResult.Success)
-        {
-            deviceApi.vkFreeMemory(memory);
-            VulkanApi.CheckResult(bindResult, "绑定平面纹理内存失败。");
-        }
-
-        return memory;
-    }
-
-    private static VkImageView CreatePlaneImageView(VkDeviceApi deviceApi, VkImage image, VkFormat format)
-    {
-        VkImageSubresourceRange range = new(VkImageAspectFlags.Color, 0, 1, 0, 1);
-
-        VkImageViewCreateInfo createInfo = new()
-        {
-            image = image,
-            viewType = VkImageViewType.Image2D,
-            format = format,
-            components = VkComponentMapping.Identity,
-            subresourceRange = range,
-        };
-
-        VulkanApi.CheckResult(deviceApi.vkCreateImageView(in createInfo, out VkImageView view), $"创建平面纹理视图（{format}）失败。");
-        return view;
-    }
-
-    private static VkSampler CreateSampler(VkDeviceApi deviceApi, VkFilter filter)
-    {
-        VkSamplerMipmapMode mipmapMode = filter == VkFilter.Linear
-            ? VkSamplerMipmapMode.Linear
-            : VkSamplerMipmapMode.Nearest;
-
-        VkSamplerCreateInfo createInfo = new()
-        {
-            magFilter = filter,
-            minFilter = filter,
-            mipmapMode = mipmapMode,
-            addressModeU = VkSamplerAddressMode.ClampToEdge,
-            addressModeV = VkSamplerAddressMode.ClampToEdge,
-            addressModeW = VkSamplerAddressMode.ClampToEdge,
-            mipLodBias = 0f,
-            anisotropyEnable = false,
-            maxAnisotropy = 1f,
-            compareEnable = false,
-            compareOp = VkCompareOp.Always,
-            minLod = 0f,
-            maxLod = 0f,
-            borderColor = VkBorderColor.FloatOpaqueBlack,
-            unnormalizedCoordinates = false,
-        };
-
-        VulkanApi.CheckResult(deviceApi.vkCreateSampler(in createInfo, out VkSampler sampler), "创建帧平面采样器失败。");
-        return sampler;
-    }
-
-    private VkDescriptorSet AllocateDescriptorSet(VkDeviceApi deviceApi)
-    {
-        VkDescriptorSetLayout* setLayouts = stackalloc VkDescriptorSetLayout[1];
-        setLayouts[0] = _yuvDescriptorSetLayout;
-
-        VkDescriptorSetAllocateInfo allocateInfo = new()
-        {
-            descriptorPool = _descriptorPool,
-            descriptorSetCount = 1,
-            pSetLayouts = setLayouts,
-        };
-
-        VulkanApi.CheckResult(
-            deviceApi.vkAllocateDescriptorSets(in allocateInfo, out VkDescriptorSet descriptorSet),
-            "分配帧上传描述符集失败。");
-        return descriptorSet;
     }
 
     private void WriteSlotDescriptors(
@@ -846,40 +742,5 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
         }
 
         deviceApi.vkUpdateDescriptorSets(MaxPlaneCount, writes, 0, null);
-    }
-
-    private static uint FindMemoryType(
-        uint memoryTypeBits, VkMemoryPropertyFlags requiredFlags, VkPhysicalDeviceMemoryProperties memoryProperties)
-    {
-        for (int i = 0; i < memoryProperties.memoryTypeCount; i++)
-        {
-            if ((memoryTypeBits & (1u << i)) == 0) continue;
-            if ((memoryProperties.memoryTypes[i].propertyFlags & requiredFlags) == requiredFlags) return (uint)i;
-        }
-
-        throw new NotSupportedException($"未找到满足内存属性 {requiredFlags} 的 Vulkan 内存类型。");
-    }
-
-    private static void RecordImageBarrier(
-        VkDeviceApi deviceApi, VkCommandBuffer cmd, VkImage image,
-        VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
-        VkPipelineStageFlags dstStage, VkAccessFlags dstAccess,
-        VkImageLayout oldLayout, VkImageLayout newLayout)
-    {
-        Span<VkImageMemoryBarrier> barriers = stackalloc VkImageMemoryBarrier[1];
-        barriers[0] = new VkImageMemoryBarrier
-        {
-            srcAccessMask = srcAccess,
-            dstAccessMask = dstAccess,
-            oldLayout = oldLayout,
-            newLayout = newLayout,
-            srcQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-            dstQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-            image = image,
-            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
-        };
-
-        deviceApi.vkCmdPipelineBarrier(cmd, srcStage, dstStage, VkDependencyFlags.None,
-                                       Span<VkMemoryBarrier>.Empty, Span<VkBufferMemoryBarrier>.Empty, barriers);
     }
 }

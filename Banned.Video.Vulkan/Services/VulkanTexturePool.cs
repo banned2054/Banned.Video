@@ -1,3 +1,4 @@
+using Banned.Video.Vulkan.Utils;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
@@ -68,30 +69,6 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
         _descriptorSetLayout = descriptorSetLayout;
         _textureBinding = textureBinding;
     }
-
-    /// <summary>
-    ///     <para>获取当前源分辨率域纹理宽度（像素）；未创建时为 0。</para>
-    ///     <para>Gets the current width in pixels of the source-resolution domain textures, or 0 when unallocated.</para>
-    /// </summary>
-    internal uint SourceWidth => _source.Width;
-
-    /// <summary>
-    ///     <para>获取当前源分辨率域纹理高度（像素）；未创建时为 0。</para>
-    ///     <para>Gets the current height in pixels of the source-resolution domain textures, or 0 when unallocated.</para>
-    /// </summary>
-    internal uint SourceHeight => _source.Height;
-
-    /// <summary>
-    ///     <para>获取当前目标分辨率域纹理宽度（像素）；未创建时为 0。</para>
-    ///     <para>Gets the current width in pixels of the target-resolution domain textures, or 0 when unallocated.</para>
-    /// </summary>
-    internal uint TargetWidth => _target.Width;
-
-    /// <summary>
-    ///     <para>获取当前目标分辨率域纹理高度（像素）；未创建时为 0。</para>
-    ///     <para>Gets the current height in pixels of the target-resolution domain textures, or 0 when unallocated.</para>
-    /// </summary>
-    internal uint TargetHeight => _target.Height;
 
     /// <summary>
     ///     <para>确保源分辨率域各帧槽的 Ping-Pong 双缓冲 <c>RGBA16F</c> 纹理按指定像素尺寸存在；尺寸变化时重建源域图像。</para>
@@ -389,14 +366,19 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
             _context.PhysicalDevice, out VkPhysicalDeviceMemoryProperties memoryProperties);
 
         domain.DescriptorPool = CreateDescriptorPool(deviceApi, domain.Images.Length);
+        VkExtent2D extent = new(width, height);
 
         for (int i = 0; i < domain.Images.Length; i++)
         {
-            domain.Images[i] = CreateImage(deviceApi, width, height);
-            domain.Memories[i] = AllocateAndBindMemory(deviceApi, domain.Images[i], memoryProperties);
-            domain.Samplers[i] = CreateSampler(deviceApi);
-            domain.Views[i] = CreateImageView(deviceApi, domain.Images[i]);
-            domain.DescriptorSets[i] = AllocateDescriptorSet(deviceApi, domain.DescriptorPool);
+            (domain.Images[i], domain.Memories[i], domain.Views[i]) =
+                VulkanImageOperations.CreateColorImage(deviceApi, memoryProperties, extent, IntermediateFormat,
+                                                       VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled,
+                                                       imageError: "创建中间纹理图像失败。", allocationError: "为中间纹理分配设备内存失败。",
+                                                       bindError: "绑定中间纹理内存失败。", viewError: "创建中间纹理图像视图失败。",
+                                                       memoryTypeError: "未找到满足 RGBA16F 中间纹理要求的 DeviceLocal 内存类型。");
+            domain.Samplers[i] = VulkanImageOperations.CreateSampler(deviceApi, VkFilter.Linear, "创建中间纹理采样器失败。");
+            domain.DescriptorSets[i] =
+                VulkanPipelineOperations.AllocateDescriptorSet(deviceApi, domain.DescriptorPool, _descriptorSetLayout, "分配中间纹理描述符集失败。");
             WriteDescriptor(deviceApi, domain, i);
         }
     }
@@ -418,124 +400,6 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
         VkResult result = deviceApi.vkCreateDescriptorPool(in createInfo, out VkDescriptorPool pool);
         VulkanApi.CheckResult(result, "创建中间纹理描述符池失败。");
         return pool;
-    }
-
-    private static VkImage CreateImage(VkDeviceApi deviceApi, uint width, uint height)
-    {
-        VkImageCreateInfo createInfo = new()
-        {
-            imageType = VkImageType.Image2D,
-            format = IntermediateFormat,
-            extent = new VkExtent3D(width, height, 1),
-            mipLevels = 1,
-            arrayLayers = 1,
-            samples = VkSampleCountFlags.Count1,
-            tiling = VkImageTiling.Optimal,
-            usage = VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled,
-            sharingMode = VkSharingMode.Exclusive,
-            initialLayout = VkImageLayout.Undefined,
-        };
-
-        VkResult result = deviceApi.vkCreateImage(in createInfo, out VkImage image);
-        VulkanApi.CheckResult(result, "创建中间纹理图像失败。");
-        return image;
-    }
-
-    private static VkDeviceMemory AllocateAndBindMemory(
-        VkDeviceApi deviceApi, VkImage image, VkPhysicalDeviceMemoryProperties memoryProperties)
-    {
-        deviceApi.vkGetImageMemoryRequirements(image, out VkMemoryRequirements requirements);
-        uint memoryTypeIndex = FindMemoryType(requirements.memoryTypeBits, memoryProperties);
-
-        VkMemoryAllocateInfo allocateInfo = new()
-        {
-            allocationSize = requirements.size,
-            memoryTypeIndex = memoryTypeIndex,
-        };
-
-        VkResult result = deviceApi.vkAllocateMemory(&allocateInfo, out VkDeviceMemory memory);
-        VulkanApi.CheckResult(result, "为中间纹理分配设备内存失败。");
-
-        VkResult bindResult = deviceApi.vkBindImageMemory(image, memory, 0);
-        if (bindResult != VkResult.Success)
-        {
-            deviceApi.vkFreeMemory(memory);
-            VulkanApi.CheckResult(bindResult, "绑定中间纹理内存失败。");
-        }
-
-        return memory;
-    }
-
-    private static uint FindMemoryType(uint memoryTypeBits, VkPhysicalDeviceMemoryProperties memoryProperties)
-    {
-        for (int i = 0; i < memoryProperties.memoryTypeCount; i++)
-        {
-            if ((memoryTypeBits & (1u << i)) == 0) continue;
-            if ((memoryProperties.memoryTypes[i].propertyFlags & VkMemoryPropertyFlags.DeviceLocal) != 0) return (uint)i;
-        }
-
-        throw new NotSupportedException("未找到满足 RGBA16F 中间纹理要求的 DeviceLocal 内存类型。");
-    }
-
-    private static VkSampler CreateSampler(VkDeviceApi deviceApi)
-    {
-        VkSamplerCreateInfo createInfo = new()
-        {
-            magFilter = VkFilter.Linear,
-            minFilter = VkFilter.Linear,
-            mipmapMode = VkSamplerMipmapMode.Linear,
-            addressModeU = VkSamplerAddressMode.ClampToEdge,
-            addressModeV = VkSamplerAddressMode.ClampToEdge,
-            addressModeW = VkSamplerAddressMode.ClampToEdge,
-            mipLodBias = 0f,
-            anisotropyEnable = false,
-            maxAnisotropy = 1f,
-            compareEnable = false,
-            compareOp = VkCompareOp.Always,
-            minLod = 0f,
-            maxLod = 0f,
-            borderColor = VkBorderColor.FloatOpaqueBlack,
-            unnormalizedCoordinates = false,
-        };
-
-        VkResult result = deviceApi.vkCreateSampler(in createInfo, out VkSampler sampler);
-        VulkanApi.CheckResult(result, "创建中间纹理采样器失败。");
-        return sampler;
-    }
-
-    private static VkImageView CreateImageView(VkDeviceApi deviceApi, VkImage image)
-    {
-        VkImageSubresourceRange range = new(VkImageAspectFlags.Color, 0, 1, 0, 1);
-
-        VkImageViewCreateInfo createInfo = new()
-        {
-            image = image,
-            viewType = VkImageViewType.Image2D,
-            format = IntermediateFormat,
-            components = VkComponentMapping.Identity,
-            subresourceRange = range,
-        };
-
-        VkResult result = deviceApi.vkCreateImageView(in createInfo, out VkImageView view);
-        VulkanApi.CheckResult(result, "创建中间纹理图像视图失败。");
-        return view;
-    }
-
-    private VkDescriptorSet AllocateDescriptorSet(VkDeviceApi deviceApi, VkDescriptorPool pool)
-    {
-        VkDescriptorSetLayout* setLayouts = stackalloc VkDescriptorSetLayout[1];
-        setLayouts[0] = _descriptorSetLayout;
-
-        VkDescriptorSetAllocateInfo allocateInfo = new()
-        {
-            descriptorPool = pool,
-            descriptorSetCount = 1,
-            pSetLayouts = setLayouts,
-        };
-
-        VkResult result = deviceApi.vkAllocateDescriptorSets(in allocateInfo, out VkDescriptorSet descriptorSet);
-        VulkanApi.CheckResult(result, "分配中间纹理描述符集失败。");
-        return descriptorSet;
     }
 
     private void WriteDescriptor(VkDeviceApi deviceApi, TextureDomain domain, int imageIndex)
