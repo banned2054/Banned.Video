@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<!-- 由 Test-Packages.ps1 复制到隔离目录。包版本只接受命令行传入。 -->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<OutputType>WinExe</OutputType>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<IsPackable>false</IsPackable>
+		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+		<ApplicationManifest Condition="'$(ConsumerPlatform)' != 'Android'">app.manifest</ApplicationManifest>
+	</PropertyGroup>
+	<PropertyGroup Condition="'$(ConsumerPlatform)' == 'Android'">
+		<TargetFramework>net10.0-android</TargetFramework>
+		<ImplicitUsings>disable</ImplicitUsings>
+		<OutputType>Exe</OutputType>
+		<ApplicationId>org.banned.video.consumer</ApplicationId>
+		<SupportedOSPlatformVersion>29</SupportedOSPlatformVersion>
+		<AndroidPackageFormats>apk</AndroidPackageFormats>
+	</PropertyGroup>
+	<ItemGroup Condition="'$(ConsumerPlatform)' == 'Android'">
+		<!-- 避免 Android.Widget.VideoView 与控件同名。 -->
+		<Using Include="System;System.IO;System.Threading;System.Threading.Tasks" />
+	</ItemGroup>
+	<ItemGroup>
+		<PackageReference Include="Banned.Video.Avalonia" Version="[$(PreviewVersion)]" />
+		<PackageReference Include="Avalonia.Desktop" Version="12.2.1" Condition="'$(ConsumerPlatform)' != 'Android'" />
+		<PackageReference Include="Avalonia.Android" Version="12.2.1" Condition="'$(ConsumerPlatform)' == 'Android'" />
+		<PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+	</ItemGroup>
+</Project>
