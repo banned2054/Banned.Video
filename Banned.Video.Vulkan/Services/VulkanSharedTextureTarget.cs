@@ -6,37 +6,6 @@ using VulkanApi = Vortice.Vulkan.Vulkan;
 namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
-///     <para>共享纹理槽位从获取到消费者归还的状态。</para>
-///     <para>State of a shared texture slot from acquisition through consumer return.</para>
-/// </summary>
-internal enum SharedTextureSlotState
-{
-    /// <summary>
-    ///     <para>槽位空闲，可被引擎重新获取。</para>
-    ///     <para>The slot is free and can be acquired by the engine again.</para>
-    /// </summary>
-    Free = 0,
-
-    /// <summary>
-    ///     <para>槽位已被引擎获取，命令仍在录制或等待 GPU 执行。</para>
-    ///     <para>The slot is acquired by the engine while its commands are still recorded or awaiting GPU execution.</para>
-    /// </summary>
-    Rendering = 1,
-
-    /// <summary>
-    ///     <para>槽位已提交给 UI 消费者，正在等待消费完成通知。</para>
-    ///     <para>The slot is handed to the UI consumer and awaits its completion notification.</para>
-    /// </summary>
-    PendingConsumer = 2,
-
-    /// <summary>
-    ///     <para>消费者已报告失败，互斥键状态未知，槽位停止复用。</para>
-    ///     <para>The consumer reported failure, so the slot is excluded from reuse because its mutex key is unknown.</para>
-    /// </summary>
-    ConsumerFailed = 3,
-}
-
-/// <summary>
 ///     <para>共享纹理环的纯状态机，按世代与槽位索引跟踪槽位状态，不接触任何图形 API 类型。</para>
 ///     <para>The pure state machine of a shared texture ring tracking slot state by generation and slot index without touching any graphics API type.</para>
 /// </summary>
@@ -548,18 +517,6 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     internal const int DefaultSlotCount = 3;
 
     /// <summary>
-    ///     <para>允许的最小槽位数量。</para>
-    ///     <para>The minimum allowed slot count.</para>
-    /// </summary>
-    internal const int MinSlotCount = 2;
-
-    /// <summary>
-    ///     <para>允许的最大槽位数量。</para>
-    ///     <para>The maximum allowed slot count.</para>
-    /// </summary>
-    internal const int MaxSlotCount = 4;
-
-    /// <summary>
     ///     <para>引擎侧 Keyed Mutex 获取键：等待消费者归还上一个使用权。</para>
     ///     <para>Engine-side keyed mutex acquire key waiting for the consumer to return the previous ownership.</para>
     /// </summary>
@@ -615,12 +572,6 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     internal int SlotCount => _created ? _slots.Length : 0;
 
     /// <summary>
-    ///     <para>获取当前世代号；销毁后为 <c>0</c>。</para>
-    ///     <para>Gets the current generation number, or <c>0</c> after destruction.</para>
-    /// </summary>
-    internal long Generation => _ring.Generation;
-
-    /// <summary>
     ///     <para>获取目标纹理的 Vulkan 格式；尚未创建时为 <see cref="VkFormat.Undefined" />。</para>
     ///     <para>Gets the Vulkan format of the target textures, or <see cref="VkFormat.Undefined" /> before creation.</para>
     /// </summary>
@@ -643,12 +594,6 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     ///     <para>Gets the handle kind exported by slots, always a D3D11 NT handle.</para>
     /// </summary>
     internal SharedTextureHandleKind HandleKind => SharedTextureHandleKind.D3D11NtHandle;
-
-    /// <summary>
-    ///     <para>获取槽位使用的同步类型，固定为 Win32 Keyed Mutex。</para>
-    ///     <para>Gets the synchronization kind used by slots, always Win32 keyed mutex.</para>
-    /// </summary>
-    internal SharedTextureSyncKind SyncKind => SharedTextureSyncKind.Win32KeyedMutex;
 
     /// <summary>
     ///     <para>按请求创建共享纹理环并导出各槽位的 NT 句柄。</para>
