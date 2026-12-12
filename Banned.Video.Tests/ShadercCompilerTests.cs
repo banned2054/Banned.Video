@@ -1,3 +1,4 @@
+using Banned.Video.Core.Models;
 using Banned.Video.Tests.Utils;
 using Banned.Video.Vulkan.Services;
 
@@ -50,6 +51,56 @@ public sealed class ShadercCompilerTests
         """;
 
     private const uint SpirvMagicNumber = 0x07230203;
+
+    /// <summary>
+    ///     <para>缺库导致整图回退时，宿主与内部诊断应指向同一个编译器错误。</para>
+    ///     <para>When a missing library forces graph fallback, the host and internal diagnostics must report the same compiler error.</para>
+    /// </summary>
+    [Test]
+    public void CompilerUnavailable_ReportsGraphFailureAndLibraryToHost()
+    {
+        var exception = new InvalidOperationException("无法加载 shaderc 原生库 shaderc_shared。",
+                                                      new DllNotFoundException("shaderc_shared"));
+        var failure = VulkanRenderer.HookBuildDiagnostics.CompilerUnavailable(exception);
+
+        Assert.That(failure.Entries, Has.Length.EqualTo(1));
+        HookDiagnostic diagnostic = failure.Entries![0];
+        Assert.Multiple(() =>
+        {
+            Assert.That(failure.BuildFailed, Is.True);
+            Assert.That(diagnostic.Severity, Is.EqualTo(HookDiagnosticSeverity.Error));
+            Assert.That(diagnostic.Message, Does.Contain(exception.Message).And.Contain("回退基础管线"));
+            Assert.That(failure.CompilerError, Is.EqualTo(diagnostic.Message));
+        });
+    }
+
+    /// <summary>
+    ///     <para>撤销 Hook 同时切换输入格式时，已失去失败指纹的缺库诊断仍需清理，清理后不重复等待。</para>
+    ///     <para>Clearing hooks on a format switch must release missing-library diagnostics without a failure fingerprint and avoid repeated waits.</para>
+    /// </summary>
+    [Test]
+    public void ClearOnFormatChange_ReleasesCompilerFailureWithoutGraphOrRequest()
+    {
+        var failure = VulkanRenderer.HookBuildDiagnostics.CompilerUnavailable(new DllNotFoundException("shaderc_shared"));
+        Assert.That(VulkanRenderer.NeedsHookGraphRelease(hasGraphOrRequest: false, failure), Is.True);
+        Assert.That(VulkanRenderer.NeedsHookGraphRelease(hasGraphOrRequest: false, default), Is.False);
+        Assert.That(VulkanRenderer.NeedsHookGraphRelease(hasGraphOrRequest: true, default), Is.True);
+    }
+
+    /// <summary>
+    ///     <para>跳过单个 Pass 和普通建图失败均不得误报编译器不可用。</para>
+    ///     <para>Neither a skipped pass nor an ordinary graph failure should report an unavailable compiler.</para>
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void GraphError_DoesNotReportCompilerUnavailable(bool buildFailed)
+    {
+        var error = new HookDiagnostic(HookDiagnosticSeverity.Error, "Pass 执行失败", "test.hook", 0, 1);
+        var diagnostics = new VulkanRenderer.HookBuildDiagnostics([error], buildFailed);
+
+        Assert.That(diagnostics.BuildFailed, Is.EqualTo(buildFailed));
+        Assert.That(diagnostics.CompilerError, Is.Null);
+    }
 
     /// <summary>
     ///     <para>验证最小合法片元着色器编译结果以 SPIR-V magic number 开头且长度按 4 字节对齐。</para>

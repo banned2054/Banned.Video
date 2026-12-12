@@ -19,14 +19,15 @@ namespace Banned.Video.Vulkan.Services;
 ///         建图只在快照世代、源尺寸或 Deband 开关变化时由引擎在 GPU 空闲期触发，允许分配；<see cref="RecordLumaStage" /> 与
 ///         <see cref="RecordMainStage" /> 在录制热路径上只查缓存句柄、写已映射 UBO 并录制显式屏障，不产生托管堆分配。
 ///         建图始终先写入临时容器，成功后才替换当前图：失败时仍有效的旧图继续呈现，旧图已悬垂时回退基础管线，
-///         两种情况都只写入 <see cref="LastHookDiagnostics" />，不向渲染循环抛异常。
+///         两种情况都记录诊断，不向渲染循环抛异常。编译器初始化错误同时提供给宿主。
 ///     </para>
 ///     <para>
 ///         Graph building is triggered by the engine while the GPU is idle and only when the snapshot generation, source size, or
 ///         Deband switch changes, so allocation is allowed there. <see cref="RecordLumaStage" /> and <see cref="RecordMainStage" /> stay
 ///         on the recording hot path: they only look up cached handles, write mapped UBOs and record explicit barriers, with no managed
 ///         heap allocation. A build always fills a temporary container first and replaces the current graph only on success: a still-valid
-///         old graph keeps presenting on failure, and a dangling one falls back to the base pipeline. Neither path throws into the render loop.
+///         old graph keeps presenting on failure, and a dangling one falls back to the base pipeline. Both paths record diagnostics
+///         without throwing into the render loop. Compiler initialization errors are also available to the host.
 ///     </para>
 ///     <para>
 ///         未被任何着色器覆盖时，两个阶段都不建立资源、不录制命令，<see cref="Render" /> 的录制序列与未集成 hook 时一致。
@@ -56,7 +57,7 @@ internal sealed unsafe partial class VulkanRenderer
     private static readonly VkImageLayout[] s_emptyLayouts = Array.Empty<VkImageLayout>();
     private static readonly bool[] s_emptyFlags = Array.Empty<bool>();
 
-    private HookDiagnostic[] _hookDiagnostics = Array.Empty<HookDiagnostic>();
+    private HookBuildDiagnostics _hookDiagnostics;
     private readonly VkDescriptorSetLayout[] _hookSetLayouts = new VkDescriptorSetLayout[HookSetLayoutCapacity];
 
     // 当前生效的图，以及最近一次成功/失败请求的指纹：失败时旧图保持不动，只靠指纹抑制逐帧重试。
@@ -66,7 +67,6 @@ internal sealed unsafe partial class VulkanRenderer
 
     // 源域图像或上传器描述符集已被重建：当前图即使仍存在，其视图也已悬垂，不得再作为回退目标。
     private bool _hookGraphSourceInvalidated;
-    private bool _hookGraphBuildFailed;
 
     private HookShaderSet _hookSnapshot = HookShaderSet.Empty;
     private ShadercCompiler? _shaderCompiler;
@@ -102,14 +102,17 @@ internal sealed unsafe partial class VulkanRenderer
     private VkPipeline _lumaNormalizePipeline => _hookGraph?.LumaNormalizePipeline ?? VkPipeline.Null;
     private VkRenderPass _lumaRenderPass => _hookGraph?.LumaRenderPass ?? VkRenderPass.Null;
 
-    // 曾经完整处理过请求（成功或失败）才需要在快照清空时补做一次释放。
-    private bool _hookGraphBuilt => _hookAppliedRequest.HasValue || _failedHookRequest.HasValue || _hookGraph is not null;
-
     /// <summary>
     ///     <para>获取最近一次建图产生的诊断记录；没有诊断时为空集合。</para>
     ///     <para>Gets the diagnostics produced by the most recent graph build, or an empty collection when there are none.</para>
     /// </summary>
-    internal IReadOnlyList<HookDiagnostic> LastHookDiagnostics => _hookDiagnostics;
+    internal IReadOnlyList<HookDiagnostic> LastHookDiagnostics => _hookDiagnostics.Entries ?? Array.Empty<HookDiagnostic>();
+
+    /// <summary>
+    ///     <para>当前 Hook 请求的编译器初始化错误，供宿主在基础管线继续出帧时诊断。</para>
+    ///     <para>The compiler initialization error for the current hook request while the base pipeline keeps rendering.</para>
+    /// </summary>
+    internal string? HookCompilerError => _hookDiagnostics.CompilerError;
 
     internal (int CacheMisses, int CompileCount, string? LoadedPath) HookCompilerDiagnostics =>
         (_shaderCompiler?.CacheMissCount ?? 0, _shaderCompiler?.CompileCount ?? 0, _shaderCompiler?.LoadedLibraryPath);
@@ -159,7 +162,7 @@ internal sealed unsafe partial class VulkanRenderer
     ///         failure, so callers must read this property rather than infer a full rollback from diagnostic severity.
     ///     </para>
     /// </remarks>
-    internal bool HookGraphBuildFailed => _hookGraphBuildFailed;
+    internal bool HookGraphBuildFailed => _hookDiagnostics.BuildFailed;
 
     /// <summary>
     ///     <para>获取当前渲染图中 LUMA 阶段声明的 Pass 总数；无图时为 0。</para>
@@ -214,6 +217,13 @@ internal sealed unsafe partial class VulkanRenderer
     }
 
     /// <summary>
+    ///     <para>清空快照时，即使换格式已清除失败指纹，也要释放残留的建图诊断。</para>
+    ///     <para>Clearing a snapshot must release residual build diagnostics even if a format change erased the failure fingerprint.</para>
+    /// </summary>
+    internal static bool NeedsHookGraphRelease(bool hasGraphOrRequest, in HookBuildDiagnostics diagnostics) =>
+        hasGraphOrRequest || diagnostics.Entries is not null;
+
+    /// <summary>
     ///     <para>判断当前快照与渲染配置是否需要重建渲染图；为真时调用方必须先等待 GPU 空闲，再调用 <see cref="RebuildHookGraph" />。</para>
     ///     <para>Determines whether the current snapshot and rendering configuration require a graph rebuild; when true the caller must wait for an idle GPU first, then call <see cref="RebuildHookGraph" />.</para>
     /// </summary>
@@ -227,8 +237,11 @@ internal sealed unsafe partial class VulkanRenderer
     /// </returns>
     internal bool NeedsHookGraphRebuild(bool debandNeedsPass)
     {
-        // 无 hook 时只有"曾经处理过请求"才需要一次释放；否则完全不动资源。
-        if (_hookSnapshot.Shaders.Count == 0) return _hookGraphBuilt;
+        if (_hookSnapshot.Shaders.Count == 0)
+        {
+            bool hasGraphOrRequest = _hookAppliedRequest.HasValue || _failedHookRequest.HasValue || _hookGraph is not null;
+            return NeedsHookGraphRelease(hasGraphOrRequest, _hookDiagnostics);
+        }
 
         // 显式失效表示环境已变，优先于失败指纹抑制。
         if (_hookRebuildPending) return true;
@@ -264,7 +277,6 @@ internal sealed unsafe partial class VulkanRenderer
         if (_hookSnapshot.Shaders.Count == 0)
         {
             ReleaseHookGraphNow();
-            _hookDiagnostics = Array.Empty<HookDiagnostic>();
             return;
         }
 
@@ -278,12 +290,12 @@ internal sealed unsafe partial class VulkanRenderer
             // 源域图像已销毁，旧图视图必然悬垂，只能回退基础管线。
             ReleaseHookGraphNow();
             _failedHookRequest = request;
-            _hookDiagnostics =
+            _hookDiagnostics = new HookBuildDiagnostics(
             [
                 new HookDiagnostic(
                     HookDiagnosticSeverity.Error, "源分辨率渲染资源尚未建立，外部着色器暂不生效。",
                     string.Empty, -1, 0),
-            ];
+            ]);
             return;
         }
 
@@ -294,8 +306,6 @@ internal sealed unsafe partial class VulkanRenderer
         {
             ReleaseHookGraphNow();
             _hookAppliedRequest = request;
-            _failedHookRequest = null;
-            _hookDiagnostics = Array.Empty<HookDiagnostic>();
             return;
         }
 
@@ -309,15 +319,13 @@ internal sealed unsafe partial class VulkanRenderer
 
         _hookRebuildCount++;
 
-        List<HookDiagnostic> diagnostics = new();
-
-        if (!TryGetHookCompiler(out ShadercCompiler? compiler, out HookDiagnostic compilerDiagnostic))
+        if (!TryGetHookCompiler(out ShadercCompiler? compiler, out HookBuildDiagnostics failure))
         {
-            diagnostics.Add(compilerDiagnostic);
-            InstallFailedHookGraph(request, diagnostics);
+            InstallFailedHookGraph(request, failure);
             return;
         }
 
+        List<HookDiagnostic> diagnostics = new();
         HookGraphState pending = new(_context, _deviceApi) { Request = request };
 
         // 规划器对单个 Pass 的尺寸非法只跳过该 Pass 并保留 Error 诊断（Spec §4.3 要求保留此前纹理结果），
@@ -413,16 +421,13 @@ internal sealed unsafe partial class VulkanRenderer
 
         if (graphBuildFailed)
         {
-            // 记录本次建图是图构建失败而非 Pass 级拒绝：自检据此区分"真回退"与"合法跳过个别 Pass"。
-            _hookGraphBuildFailed = true;
-            InstallFailedHookGraph(request, diagnostics);
+            InstallFailedHookGraph(request, new HookBuildDiagnostics(diagnostics.ToArray(), BuildFailed: true));
             pending.Dispose();
             return;
         }
 
         // 成功：新图整体替换旧图。调用方已保证 GPU 空闲，旧图此后不再被任何已提交命令引用。
-        _hookGraphBuildFailed = false;
-        _hookDiagnostics = diagnostics.Count == 0 ? Array.Empty<HookDiagnostic>() : diagnostics.ToArray();
+        _hookDiagnostics = new HookBuildDiagnostics(diagnostics.ToArray());
         HookGraphState? previous = _hookGraph;
         _hookGraph = pending;
         _hookAppliedRequest = request;
@@ -446,6 +451,7 @@ internal sealed unsafe partial class VulkanRenderer
         _hookAppliedRequest = null;
         _failedHookRequest = null;
         _hookGraphSourceInvalidated = false;
+        _hookDiagnostics = default;
         graph?.Dispose();
     }
 
@@ -469,7 +475,6 @@ internal sealed unsafe partial class VulkanRenderer
 
         _shaderCompiler?.Dispose();
         _shaderCompiler = null;
-        _hookDiagnostics = Array.Empty<HookDiagnostic>();
         _hookRebuildPending = false;
     }
 
@@ -576,11 +581,8 @@ internal sealed unsafe partial class VulkanRenderer
             _sourceExtent.width, _sourceExtent.height, _extent.width, _extent.height);
 
     // 记录失败指纹并决定回退方式：旧图仍有效时保留（情况 A），否则丢弃并回到基础管线（情况 B）。
-    private void InstallFailedHookGraph(HookGraphRequest request, List<HookDiagnostic> diagnostics)
+    private void InstallFailedHookGraph(HookGraphRequest request, HookBuildDiagnostics diagnostics)
     {
-        _hookDiagnostics = diagnostics.Count == 0 ? Array.Empty<HookDiagnostic>() : diagnostics.ToArray();
-        _failedHookRequest = request;
-
         // 旧图只在源域资源未重建、且 Deband 开关与两个域尺寸都与本次请求一致时才仍然有效。
         // 世代不参与判定：热换脚本失败时旧图仍指向存活视图，Spec §4.3 情况 A 要求继续用它呈现。
         bool oldGraphUsable = _hookGraph?.Request is { } applied &&
@@ -591,9 +593,8 @@ internal sealed unsafe partial class VulkanRenderer
                               applied.OutputWidth == request.OutputWidth &&
                               applied.OutputHeight == request.OutputHeight;
 
-        if (oldGraphUsable) return;
-
-        ReleaseHookGraphNow();
+        if (!oldGraphUsable) ReleaseHookGraphNow();
+        _hookDiagnostics = diagnostics;
         _failedHookRequest = request;
     }
 
@@ -629,9 +630,9 @@ internal sealed unsafe partial class VulkanRenderer
         return count;
     }
 
-    private bool TryGetHookCompiler(out ShadercCompiler? compiler, out HookDiagnostic diagnostic)
+    private bool TryGetHookCompiler(out ShadercCompiler? compiler, out HookBuildDiagnostics failure)
     {
-        diagnostic = default;
+        failure = default;
         compiler = _shaderCompiler;
 
         if (compiler is not null) return true;
@@ -645,10 +646,26 @@ internal sealed unsafe partial class VulkanRenderer
         {
             // 原生库缺失或初始化失败时按"无可用 hook"处理，管线保持直通。
             compiler = null;
-            diagnostic = new HookDiagnostic(
-                HookDiagnosticSeverity.Error,
-                $"外部着色器编译器不可用，已回退基础管线：{exception.Message}", string.Empty, -1, 0);
+            failure = HookBuildDiagnostics.CompilerUnavailable(exception);
             return false;
+        }
+    }
+
+    /// <summary>
+    ///     <para>同一次建图的诊断快照。单个 Pass 的错误不代表整图失败，只有编译器初始化失败才向宿主报告缺失依赖。</para>
+    ///     <para>Diagnostics from one build. A pass error need not fail the graph. Only compiler initialization failures report a dependency error to the host.</para>
+    /// </summary>
+    internal readonly record struct HookBuildDiagnostics(HookDiagnostic[]? Entries, bool BuildFailed = false, string? CompilerError = null)
+    {
+        /// <summary>
+        ///     <para>将编译器初始化失败同时记录为整图失败和宿主可见的回退原因。</para>
+        ///     <para>Records compiler initialization failure as both a failed graph and a host-visible fallback reason.</para>
+        /// </summary>
+        internal static HookBuildDiagnostics CompilerUnavailable(Exception exception)
+        {
+            string message = $"外部着色器编译器不可用，已回退基础管线：{exception.Message}";
+            return new HookBuildDiagnostics([new HookDiagnostic(HookDiagnosticSeverity.Error, message, string.Empty, -1, 0)],
+                                            BuildFailed: true, CompilerError: message);
         }
     }
 
