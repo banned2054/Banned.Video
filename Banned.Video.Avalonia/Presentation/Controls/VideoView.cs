@@ -12,24 +12,14 @@ using System.Runtime.CompilerServices;
 namespace Banned.Video.Avalonia.Presentation.Controls;
 
 /// <summary>
-///     <para>Avalonia 视频呈现宿主控件：把物理像素尺寸与 DPI 变化桥接到渲染引擎，并以固定节拍驱动整帧渲染；可在直出交换链与共享显存合成两种呈现模式间切换。</para>
-///     <para>Avalonia video presentation host control that bridges physical pixel size and DPI changes to the render engine and drives whole-frame rendering on a fixed cadence, switching between direct swapchain and shared-memory composition presentation.</para>
+///     <para>按物理像素尺寸驱动视频呈现。默认在视觉树中合成，优先使用共享纹理，不能共享时使用离屏回读位图。</para>
+///     <para>Drives video presentation in physical pixels. By default, composes in the visual tree using shared textures or an offscreen readback bitmap.</para>
 /// </summary>
 /// <remarks>
-///     <para>
-///         直出模式下控件内含一个原生子窗口宿主，控件拥有窗口句柄、引擎拥有图形 API 对象；离开可视树或销毁原生控件时先分离呈现表面。
-///         共享模式下原生子窗口整体移出视觉树，渲染结果经共享纹理导入合成器视觉层，因此不再创建任何 HWND。
-///         帧回调在 UI 线程执行，除诊断统计外不产生每帧托管分配。
-///     </para>
-///     <para>
-///         In direct mode the control hosts a native child window: the control owns the window handle while the engine owns graphics API
-///         objects, and the presentation surface is detached before leaving the visual tree or destroying the native control. In shared
-///         mode the native child window is removed from the visual tree entirely and rendered output reaches the compositor visual layer
-///         through shared textures, so no HWND exists. Frame callbacks run on the UI thread without per-frame managed allocations apart
-///         from diagnostics counters.
-///     </para>
+///     <para>只有显式选择直出时才创建原生子窗口。调用方保有引擎所有权，释放前须等待 <see cref="DetachEngineAsync"/> 成功。</para>
+///     <para>Only explicit direct presentation creates a native child window. The caller owns the engine and must await successful <see cref="DetachEngineAsync"/> before disposal.</para>
 /// </remarks>
-public sealed class VideoView : Panel
+public sealed partial class VideoView : Panel
 {
     // 预热帧数：跳过首帧管道建立、着色器与交换链首次提交造成的瞬时分配。
     private const int WarmupFrameCount = 120;
@@ -37,12 +27,15 @@ public sealed class VideoView : Panel
     // 合成附着失败后的重试间隔（以渲染节拍计），避免失败时每帧重复探测。
     private const int SharedAttachRetryInterval = 60;
 
+    // 外部引擎没有新输入通知。连续拒帧时逐步拉开重试间隔，最多等待约四分之一秒。
+    private const int MaxDirectRetrySkips = 15;
+
     private static readonly TimeSpan RenderInterval = TimeSpan.FromMilliseconds(16);
 
     private readonly DispatcherTimer _renderTimer;
     private readonly EventHandler _renderTickHandler;
     private readonly EventHandler _scalingChangedHandler;
-    private readonly DirectSwapchainHost _directHost;
+    private DirectSwapchainHost? _directHost;
 
     private readonly SharedCompositionHost _shared;
 
@@ -50,13 +43,15 @@ public sealed class VideoView : Panel
     private Task? _processExitDrain;
     private IVideoRenderEngine? _engine;
     private TopLevel? _topLevel;
-    private VideoPresentationMode _presentationMode = VideoPresentationMode.DirectSwapchain;
+    private VideoPresentationMode _presentationMode = VideoPresentationMode.SharedComposition;
     private int _pixelWidth;
     private int _pixelHeight;
     private int _sharedPixelWidth;
     private int _sharedPixelHeight;
     private int _warmupFrames;
     private int _sharedAttachSkips;
+    private int _directRetrySkips;
+    private int _directRetryDelay;
     private nint _surfaceHwnd;
     private bool _surfaceAttached;
     private bool _inVisualTree;
@@ -68,17 +63,14 @@ public sealed class VideoView : Panel
     private string? _lastError;
 
     /// <summary>
-    ///     <para>初始化帧调度定时器、直出原生子窗口宿主与共享合成宿主，并一次性创建所有回调委托，避免帧热路径产生闭包分配。</para>
-    ///     <para>Initializes the frame scheduling timer, the direct native child window host, and the shared composition host, creating every callback delegate once to keep the per-frame hot path free of closure allocations.</para>
+    ///     <para>初始化帧调度定时器与共享合成宿主，并一次性创建所有回调委托，避免帧热路径产生闭包分配。</para>
+    ///     <para>Initializes the frame scheduling timer and the shared composition host, creating every callback delegate once to keep the per-frame hot path free of closure allocations.</para>
     /// </summary>
     public VideoView()
     {
         _renderTickHandler     = OnRenderTick;
         _scalingChangedHandler = OnScalingChanged;
         _shared                = new SharedCompositionHost(this);
-        _directHost            = new DirectSwapchainHost { HandleDestroyed = OnDirectHandleDestroyed };
-
-        Children.Add(_directHost);
 
         _renderTimer = new DispatcherTimer(DispatcherPriority.Normal) { Interval = RenderInterval };
         _renderTimer.Tick += _renderTickHandler;
@@ -108,24 +100,24 @@ public sealed class VideoView : Panel
                 ReferenceEquals(_engine, value) ||
                 (_shuttingDown && value is not null)) return;
 
-            Task drain = _shared.Detach();
+            Task drain = DetachComposition();
+            ResetNegotiation();
+            ResetAllocationStatistics();
             _surfaceAttached   = false;
             _surfaceHwnd       = nint.Zero;
             _pixelWidth        = 0;
             _pixelHeight       = 0;
             _sharedPixelWidth  = 0;
             _sharedPixelHeight = 0;
-            _sharedAttachSkips = 0;
             _engine            = value;
 
-            if (value is null)
-            {
-                _shared.ResetInterop();
-                return;
-            }
+            if (value is null) return;
+
+            _scheduleFailed = false;
+            if (_inVisualTree && !_renderPaused) _renderTimer.Start();
 
             if (_directDetachDrain is { IsCompletedSuccessfully: true }) _directDetachDrain = null;
-            if (_presentationMode == VideoPresentationMode.DirectSwapchain && !Children.Contains(_directHost))
+            if (_presentationMode == VideoPresentationMode.DirectSwapchain && _directHost is null)
                 _ = ReattachDirectAfterDrainAsync(value, drain);
         }
     }
@@ -155,23 +147,20 @@ public sealed class VideoView : Panel
         if (_processExitDrain is { } abandoned) return abandoned;
 
         DetachEngineSurface(unbindEngine: true);
-        Task sharedDrain = _shared.Detach();
+        Task sharedDrain = DetachComposition();
         return _directDetachDrain ?? sharedDrain;
     }
 
     /// <summary>
-    ///     <para>获取或设置呈现模式；默认直出交换链。切换幂等，相同模式或切换进行中的重入请求直接忽略。</para>
-    ///     <para>Gets or sets the presentation mode, defaulting to the direct swapchain. Switching is idempotent, and requests for the same mode or re-entrant requests during a switch are ignored.</para>
+    ///     <para>获取或设置呈现模式；默认合成，直出仅在受支持的宿主显式启用。切换幂等，相同模式或切换进行中的重入请求直接忽略。</para>
+    ///     <para>Gets or sets the presentation mode, defaulting to composition with direct presentation opt-in on supported hosts. Switching is idempotent, and requests for the same mode or re-entrant requests during a switch are ignored.</para>
     /// </summary>
     /// <remarks>
     ///     <para>
-    ///         必须在 UI 线程设置。切到共享合成时立即移出原生子窗口并分离直出表面；切回直出时重新挂载原生子窗口，
-    ///         等待一次 Background 优先级回调以避开 <see cref="NativeControlHost" /> 的排队销毁。附着失败只记录状态，不抛异常也不自动回退。
+    ///         必须在 UI 线程设置。切换模式会分离旧目标，排空成功后再启用新路径。合成失败不会自动切换到直出。
     ///     </para>
     ///     <para>
-    ///         Must be set on the UI thread. Switching to shared composition immediately removes the native child window and detaches the
-    ///         direct surface; switching back re-adds the native child window after one Background-priority callback so
-    ///         <see cref="NativeControlHost" />'s queued destruction has run. Attach failures only record state and never throw or auto-revert.
+    ///         Set on the UI thread. Switching detaches the old target and waits for a successful drain. Composition failures never switch to direct mode.
     ///     </para>
     /// </remarks>
     public VideoPresentationMode PresentationMode
@@ -201,10 +190,10 @@ public sealed class VideoView : Panel
     }
 
     /// <summary>
-    ///     <para>获取共享合成视觉层当前是否已成功挂载。</para>
-    ///     <para>Gets whether the shared composition visual layer is currently attached.</para>
+    ///     <para>获取共享纹理或回读位图是否已附着。</para>
+    ///     <para>Gets whether a shared texture or readback bitmap is attached.</para>
     /// </summary>
-    internal bool IsCompositionAttached => _shared.IsAttached;
+    internal bool IsCompositionAttached => _shared.IsAttached || _bitmap is not null;
 
     /// <summary>
     ///     <para>获取直出交换链当前附着的 Win32 子窗口句柄，未附着时为零。</para>
@@ -216,7 +205,10 @@ public sealed class VideoView : Panel
     ///     <para>获取最近一次共享合成或帧调度失败的可读描述；没有失败时为 <see langword="null" />。</para>
     ///     <para>Gets a readable description of the latest shared composition or frame scheduling failure, or <see langword="null" /> when none occurred.</para>
     /// </summary>
-    internal string? LastPresentationError => string.IsNullOrEmpty(_shared.LastError) ? _lastError : _shared.LastError;
+    internal string? LastPresentationError => _directDetachDrain?.Exception?.GetBaseException().Message ??
+                                              CompositionDrain.Exception?.GetBaseException().Message ??
+                                              (CompositionDrain.IsCanceled ? "合成目标排空已取消。" : null) ??
+                                              _lastError ?? (_fallbackReason is null ? _shared.LastError : null);
 
     /// <summary>
     ///     <para>获取已成功交付给合成器的共享帧数量。</para>
@@ -305,8 +297,8 @@ public sealed class VideoView : Panel
     internal void RenderSingleFrame() => OnRenderTick(null, EventArgs.Empty);
 
     /// <summary>
-    ///     <para>进入可视树后订阅 DPI 变化并启动帧调度定时器；共享模式下额外排队一次附着尝试，确保 <c>Compositor</c> 已可用。</para>
-    ///     <para>Subscribes to DPI changes and starts the frame scheduling timer after entering the visual tree; in shared mode it additionally queues one attach attempt so the <c>Compositor</c> is already available.</para>
+    ///     <para>进入可视树后订阅 DPI 变化并启动帧调度定时器。</para>
+    ///     <para>Subscribes to DPI changes and starts the frame scheduling timer after entering the visual tree.</para>
     /// </summary>
     /// <param name="e">
     ///     <para>可视树附加事件参数。</para>
@@ -322,14 +314,8 @@ public sealed class VideoView : Panel
         _lastError      = null;
         EnsureTopLevel();
 
-        if (_presentationMode == VideoPresentationMode.SharedComposition)
-        {
-            Dispatcher.UIThread.Post(OnAttachSharedRequested, DispatcherPriority.Background);
-        }
-        else if (!Children.Contains(_directHost))
-        {
-            _ = ReattachDirectAfterDrainAsync(_engine, _shared.Detach());
-        }
+        if (_presentationMode == VideoPresentationMode.DirectSwapchain && _directHost is null)
+            _ = ReattachDirectAfterDrainAsync(_engine, DetachComposition());
 
         if (!_renderPaused && !_shuttingDown) _renderTimer.Start();
     }
@@ -349,8 +335,8 @@ public sealed class VideoView : Panel
         if (_processExitDrain is null)
         {
             DetachEngineSurface();
-            _ = _shared.Detach();
-            _shared.ResetInterop();
+            _ = DetachComposition();
+            ResetNegotiation();
         }
 
         _sharedPixelWidth  = 0;
@@ -370,76 +356,69 @@ public sealed class VideoView : Panel
     {
         _presentationMode = mode;
 
-        // 两种模式的呈现目标不同，切换后必须重新预热，避免旧模式的重建分配粘在新模式的 max 上。
         ResetAllocationStatistics();
+        ResetNegotiation();
+        _scheduleFailed = false;
+        if (_inVisualTree && !_renderPaused) _renderTimer.Start();
 
         if (mode == VideoPresentationMode.SharedComposition)
         {
-            // 共享模式不允许任何 HWND 参与，先摘除原生子窗口再分离直出表面；销毁动作由移除操作排队完成。
-            if (Children.Contains(_directHost)) Children.Remove(_directHost);
             DetachEngineSurface();
-
-            if (!_inVisualTree || !IsPresentationDrainConfirmed) return;
-            if (!TryGetTargetSize(out int width, out int height)) return;
-            if (_engine is not ISharedTextureRenderEngine sharedEngine) return;
-
-            if (_shared.TryAttach(sharedEngine, width, height))
+            if (_directHost is { } host)
             {
-                _sharedPixelWidth  = width;
-                _sharedPixelHeight = height;
+                host.HandleDestroyed = null;
+                Children.Remove(host);
+                _directHost = null;
             }
 
             return;
         }
 
-        Task drain = _shared.Detach();
-        _sharedPixelWidth  = 0;
-        _sharedPixelHeight = 0;
-        _sharedAttachSkips = 0;
-        _ = ReattachDirectAfterDrainAsync(_engine, drain);
+        Task drain = DetachComposition();
+        if (!_inVisualTree && IsPresentationDrainConfirmed) CreateDirectHost();
+        else _ = ReattachDirectAfterDrainAsync(_engine, drain);
     }
 
+    /// <summary>
+    ///     <para>仅在明确请求且支持直出的平台创建原生宿主。</para>
+    ///     <para>Creates the native host only on an explicit request on a supported platform.</para>
+    /// </summary>
+    private void CreateDirectHost()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            _lastError = "当前平台未提供直出宿主。";
+            return;
+        }
+
+        _directHost = new DirectSwapchainHost { HandleDestroyed = OnDirectHandleDestroyed };
+        Children.Add(_directHost);
+    }
+
+    /// <summary>
+    ///     <para>排空后仅处理仍属于当前绑定的直出请求。</para>
+    ///     <para>After draining, honors only a direct request that still belongs to this binding.</para>
+    /// </summary>
     private async Task ReattachDirectAfterDrainAsync(IVideoRenderEngine? engine, Task drain)
     {
         try
         {
             await drain.ConfigureAwait(false);
-            // 让 NativeControlHost 在 Background 队列中先完成旧子窗口的销毁。
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 if (_shuttingDown ||
-                    !_inVisualTree ||
                     _presentationMode != VideoPresentationMode.DirectSwapchain ||
                     !ReferenceEquals(_engine, engine) ||
-                    !ReferenceEquals(_shared.DrainAsync(), drain) ||
+                    !ReferenceEquals(CompositionDrain, drain) ||
                     !IsPresentationDrainConfirmed ||
-                    Children.Contains(_directHost))
-                {
-                    return;
-                }
+                    _directHost is not null) return;
 
-                Children.Add(_directHost);
+                CreateDirectHost();
             }, DispatcherPriority.Background);
         }
         catch (Exception exception)
         {
-            Debug.WriteLine($"[VideoView] 共享排空或重挂直出失败: {exception.Message}");
-        }
-    }
-
-    // 附着后由 Background 回调再尝试一次，此时 ElementVisual 的 Compositor 已就绪。
-    private void OnAttachSharedRequested()
-    {
-        if (_shuttingDown || !_inVisualTree || _presentationMode != VideoPresentationMode.SharedComposition) return;
-        if (_shared.IsAttached || !IsPresentationDrainConfirmed) return;
-        if (_engine is not ISharedTextureRenderEngine sharedEngine) return;
-        if (!TryGetTargetSize(out int width, out int height)) return;
-
-        if (_shared.TryAttach(sharedEngine, width, height))
-        {
-            _sharedPixelWidth  = width;
-            _sharedPixelHeight = height;
-            _sharedAttachSkips = 0;
+            Debug.WriteLine($"[VideoView] 合成排空或重挂直出失败: {exception.Message}");
         }
     }
 
@@ -458,7 +437,7 @@ public sealed class VideoView : Panel
         if (engine is null || !engine.IsInitialized) return;
 
         TopLevel? topLevel = EnsureTopLevel();
-        if (topLevel is null || !topLevel.IsVisible) return;
+        if (topLevel is null || !topLevel.IsVisible || !IsEffectivelyVisible) return;
         if (topLevel is Window { WindowState: WindowState.Minimized }) return;
 
         double scaling = topLevel.RenderScaling;
@@ -477,15 +456,35 @@ public sealed class VideoView : Panel
 
     private void OnDirectTick(IVideoRenderEngine engine, int width, int height)
     {
-        if (!_directHost.HasHandle) return;
+        if (_directHost is not { HasHandle: true }) return;
         if (!TrySyncSurfaceSize(engine, width, height, out bool surfaceChanged)) return;
+        if (surfaceChanged) ResetAllocationStatistics();
+        if (_directRetrySkips > 0)
+        {
+            _directRetrySkips--;
+            return;
+        }
 
         // Attach 或 Resize 后的首帧在 RenderFrame 内重建 Swapchain、纹理池与 Framebuffer，其分配不属于热路径：
         // 该帧不测量，渲染后重新进入预热，避免重建分配的峰值永久粘住 max。
+        var submission = engine as IDirectFrameSubmission;
+        long presentedBefore = submission?.PresentedFrameCount ?? 0;
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
         try
         {
             engine.RenderFrame();
+        }
+        catch (Exception exception) when (exception is FrameRejectedException ||
+                                          (submission is null && exception is NotSupportedException or ArgumentException))
+        {
+            // 内置引擎隔离坏帧并静默等待。外部引擎按公开契约重试，首次拒帧的下一拍仍可立即恢复。
+            ResetAllocationStatistics();
+            if (submission is null)
+            {
+                _directRetrySkips = _directRetryDelay;
+                _directRetryDelay = Math.Min(MaxDirectRetrySkips, _directRetryDelay * 2 + 1);
+            }
+            return;
         }
         catch (Exception exception)
         {
@@ -493,73 +492,11 @@ public sealed class VideoView : Panel
             return;
         }
 
-        if (surfaceChanged)
-        {
-            ResetAllocationStatistics();
-            return;
-        }
+        _directRetryDelay = 0;
+        if (surfaceChanged || submission is null || submission.PresentedFrameCount == presentedBefore) return;
 
         AllocatedBytesLastFrame = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
         RecordSteadyStateSample(AllocatedBytesLastFrame);
-    }
-
-    // 共享节拍：未附着时按退避间隔重试，尺寸变化时整体重建，再把引擎产出的帧交给合成器。
-    private void OnSharedTick(IVideoRenderEngine engine, int width, int height)
-    {
-        bool rebuilt = false;
-
-        if (!_shared.IsAttached)
-        {
-            // 未附着成功属于正常重试路径；互操作仍在获取或元素视觉尚未建立时同样按正常节拍继续尝试，
-            // 只有真实失败才进入长退避，避免每帧重复探测合成器能力。
-            SharedCompositionFailureKind failure = _shared.Failure;
-            if (failure is not (SharedCompositionFailureKind.None or SharedCompositionFailureKind.InteropUnavailable) &&
-                ++_sharedAttachSkips < SharedAttachRetryInterval)
-            {
-                return;
-            }
-
-            _sharedAttachSkips = 0;
-            if (engine is not ISharedTextureRenderEngine sharedEngine) return;
-            if (!_shared.TryAttach(sharedEngine, width, height)) return;
-
-            _sharedPixelWidth  = width;
-            _sharedPixelHeight = height;
-            rebuilt            = true;
-        }
-        else if (width != _sharedPixelWidth || height != _sharedPixelHeight)
-        {
-            _shared.Resize(width, height);
-            if (!_shared.IsAttached) return;
-
-            _sharedPixelWidth  = width;
-            _sharedPixelHeight = height;
-            rebuilt            = true;
-        }
-
-        // 只有真正交付给合成器的帧才参与采样：跳帧同样会分配 0 B，若照常计入就会把"引擎停帧"伪装成 0 B/frame 完美稳态。
-        bool delivered = _shared.RenderFrame();
-        long allocated = _shared.LastRenderAllocationBytes;
-
-        if (rebuilt)
-        {
-            // 重建帧包含纹理环、导入对象与视觉层的建立分配，不参与热路径统计。
-            ResetAllocationStatistics();
-            return;
-        }
-
-        // 引擎或合成器进入停止态时结束本次附着，由下一轮的退避分支重新建立。
-        if (_shared.Failure != SharedCompositionFailureKind.None)
-        {
-            _ = _shared.Detach();
-            return;
-        }
-
-        // 导入尚未完成、槽位占满或引擎未产出共享帧时跳过本帧，不污染统计。
-        if (!delivered || allocated < 0) return;
-
-        AllocatedBytesLastFrame = allocated;
-        RecordSteadyStateSample(allocated);
     }
 
     private void RecordSteadyStateSample(long allocated)
@@ -582,6 +519,7 @@ public sealed class VideoView : Panel
     private bool TrySyncSurfaceSize(IVideoRenderEngine engine, int width, int height, out bool surfaceChanged)
     {
         surfaceChanged = false;
+        if (_directHost is null) return false;
 
         if (_surfaceAttached && _surfaceHwnd == _directHost.Hwnd && width == _pixelWidth && height == _pixelHeight) return true;
 
@@ -593,8 +531,11 @@ public sealed class VideoView : Panel
             if (!_surfaceAttached || _surfaceHwnd != hwnd)
             {
                 engine.AttachSurface(NativeSurfaceHandle.FromWin32(hwnd, _directHost.HInstance), width, height);
+                _directRetrySkips = 0;
+                _directRetryDelay = 0;
                 _surfaceAttached = true;
                 _surfaceHwnd     = hwnd;
+                _generation++;
             }
             else
             {
@@ -611,21 +552,6 @@ public sealed class VideoView : Panel
             FailScheduling(exception);
             return false;
         }
-    }
-
-    // 读取当前目标物理像素尺寸；尚无可用的 TopLevel 或尺寸为 0 时返回 false。
-    private bool TryGetTargetSize(out int width, out int height)
-    {
-        width  = 0;
-        height = 0;
-
-        TopLevel? topLevel = EnsureTopLevel();
-        if (topLevel is null) return false;
-
-        double scaling = topLevel.RenderScaling;
-        width  = (int)Math.Round(Bounds.Width * scaling);
-        height = (int)Math.Round(Bounds.Height * scaling);
-        return width > 0 && height > 0;
     }
 
     // 缓存 TopLevel 并只订阅一次 ScalingChanged；已在缓存时不会重复查找视觉树。
@@ -657,7 +583,7 @@ public sealed class VideoView : Panel
 
     // 两种目标互斥，任何未确认的分离都阻止后续呈现。
     private bool IsPresentationDrainConfirmed =>
-        _directDetachDrain is not { IsCompletedSuccessfully: false } && _shared.DrainAsync().IsCompletedSuccessfully;
+        _directDetachDrain is not { IsCompletedSuccessfully: false } && CompositionDrain.IsCompletedSuccessfully;
 
     // 只分离控件实际附着过的直出表面，避免触碰仍由共享宿主管理的目标。
     private void DetachEngineSurface(bool unbindEngine = false)
@@ -722,6 +648,8 @@ public sealed class VideoView : Panel
         _shuttingDown = true;
         SetRenderPaused(true);
         Task sharedDrain = _shared.AbandonForProcessExit();
+        if (_readback is not null || _readbackDrain is not null)
+            sharedDrain = _readbackDrain ?? Task.FromCanceled(new CancellationToken(canceled: true));
         _processExitDrain = _directDetachDrain ??
                             (_surfaceAttached ? Task.FromCanceled(new CancellationToken(canceled: true)) : sharedDrain);
     }

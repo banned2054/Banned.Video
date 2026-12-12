@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Rendering.Composition;
 using Avalonia.Threading;
+using Banned.Video.Avalonia.Models;
 using Banned.Video.Avalonia.Presentation.Controls;
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Services;
@@ -107,7 +108,7 @@ public sealed class SharedCompositionHostTests
         Dispatcher.UIThread.VerifyAccess();
         var failure = new InvalidOperationException("Direct surface detach failed.");
         var engine = new FakeEngine(() => true) { DirectDetachFailure = failDirectDetach ? failure : null };
-        var view = new VideoView { Engine = engine };
+        var view = new VideoView { PresentationMode = VideoPresentationMode.DirectSwapchain, Engine = engine };
         DirectSurfaceAttached(view) = true;
 
         Task drain = view.DetachEngineAsync();
@@ -184,11 +185,11 @@ public sealed class SharedCompositionHostTests
     {
         Dispatcher.UIThread.VerifyAccess();
         var engine = new FakeEngine(() => true);
-        var view = new VideoView { Engine = engine };
+        var view = new VideoView { PresentationMode = VideoPresentationMode.DirectSwapchain, Engine = engine };
         DirectSurfaceAttached(view) = true;
 
         view.AbandonForProcessExit();
-        ((DirectSwapchainHost)view.Children[0]).HandleDestroyed?.Invoke();
+        if (OperatingSystem.IsWindows()) ((DirectSwapchainHost)view.Children[0]).HandleDestroyed?.Invoke();
         Task drain = view.DetachEngineAsync();
 
         Assert.That(drain.IsCanceled, Is.True);
@@ -440,6 +441,31 @@ public sealed class SharedCompositionHostTests
         {
             FinishHost(host, first, second);
         }
+    }
+
+    /// <summary>
+    ///     <para>默认模式不创建原生宿主，强制回读和模拟丢失也不会隐式直出。</para>
+    ///     <para>No native host is created by default, on forced readback, or on simulated context loss.</para>
+    /// </summary>
+    [Test]
+    public void DefaultMode_DoesNotCreateNativeHost()
+    {
+        var view = new VideoView { Engine = new FakeEngine(() => true) };
+        Assert.That(view.PresentationMode, Is.EqualTo(VideoPresentationMode.SharedComposition));
+        Assert.That(view.Children, Is.Empty);
+        Assert.That(view.PresentationDiagnostics.Path, Is.EqualTo(VideoPresentationPath.None));
+        Assert.That(view.DirectSurfaceHwnd, Is.EqualTo(nint.Zero));
+
+        view.ForceCompatibility = true;
+        view.SimulateContextLoss();
+        Assert.That(view.LastPresentationError, Does.Contain("上下文"));
+        Assert.That(view.Children, Is.Empty);
+        view.PresentationMode = VideoPresentationMode.DirectSwapchain;
+        if (OperatingSystem.IsWindows()) Assert.That(view.Children.Single(), Is.TypeOf<DirectSwapchainHost>());
+        else Assert.That(view.Children, Is.Empty);
+        view.PresentationMode = VideoPresentationMode.SharedComposition;
+        Assert.That(view.Children, Is.Empty);
+        CompleteDrain(view.DetachEngineAsync());
     }
 
     private static SharedCompositionHost CreateHost()
