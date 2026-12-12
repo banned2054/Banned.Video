@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Banned.Video.Core.Models;
+using Banned.Video.Vulkan.Services;
 
 namespace Banned.Video.Vulkan.Utils;
 
@@ -49,6 +50,9 @@ internal static unsafe partial class D3D11TextureSharing
     private const uint GenericAll = 0x10000000;
 
     private const int DxgiErrorNotFound = unchecked((int)0x887A0002);
+    private const int DxgiErrorUnsupported = unchecked((int)0x887A0004);
+    private const int NoInterface = unchecked((int)0x80004002);
+    private const int NotImplemented = unchecked((int)0x80004001);
 
     // COM vtable 索引（0 基）：IUnknown 的 QueryInterface 0、Release 2；
     // ID3D11Device 的 CreateTexture2D 5（IUnknown 3 个 + CreateBuffer 3 + CreateTexture1D 4）；
@@ -64,6 +68,13 @@ internal static unsafe partial class D3D11TextureSharing
     private static readonly Guid IID_IDXGIResource1 = new("30961379-4609-4A41-998E-54FE567EE0C1");
 
     private static readonly bool s_available = ProbeAvailability();
+    private static readonly SharedTextureHandleCounter s_handles = new(CloseHandle);
+
+    /// <summary>
+    ///     <para>获取进程内共享纹理 NT 句柄的累计创建、成功关闭和失败次数。</para>
+    ///     <para>Gets process-wide creation, successful close and failure counts for shared-texture NT handles.</para>
+    /// </summary>
+    internal static (long Created, long Closed, long Failed) HandleCounts => s_handles.Snapshot;
 
     /// <summary>
     ///     <para>获取当前系统是否可加载 <c>d3d11.dll</c> 与 <c>dxgi.dll</c>；非 Windows 平台恒为 <see langword="false" />。</para>
@@ -107,9 +118,13 @@ internal static unsafe partial class D3D11TextureSharing
     ///     <para>宽高非正或像素格式未定义。</para>
     ///     <para>Width or height is non-positive, or the pixel format is undefined.</para>
     /// </exception>
+    /// <exception cref="NotSupportedException">
+    ///     <para>平台缺少共享能力或没有匹配 LUID 的适配器。</para>
+    ///     <para>The platform lacks sharing support or no adapter matches the requested LUID.</para>
+    /// </exception>
     /// <exception cref="InvalidOperationException">
-    ///     <para>当前系统不可用、没有匹配 LUID 的适配器，或任一 DXGI / D3D11 调用返回失败 HRESULT。</para>
-    ///     <para>The platform is unavailable, no adapter matches the LUID, or any DXGI / D3D11 call returns a failing HRESULT.</para>
+    ///     <para>DXGI 或 D3D11 调用发生其他错误。</para>
+    ///     <para>A DXGI or D3D11 call failed for another reason.</para>
     /// </exception>
     internal static nint CreateSharedTexture(
         ulong adapterLuid, int width, int height, SharedTexturePixelFormat format, out nint device, out nint texture)
@@ -124,7 +139,7 @@ internal static unsafe partial class D3D11TextureSharing
             _                                      => throw new ArgumentOutOfRangeException(nameof(format), format, "Undefined shared texture pixel format."),
         };
 
-        if (!IsAvailable) throw new InvalidOperationException("当前系统无法加载 d3d11.dll 或 dxgi.dll，不能创建共享纹理。");
+        if (!IsAvailable) throw new NotSupportedException("当前系统无法加载 d3d11.dll 或 dxgi.dll，不能创建共享纹理。");
 
         device = 0;
         texture = 0;
@@ -181,7 +196,9 @@ internal static unsafe partial class D3D11TextureSharing
 
             var createSharedHandle = (delegate* unmanaged[Stdcall]<nint, void*, uint, nint, nint*, int>)
                 VTableSlot(resource, Resource1CreateSharedHandle);
-            ThrowIfFailed(createSharedHandle(resource, null, GenericAll, 0, &handle), "导出 D3D11 共享纹理 NT 句柄");
+            int result = createSharedHandle(resource, null, GenericAll, 0, &handle);
+            s_handles.Created(handle);
+            ThrowIfFailed(result, "导出 D3D11 共享纹理 NT 句柄");
 
             succeeded = true;
         }
@@ -194,7 +211,7 @@ internal static unsafe partial class D3D11TextureSharing
 
             if (!succeeded)
             {
-                if (handle != 0) _ = CloseHandle(handle);
+                s_handles.Close(handle);
                 Release(textureLocal);
                 Release(deviceLocal);
             }
@@ -223,7 +240,7 @@ internal static unsafe partial class D3D11TextureSharing
     /// </param>
     internal static void DestroySharedTexture(nint device, nint texture, nint handle)
     {
-        if (handle != 0) _ = CloseHandle(handle);
+        s_handles.Close(handle);
         Release(texture);
         Release(device);
     }
@@ -261,7 +278,7 @@ internal static unsafe partial class D3D11TextureSharing
             Release(adapter);
         }
 
-        throw new InvalidOperationException($"未找到 LUID 0x{adapterLuid:X16} 对应的 DXGI 适配器，无法创建共享纹理。");
+        throw new NotSupportedException($"未找到 LUID 0x{adapterLuid:X16} 对应的 DXGI 适配器，无法创建共享纹理。");
     }
 
     private static ulong ReadLuid(in LuidParts luid) => ((ulong)(uint)luid.HighPart << 32) | luid.LowPart;
@@ -290,6 +307,8 @@ internal static unsafe partial class D3D11TextureSharing
     private static void ThrowIfFailed(int result, string operation)
     {
         if (result >= 0) return;
+        if (result is DxgiErrorUnsupported or NoInterface or NotImplemented)
+            throw new NotSupportedException($"{operation}不受支持，HRESULT 0x{result:X8}。");
 
         throw new InvalidOperationException($"{operation}失败，HRESULT 0x{result:X8}。");
     }
