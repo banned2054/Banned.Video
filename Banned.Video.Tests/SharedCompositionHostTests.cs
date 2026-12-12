@@ -868,6 +868,236 @@ public sealed class SharedCompositionHostTests
     }
 
     /// <summary>
+    ///     <para>连续缩放保留未完成的导入，在拖动中出帧并在停止后收敛到最新尺寸。</para>
+    ///     <para>Continuous resize preserves pending imports, delivers while dragging and converges to the final size.</para>
+    /// </summary>
+    [Test]
+    public void ResizeDuringImport_PublishesOnceThenConverges()
+    {
+        var engine = new FakeEngine(() => true) { NextToken = new SharedTextureFrameToken(42, 0) };
+        var view = new VideoView { Engine = engine };
+        var host = GetSharedHost(view);
+        var import = new TaskCompletionSource();
+        BeginImport(host, engine, InitialRequest, import.Task, Task.CompletedTask);
+        for (int i = 1; i <= 30; i++) SharedTick(view, engine, 640 + i, 360 + i);
+        Assert.That(host.IsAttached, Is.False);
+        Assert.That(host.Failure, Is.EqualTo(SharedCompositionFailureKind.NotReady));
+        Assert.That(engine.DetachCalls, Is.Zero);
+        Assert.That(host.FramesDelivered, Is.Zero);
+
+        import.SetResult();
+        for (int i = 31; i <= 60; i++) SharedTick(view, engine, 640 + i, 360 + i);
+        var published = view.PresentationDiagnostics;
+        Assert.That(published.Path, Is.EqualTo(VideoPresentationPath.GpuShared));
+        Assert.That((published.PixelWidth, published.PixelHeight), Is.EqualTo((640, 360)));
+        Assert.That(published.FramesDelivered, Is.EqualTo(30));
+        Assert.That(engine.SlotQueries, Is.EqualTo(1));
+        Assert.That(engine.DetachCalls, Is.Zero);
+
+        SharedTick(view, engine, 700, 420);
+        CompleteDrain(host.DrainAsync());
+        Assert.That(engine.DetachCalls, Is.EqualTo(1));
+        var latest = InitialRequest with { PixelWidth = 700, PixelHeight = 420 };
+        var resized = new TaskCompletionSource();
+        BeginImport(host, engine, latest, resized.Task, Task.CompletedTask);
+        resized.SetResult();
+        SharedTick(view, engine, 700, 420);
+        var final = view.PresentationDiagnostics;
+        Assert.That((final.PixelWidth, final.PixelHeight), Is.EqualTo((700, 420)));
+        Assert.That(final.Generation, Is.EqualTo(published.Generation + 1));
+        Assert.That(final.FramesDelivered, Is.EqualTo(31));
+        Assert.That(engine.AttachRequests, Is.EqualTo(new[] { InitialRequest, latest }));
+        Assert.That(engine.SlotQueries, Is.EqualTo(2));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>仅超出共享上限时降级，缩回原尺寸后排空回读并再次交付共享帧。</para>
+    ///     <para>Falls back only above the sharing limit, drains readback and delivers shared frames again after shrinking.</para>
+    /// </summary>
+    [Test]
+    public void ResizeAfterSizeRejection_ReturnsFromReadbackToSharing()
+    {
+        using var scope = AvaloniaLocator.EnterScope();
+        var factory = new ReadbackBitmapFactory();
+        AvaloniaLocator.CurrentMutable.Bind<IPlatformRenderInterface>().ToConstant(factory);
+        var engine = new SizeLimitedEngine { NextToken = new SharedTextureFrameToken(42, 0) };
+        var view = new VideoView { Engine = engine };
+        var host = GetSharedHost(view);
+        var interop = new ControlledInterop();
+        CachedInterop(host) = interop;
+        var small = InitialRequest with { PixelWidth = 3840 };
+        var large = InitialRequest with { PixelWidth = 5120 };
+        var first = new TaskCompletionSource();
+        BeginImport(host, engine, small, first.Task, Task.CompletedTask);
+        first.SetResult();
+        SharedTick(view, engine, 3840, 360);
+        Assert.That(view.PresentationDiagnostics.Path, Is.EqualTo(VideoPresentationPath.GpuShared));
+        SharedTick(view, engine, 5120, 360);
+        SharedTick(view, engine, 5120, 360);
+        CompleteDrain(host.DrainAsync());
+
+        // 无窗口环境从目标附着注入拒绝，复用实际回退缓存、回读和重挂流程。
+        Assert.That(host.TryAttachTarget(engine, large, UnexpectedImport), Is.False);
+        Assert.That(host.CanFallBack, Is.True);
+        Assert.That(host.RejectedTargetSize, Is.EqualTo(new PixelSize(5120, 360)));
+        FallbackReason(view) = host.LastError;
+        for (int tick = 0; tick < 12; tick++) SharedTick(view, engine, 5120, 360);
+        var readback = view.PresentationDiagnostics;
+        Assert.That(readback.Path, Is.EqualTo(VideoPresentationPath.CpuReadback));
+        Assert.That(readback.ReadbackBytes, Is.Positive);
+        Assert.That(readback.FallbackReason, Does.Contain("4096"));
+        Assert.That(factory.Bitmaps, Has.Count.EqualTo(1));
+
+        for (int tick = 0; tick < 8 && engine.ReadbackDetachCalls == 0; tick++) SharedTick(view, engine, 3840, 360);
+        Assert.That(engine.ReadbackDetachCalls, Is.EqualTo(1));
+        CompleteDrain(ReadbackDrain(view)!);
+        long bytes = view.PresentationDiagnostics.ReadbackBytes;
+        SharedTick(view, engine, 3840, 360);
+        Assert.That(view.PresentationDiagnostics.FallbackReason, Is.Null);
+        Assert.That(host.Failure, Is.EqualTo(SharedCompositionFailureKind.NotReady));
+        Assert.That(CachedInterop(host), Is.SameAs(interop));
+        Assert.That(factory.Bitmaps.Single().DisposeCalls, Is.Zero);
+
+        var next = new TaskCompletionSource();
+        BeginImport(host, engine, small, next.Task, Task.CompletedTask);
+        next.SetResult();
+        SharedTick(view, engine, 3840, 360);
+        var restored = view.PresentationDiagnostics;
+        Assert.That(restored.Path, Is.EqualTo(VideoPresentationPath.GpuShared));
+        Assert.That(restored.Generation, Is.EqualTo(readback.Generation + 1));
+        Assert.That(restored.ReadbackBytes, Is.EqualTo(bytes));
+        Assert.That(host.FramesDelivered, Is.EqualTo(3));
+        Assert.That(host.RejectedTargetSize, Is.Null);
+        Assert.That(engine.AttachRequests, Is.EqualTo(new[] { small, small }));
+        Assert.That(factory.Bitmaps.Single().DisposeCalls, Is.EqualTo(1));
+        Assert.That(view.Children, Is.Empty);
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>宿主缺少互操作时，尺寸变化仅重建回读目标，保留能力探测结果。</para>
+    ///     <para>When host interop is unavailable, resizing only rebuilds readback and preserves the capability decision.</para>
+    /// </summary>
+    [Test]
+    public void ResizeWithoutInterop_ReusesSoftwareFallback()
+    {
+        using var scope = AvaloniaLocator.EnterScope();
+        var factory = new ReadbackBitmapFactory();
+        AvaloniaLocator.CurrentMutable.Bind<IPlatformRenderInterface>().ToConstant(factory);
+        var engine = new SizeLimitedEngine();
+        var view = new VideoView { Engine = engine };
+        var host = GetSharedHost(view);
+        ApplyMissingInterop(host, InteropVersion(host), null, null, null);
+        Assert.That(host.Failure, Is.EqualTo(SharedCompositionFailureKind.InteropUnavailable));
+        Assert.That(host.RejectedTargetSize, Is.Null);
+        FallbackReason(view) = host.LastError;
+
+        for (int tick = 0; tick < 12; tick++) SharedTick(view, engine, 5120, 360);
+        for (int tick = 0; tick < 32; tick++) SharedTick(view, engine, 3840, 360);
+        Assert.That(view.PresentationDiagnostics.Path, Is.EqualTo(VideoPresentationPath.CpuReadback));
+        Assert.That(engine.LastDeliveredSize, Is.EqualTo(new PixelSize(3840, 360)));
+        Assert.That(engine.ReadbackDetachCalls, Is.EqualTo(1));
+        Assert.That(host.Failure, Is.EqualTo(SharedCompositionFailureKind.InteropUnavailable));
+        Assert.That(view.PresentationDiagnostics.FallbackReason, Is.SameAs(host.LastError));
+        Assert.That(engine.AttachRequests, Is.Empty);
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>回读等待四拍、布局每两拍变化。旧帧保留到替换帧可用，停止拖动后按最新尺寸出图。</para>
+    ///     <para>Readback waits four ticks while layout changes every two. The old frame survives until replacement and the latest size wins.</para>
+    /// </summary>
+    [Test]
+    public void SlowReadback_DeliversDuringResizeAndReplacesOnlyOnSuccess()
+    {
+        using var scope = AvaloniaLocator.EnterScope();
+        var factory = new ReadbackBitmapFactory();
+        AvaloniaLocator.CurrentMutable.Bind<IPlatformRenderInterface>().ToConstant(factory);
+        var engine = new SlowReadbackEngine();
+        var view = new VideoView { Engine = engine, ForceCompatibility = true };
+        ReadbackBitmapFactory.TrackedBitmap? displayed = null;
+        long delivered = 0;
+        for (int tick = 0; tick < 60; tick++)
+        {
+            SharedTick(view, engine, 640 + tick / 2, 360);
+            Assert.That(view.LastPresentationError, Is.Null);
+            long frames = view.PresentationDiagnostics.FramesDelivered;
+            if (frames != delivered)
+            {
+                Assert.That(frames, Is.EqualTo(delivered + 1));
+                if (displayed is not null && displayed != factory.Bitmaps[^1])
+                    Assert.That(displayed.DisposeCalls, Is.EqualTo(1));
+                displayed = factory.Bitmaps[^1];
+                delivered = frames;
+            }
+            if (tick < 5) continue;
+
+            Assert.That(view.Children, Has.Count.EqualTo(1));
+            Assert.That(displayed, Is.Not.Null);
+            Assert.That(displayed!.DisposeCalls, Is.Zero);
+        }
+
+        Assert.That(delivered, Is.GreaterThanOrEqualTo(9));
+        Assert.That(engine.ReadbackDetachCalls, Is.GreaterThan(1));
+        Assert.That(factory.Bitmaps.Count, Is.LessThanOrEqualTo(delivered + 1));
+        for (int i = 0; i < 15; i++) SharedTick(view, engine, 720, 400);
+        var final = view.PresentationDiagnostics;
+        Assert.That((final.PixelWidth, final.PixelHeight), Is.EqualTo((720, 400)));
+        Assert.That(final.FramesDelivered, Is.GreaterThan(delivered));
+        Assert.That(engine.LastDeliveredSize, Is.EqualTo(new PixelSize(720, 400)));
+        Assert.That(final.ReadbackBytes, Is.EqualTo(engine.DeliveredBytes));
+        CompleteDrain(view.DetachEngineAsync());
+        Assert.That(view.Children, Is.Empty);
+        Assert.That(factory.Bitmaps.Select(bitmap => bitmap.DisposeCalls), Is.All.EqualTo(1));
+    }
+
+    /// <summary>
+    ///     <para>尺寸重建中途解绑或重挂失败时，保留的旧位图和未交付的位图都须释放。</para>
+    ///     <para>Unbinding during resize or failing to reattach releases both retained and unpublished bitmaps.</para>
+    /// </summary>
+    [TestCase(true, false)]
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    public void SlowReadback_InterruptedResizeReleasesAllBitmaps(bool duringDrain, bool failAttach)
+    {
+        using var scope = AvaloniaLocator.EnterScope();
+        var factory = new ReadbackBitmapFactory();
+        AvaloniaLocator.CurrentMutable.Bind<IPlatformRenderInterface>().ToConstant(factory);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new SlowReadbackEngine { ReadbackDetach = gate.Task };
+        var view = new VideoView { Engine = engine, ForceCompatibility = true };
+        SharedTick(view, engine, 640, 360);
+        for (int i = 0; i < 5; i++) SharedTick(view, engine, 720, 400);
+        Assert.That(engine.ReadbackDetachCalls, Is.EqualTo(1));
+        Assert.That(view.Children, Has.Count.EqualTo(1));
+        Assert.That(factory.Bitmaps.Single().DisposeCalls, Is.Zero);
+
+        if (!duringDrain)
+        {
+            gate.SetResult();
+            CompleteDrain(ReadbackDrain(view)!);
+            engine.FailAttach = failAttach;
+            SharedTick(view, engine, 740, 410);
+            Assert.That(factory.Bitmaps, Has.Count.EqualTo(failAttach ? 1 : 2));
+            if (failAttach)
+            {
+                Assert.That(view.Children, Is.Empty);
+                Assert.That(view.LastPresentationError, Does.Contain("Attach failed"));
+            }
+            else Assert.That(factory.Bitmaps[0].DisposeCalls, Is.Zero);
+        }
+
+        Task drain = view.DetachEngineAsync();
+        Assert.That(view.Children, Is.Empty);
+        Assert.That(factory.Bitmaps.Select(bitmap => bitmap.DisposeCalls), Is.All.EqualTo(1));
+        Assert.That(drain.IsCompleted, Is.EqualTo(!duringDrain));
+        gate.TrySetResult();
+        CompleteDrain(drain);
+        Assert.That(engine.ReadbackDetachCalls, Is.EqualTo(duringDrain || failAttach ? 1 : 2));
+    }
+
+    /// <summary>
     ///     <para>用可控的导入和消费任务驱动共享目标，保留真实槽位归还流程。</para>
     ///     <para>Drives a shared target with controlled imports and updates while retaining the real slot return path.</para>
     /// </summary>
@@ -1079,6 +1309,95 @@ public sealed class SharedCompositionHostTests
         Assert.That(replacement.Returns, Is.Empty);
         Assert.That(host.FramesDelivered, Is.EqualTo(cancel ? 0 : 1));
         CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>自动回读期间互操作对象丢失，排空后在同一控件上重新协商共享。</para>
+    ///     <para>When interop is lost during automatic readback, the same control renegotiates sharing after draining.</para>
+    /// </summary>
+    [Test]
+    public void LostInterop_InvalidatesAutomaticFallbackAndAllowsSharing()
+    {
+        var engine = new FakeEngine(() => true) { NextToken = new SharedTextureFrameToken(42, 0) };
+        var view = new VideoView { Engine = engine };
+        var host = GetSharedHost(view);
+        var old = new ControlledInterop();
+        CachedInterop(host) = old;
+        const CompositionGpuImportedImageSynchronizationCapabilities mutex = CompositionGpuImportedImageSynchronizationCapabilities.KeyedMutex;
+        Assert.That(host.TryNegotiate(engine, true, mutex, old.DeviceLuid, out _), Is.False);
+        Assert.That(host.Failure, Is.EqualTo(SharedCompositionFailureKind.AdapterMismatch));
+        Assert.That(host.IsFallbackCurrent, Is.True);
+
+        // 无窗口环境只注入回读归属，实际位图交付由沙盒验证。
+        FallbackReason(view) = host.LastError;
+        ReadbackOwner(view) = engine;
+        old.IsLost = true;
+        Assert.That(host.IsFallbackCurrent, Is.False);
+        SharedTick(view, engine, 640, 360);
+        Assert.That(engine.ReadbackDetachCalls, Is.EqualTo(1));
+        Assert.That(ReadbackOwner(view), Is.Null);
+        Assert.That(view.LastPresentationError, Does.Contain("上下文"));
+        Assert.That(view.PresentationDiagnostics.FallbackReason, Is.Null);
+        Assert.That(CachedInterop(host), Is.Null);
+
+        var current = new ControlledInterop { DeviceLuid = BitConverter.GetBytes(7UL) };
+        CachedInterop(host) = current;
+        Assert.That(host.TryNegotiate(engine, true, mutex, current.DeviceLuid, out var adapter), Is.True);
+        var import = new TaskCompletionSource();
+        BeginImport(host, engine, InitialRequest with { PreferredAdapter = adapter }, import.Task, Task.CompletedTask);
+        import.SetResult();
+        for (int i = 0; i <= 60; i++) SharedTick(view, engine, 640, 360);
+        Assert.That(view.PresentationDiagnostics.Path, Is.EqualTo(VideoPresentationPath.GpuShared));
+        Assert.That(host.FramesDelivered, Is.EqualTo(1));
+        Assert.That(view.LastPresentationError, Is.Null);
+        Assert.That(engine.ReadbackDetachCalls, Is.EqualTo(1));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>排空回读时只向旧引擎发起一次分离，取消或失败时阻止目标重用。</para>
+    ///     <para>Draining readback detaches the old engine once. Cancellation and failure block reuse.</para>
+    /// </summary>
+    [TestCase(TaskStatus.RanToCompletion)]
+    [TestCase(TaskStatus.Canceled)]
+    [TestCase(TaskStatus.Faulted)]
+    public void ReadbackDrain_PreservesIdentityAndOwnership(TaskStatus outcome)
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var original = new FakeEngine(() => true) { ReadbackDetach = gate.Task };
+        var replacement = new FakeEngine(() => true);
+        var view = new VideoView { Engine = original };
+        ReadbackOwner(view) = original;
+
+        Task drain = view.DetachEngineAsync();
+        Assert.That(drain.IsCompleted, Is.False);
+        Assert.That(view.DetachEngineAsync(), Is.SameAs(drain));
+        view.Engine = replacement;
+        Assert.That(view.DetachEngineAsync(), Is.SameAs(drain));
+        Assert.That(ReadbackOwner(view), Is.SameAs(original));
+        Assert.That(original.ReadbackDetachCalls, Is.EqualTo(1));
+        Assert.That(original.DetachCalls, Is.Zero);
+        Assert.That(replacement.ReadbackDetachCalls, Is.Zero);
+
+        if (outcome == TaskStatus.Faulted) gate.SetException(new InvalidOperationException("GPU completion unknown"));
+        else if (outcome == TaskStatus.Canceled) gate.SetCanceled();
+        else gate.SetResult();
+
+        PumpUntilCompleted(drain);
+        Assert.That(drain.Status, Is.EqualTo(outcome));
+        Assert.That(view.DetachEngineAsync(), Is.SameAs(drain));
+        if (outcome == TaskStatus.RanToCompletion)
+        {
+            Assert.That(ReadbackOwner(view), Is.Null);
+            Assert.That(view.LastPresentationError, Is.Null);
+            return;
+        }
+
+        view.PresentationMode = VideoPresentationMode.DirectSwapchain;
+        Assert.That(view.Children, Is.Empty);
+        Assert.That(view.LastPresentationError, Is.Not.Null.And.Not.Empty);
+        Assert.That(ReadbackOwner(view), Is.SameAs(original));
+        Assert.That(view.BeginShutdownDrain(), Is.SameAs(drain));
     }
 
     private static SharedCompositionHost CreateHost()
@@ -1338,6 +1657,85 @@ public sealed class SharedCompositionHostTests
     ///     <para>Uses the built-in backend contract for explicit rejection and presentation counts.</para>
     /// </summary>
     private sealed class MeasuredDirectEngine : DirectEngine, IDirectFrameSubmission;
+
+    /// <summary>
+    ///     <para>单槽回读模拟引擎，提交后前四次轮询均未完成。</para>
+    ///     <para>Simulates a single readback slot that is not ready for the first four polls after submission.</para>
+    /// </summary>
+    private class SlowReadbackEngine() : FakeEngine(() => true), IReadbackRenderEngine
+    {
+        private PixelSize _size;
+        private int _polls;
+
+        /// <summary>
+        ///     <para>设置下一次附着是否失败。</para>
+        ///     <para>Sets whether the next attachment fails.</para>
+        /// </summary>
+        internal bool FailAttach { get; set; }
+
+        /// <summary>
+        ///     <para>最近一次已交付的物理尺寸。</para>
+        ///     <para>Physical size of the most recently delivered frame.</para>
+        /// </summary>
+        internal PixelSize LastDeliveredSize { get; private set; }
+
+        /// <summary>
+        ///     <para>实际交付的像素字节数。</para>
+        ///     <para>Number of delivered pixel bytes.</para>
+        /// </summary>
+        internal long DeliveredBytes { get; private set; }
+
+        /// <inheritdoc />
+        bool IReadbackRenderEngine.IsReadbackTargetAttached => false;
+
+        /// <inheritdoc />
+        void IReadbackRenderEngine.AttachReadbackTarget(int pixelWidth, int pixelHeight)
+        {
+            if (FailAttach) throw new InvalidOperationException("Attach failed");
+            if (pixelWidth > 8192) throw new NotSupportedException("Readback width exceeds 8192");
+            _size = new PixelSize(pixelWidth, pixelHeight);
+            _polls = 0;
+        }
+
+        /// <inheritdoc />
+        bool IReadbackRenderEngine.RenderReadbackFrame()
+        {
+            if (_polls != 0) return false;
+            _polls = 5;
+            return true;
+        }
+
+        /// <inheritdoc />
+        bool IReadbackRenderEngine.TryCopyReadbackFrame(nint destination, int rowBytes)
+        {
+            if (_polls == 0 || --_polls != 0) return false;
+            Assert.That(rowBytes, Is.EqualTo(_size.Width * 4 + 16));
+            LastDeliveredSize = _size;
+            DeliveredBytes += (long)_size.Width * _size.Height * 4;
+            return true;
+        }
+    }
+
+    /// <summary>
+    ///     <para>模拟共享纹理宽度上限低于回读目标的后端。</para>
+    ///     <para>Simulates a backend with a lower width limit for shared textures than for readback.</para>
+    /// </summary>
+    private sealed class SizeLimitedEngine : SlowReadbackEngine, ISharedTextureProbe
+    {
+        /// <inheritdoc />
+        bool ISharedTextureProbe.ProbeSharedTexture(SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind, out string? error)
+        {
+            error = null;
+            return ((ISharedTextureRenderEngine)this).IsSharedTextureSupported(handleKind, syncKind);
+        }
+
+        /// <inheritdoc />
+        public override void AttachSharedTarget(SharedTextureTargetRequest request)
+        {
+            if (request.PixelWidth > 4096) throw new SharedTextureSizeUnsupportedException("Shared width exceeds 4096");
+            base.AttachSharedTarget(request);
+        }
+    }
 
     /// <summary>
     ///     <para>模拟同时支持共享和内部回读契约的引擎。</para>
