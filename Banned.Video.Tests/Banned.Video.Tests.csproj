@@ -25,10 +25,13 @@
 	<ItemGroup>
 		<ProjectReference Include="..\Banned.Video.Avalonia\Banned.Video.Avalonia.csproj" />
 		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
+		<ProjectReference Include="..\Banned.Video.FFmpeg\Banned.Video.FFmpeg.csproj" />
 		<ProjectReference Include="..\Banned.Video.Vulkan\Banned.Video.Vulkan.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>
+		<!-- 直接测试宿主的纯逻辑，不把独立消费者引入解决方案的项目依赖。 -->
+		<Compile Include="..\Banned.Video.Consumer\Utils\MediaSample.cs" Link="Consumer\MediaSample.cs" />
 		<Compile Include="..\Banned.Video.Sandbox\Utils\HookArguments.cs" Link="Sandbox\HookArguments.cs" />
 		<Using Include="NUnit.Framework" />
 	</ItemGroup>
