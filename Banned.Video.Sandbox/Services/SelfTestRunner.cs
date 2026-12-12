@@ -67,67 +67,6 @@ internal sealed partial class SelfTestRunner
 
     private static readonly TimeSpan TickInterval = TimeSpan.FromMilliseconds(20);
 
-    // HDR 基准调优取值：BT.2390 开启、强制 Peak=10000 nits、Target=203 nits、sRGB 输出。
-    private static readonly SandboxHdrOptions HdrBaselineOptions = new(10000f, 203f, TransferFunction.Srgb, ToneMappingEnabled: true, OverridePeakNits: true);
-
-    // 关闭 BT.2390 滚降的调优取值：其余项与基准相同，关闭后按目标峰值归一化并直接裁切。
-    private static readonly SandboxHdrOptions ToneMappingOffOptions = HdrBaselineOptions with { ToneMappingEnabled = false };
-
-    // 同色域裁切场景的目标峰值取 507.5 nits（= 1000 × 203 ÷ 400），等比复现评审样例“1000 nits 色块 ÷ 507.5 nits 目标 = 400 ÷ 203”：
-    // 底区 1000 nits 色块归一化后为 1.9704，红色块亮度约 0.419，修复前路径在红、品红、蓝三块上都与字面量期望拉开明显差距。
-    private const float SameGamutClipTargetNits = 507.5f;
-
-    // 同色域裁切场景的调优取值：在关闭滚降的基础上改用 507.5 nits 目标峰值，其余项不变。
-    private static readonly SandboxHdrOptions SameGamutClipOptions = ToneMappingOffOptions with { TargetNits = SameGamutClipTargetNits };
-
-    // 同色域裁切场景的帧侧预期：PQ 阶梯图仍按 BT.2020 矩阵编码，描述符原色却声明为 BT.709（与目标原色相同），
-    // 使色调映射阶段走同色域路径；调优取值只把目标峰值换成 507.5 nits，关闭滚降这一点与 ToneMappingOffOptions 一致。
-    private static readonly HdrFrameExpectation SameGamutClipFrame =
-        CreatePqFrameExpectation(PixelFormat.Yuv420P10Le) with { ColorPrimaries = ColorPrimaries.Bt709 };
-
-    // 同色域裁切场景底区色块的独立字面量期望（8-bit RGB），不经任何参考实现推导：
-    // 各激活通道 1000 nits 按目标峰值 507.5 nits 归一化后为 1.9704，超出 [0, 1] 被逐通道硬裁切为 1；未激活通道保持 0。
-    private static readonly Vector3[] SameGamutClipLiteralPatches =
-    [
-        new(255f, 255f, 255f),   // white
-        new(255f, 255f, 0f),     // yellow
-        new(0f, 255f, 255f),     // cyan
-        new(0f, 255f, 0f),       // green
-        new(255f, 0f, 255f),     // magenta
-        new(255f, 0f, 0f),       // red
-        new(0f, 0f, 255f),       // blue
-    ];
-
-    // 同色域裁切场景的旧路径（归一化后误走保亮度去饱和）预测值（8-bit RGB），与字面量表一样独立于参考实现：
-    // 品红、红、蓝三块按 BT.709 亮度压回 [0, 1]、未激活通道被抬离 0，因此可分辨；白、黄、青、绿仍逐通道为 0/255。
-    private static readonly Vector3[] SameGamutClipDesaturationPredictions =
-    [
-        new(255f, 255f, 255f),   // white
-        new(255f, 255f, 0f),     // yellow
-        new(0f, 255f, 255f),     // cyan
-        new(0f, 255f, 0f),       // green
-        new(255f, 167f, 255f),   // magenta
-        new(255f, 140f, 140f),   // red
-        new(78f, 78f, 255f),     // blue
-    ];
-
-    // 上述预测中与字面量可分辨的色块数：恰好为品红、红、蓝三块。
-    private const int SameGamutClipDesaturationPredictionCount = 3;
-
-    // PQ 阶梯图的帧侧预期（供基准参考值显式传入）：像素格式不影响 CPU 参考值，固定取三平面 10-bit。
-    private static readonly HdrFrameExpectation PqStepChartFrame = CreatePqFrameExpectation(PixelFormat.Yuv420P10Le);
-
-    // 场景守卫逐字段断言的全部字段名；纯逻辑自检按它逐项注入漂移，确认没有漏掉任何字段。
-    private static readonly string[] HdrGuardedFieldNames =
-    [
-        "width", "height", "pixelFormat", "colorMatrix", "colorPrimaries", "transfer", "range",
-        "maxContentLightLevel", "masteringDisplayMaxLuminance",
-        "peakNits", "targetNits", "targetTransfer", "toneMappingEnabled", "overrideContentPeakNits",
-    ];
-
-    // 底区色块顺序与 SyntheticTestBench.HdrColorPatchCount 一致。
-    private static readonly string[] HdrColorPatchNames = ["white", "yellow", "cyan", "green", "magenta", "red", "blue"];
-
     private readonly MainWindow _window;
     private readonly string _reportPath;
     private readonly string? _screenSelector;
@@ -696,47 +635,47 @@ internal sealed partial class SelfTestRunner
         HdrScene p010Scene = pqScene with { Frame = CreatePqFrameExpectation(PixelFormat.P010) };
         HdrScene hlgScene  = new("SelfCheck_Hlg", [], SandboxPattern.HlgTestChart, CreateHlgFrameExpectation(PixelFormat.Yuv420P10Le), new SandboxHdrOptions(1000f, 203f, TransferFunction.Srgb, ToneMappingEnabled: true, OverridePeakNits: false));
 
-        VideoFrameDescriptor pqFrame   = pqScene.Frame.ToDescriptor();
-        VideoFrameDescriptor p010Frame = p010Scene.Frame.ToDescriptor();
+        VideoFrameDescriptor pqFrame   = pqScene.Frame;
+        VideoFrameDescriptor p010Frame = p010Scene.Frame;
         VideoRenderOptions   pqOptions = BuildHdrRenderOptions(pqScene.Options);
 
         // 正例：活状态与场景常量完全一致。
-        HdrSceneGuardResult exactMatch = EvaluateHdrSceneGuard(pqFrame, pqOptions, "R16_UNORM", 500, 519, true, pqScene);
+        SceneGuardResult exactMatch = EvaluateHdrSceneGuard(pqFrame, pqOptions, "R16_UNORM", 500, 519, true, pqScene);
         RecordResult("SelfCheck_HdrStateGuard_ExactMatchAccepted", exactMatch.MaySample, $"maySample={exactMatch.MaySample}, mismatchedFields={exactMatch.MismatchCount}");
 
         // 负例：HLG 图案的活描述符被误标为 sRGB 传输函数。
-        VideoFrameDescriptor hlgLabeledSrgbFrame = hlgScene.Frame.ToDescriptor() with { TransferFunction = TransferFunction.Srgb };
-        HdrSceneGuardResult  hlgLabeledSrgb      = EvaluateHdrSceneGuard(hlgLabeledSrgbFrame, BuildHdrRenderOptions(hlgScene.Options), "R16_UNORM", 500, 519, true, hlgScene);
+        VideoFrameDescriptor hlgLabeledSrgbFrame = hlgScene.Frame with { TransferFunction = TransferFunction.Srgb };
+        SceneGuardResult  hlgLabeledSrgb      = EvaluateHdrSceneGuard(hlgLabeledSrgbFrame, BuildHdrRenderOptions(hlgScene.Options), "R16_UNORM", 500, 519, true, hlgScene);
         bool                 hlgRejected         = !hlgLabeledSrgb.MaySample && hlgLabeledSrgb.Differences.Contains("transfer: expected=Hlg actual=Srgb", StringComparison.Ordinal);
         RecordResult("SelfCheck_HdrStateGuard_HlgLabeledSrgbRejected", hlgRejected, $"maySample={hlgLabeledSrgb.MaySample}, differences=[{hlgLabeledSrgb.Differences}]");
 
         // 负例：切到 P010 场景后，活描述符仍是上一场景的 YUV420P10LE 帧。
-        HdrSceneGuardResult staleFrame    = EvaluateHdrSceneGuard(pqFrame, pqOptions, "R16_UNORM", 500, 519, true, p010Scene);
+        SceneGuardResult staleFrame    = EvaluateHdrSceneGuard(pqFrame, pqOptions, "R16_UNORM", 500, 519, true, p010Scene);
         bool                staleRejected = !staleFrame.MaySample && staleFrame.Differences.Contains("pixelFormat: expected=P010 actual=Yuv420P10Le", StringComparison.Ordinal);
         RecordResult("SelfCheck_HdrSceneGuard_StaleYuv420P10LeNotSampled", staleRejected, $"maySample={staleFrame.MaySample}, differences=[{staleFrame.Differences}]");
 
         // 负例：活描述符已是 P010，但切换后引擎只呈交了 2 帧，在途帧槽尚未各完成一次呈现。
-        HdrSceneGuardResult notPresented         = EvaluateHdrSceneGuard(p010Frame, pqOptions, "R16_UNORM", 500, 502, true, p010Scene);
+        SceneGuardResult notPresented         = EvaluateHdrSceneGuard(p010Frame, pqOptions, "R16_UNORM", 500, 502, true, p010Scene);
         bool                notPresentedRejected = !notPresented.MaySample && notPresented.MismatchCount == 0 && notPresented.EngineHoldsSceneFrame && !notPresented.PresentedSinceSwitch;
         RecordResult("SelfCheck_HdrSceneGuard_P010WithoutPresentedFramesNotSampled", notPresentedRejected, $"maySample={notPresented.MaySample}, presentedDelta={notPresented.PresentedDelta} (need >= {MinPresentedFramesAfterSwitch}), presentedSinceSwitch={notPresented.PresentedSinceSwitch}, skipReason={notPresented.SkipReason}");
 
         // 负例：活描述符已是 P010 且呈交帧数充足，但引擎上传路径表明它仍持有 8-bit 帧。
-        HdrSceneGuardResult engine8Bit         = EvaluateHdrSceneGuard(p010Frame, pqOptions, "R8_UNORM", 500, 503, true, p010Scene);
+        SceneGuardResult engine8Bit         = EvaluateHdrSceneGuard(p010Frame, pqOptions, "R8_UNORM", 500, 503, true, p010Scene);
         bool                engine8BitRejected = !engine8Bit.MaySample && engine8Bit.MismatchCount == 0 && engine8Bit.PresentedSinceSwitch && !engine8Bit.EngineHoldsSceneFrame;
         RecordResult("SelfCheck_HdrSceneGuard_EngineHoldsOtherBitDepthNotSampled", engine8BitRejected, $"maySample={engine8Bit.MaySample}, engineHoldsSceneFrame={engine8Bit.EngineHoldsSceneFrame}, skipReason={engine8Bit.SkipReason}");
 
         // 负例：切换后已呈现帧计数倒退，呈现证据不成立，且跳过原因指明计数倒退而非帧数不足。
-        HdrSceneGuardResult backwards         = EvaluateHdrSceneGuard(p010Frame, pqOptions, "R16_UNORM", 500, 499, true, p010Scene);
+        SceneGuardResult backwards         = EvaluateHdrSceneGuard(p010Frame, pqOptions, "R16_UNORM", 500, 499, true, p010Scene);
         bool                backwardsRejected = !backwards.MaySample && backwards.MismatchCount == 0 && backwards.PresentedDelta == -1 &&
                                                 backwards.SkipReason.Contains("went backwards", StringComparison.Ordinal);
         RecordResult("SelfCheck_HdrSceneGuard_BackwardsCounterNotSampled", backwardsRejected, $"maySample={backwards.MaySample}, presentedDelta={backwards.PresentedDelta}, skipReason={backwards.SkipReason}");
 
         // 正例：稳态场景不要求呈现证据，计数与切换时刻相同也允许采样，但状态仍须逐字段一致。
-        HdrSceneGuardResult noPresentation = EvaluateHdrSceneGuard(pqFrame, pqOptions, "R16_UNORM", 500, 500, false, pqScene);
+        SceneGuardResult noPresentation = EvaluateHdrSceneGuard(pqFrame, pqOptions, "R16_UNORM", 500, 500, false, pqScene);
         RecordResult("SelfCheck_HdrSceneGuard_PresentationNotRequiredMaySample", noPresentation.MaySample, $"maySample={noPresentation.MaySample}, presentedDelta={noPresentation.PresentedDelta}, mismatchedFields={noPresentation.MismatchCount}");
 
         // 正例：P010 帧、切换后已呈交 3 帧、引擎走 10-bit 原生上传路径。
-        HdrSceneGuardResult p010Presented = EvaluateHdrSceneGuard(p010Frame, pqOptions, "R16_UNORM", 500, 503, true, p010Scene);
+        SceneGuardResult p010Presented = EvaluateHdrSceneGuard(p010Frame, pqOptions, "R16_UNORM", 500, 503, true, p010Scene);
         RecordResult("SelfCheck_HdrSceneGuard_P010PresentedMaySample", p010Presented.MaySample, $"maySample={p010Presented.MaySample}, mismatchedFields={p010Presented.MismatchCount}");
 
         VerifyEveryGuardedFieldDetectsDrift(pqFrame, pqOptions, pqScene);
@@ -828,7 +767,7 @@ internal sealed partial class SelfTestRunner
         StringBuilder undetected = new();
         for (int i = 0; i < drifted.Length && i < HdrGuardedFieldNames.Length; i++)
         {
-            HdrSceneGuardResult drift    = EvaluateHdrSceneGuard(drifted[i].Frame, drifted[i].Options, "R16_UNORM", 500, 519, true, scene);
+            SceneGuardResult drift    = EvaluateHdrSceneGuard(drifted[i].Frame, drifted[i].Options, "R16_UNORM", 500, 519, true, scene);
             bool                detected = drift.MismatchCount == 1 && drift.Differences.StartsWith(HdrGuardedFieldNames[i] + ":", StringComparison.Ordinal);
             if (detected) continue;
 
@@ -929,110 +868,6 @@ internal sealed partial class SelfTestRunner
         scaling == 1.0
             ? Math.Ceiling(logical)
             : Math.Ceiling(Math.Round(logical, 8, MidpointRounding.ToZero) * scaling) / scaling;
-
-    // HDR 验收的场景守卫：采样之前先以活的帧描述符与引擎渲染选项对照场景常量逐字段断言，并确认切换后的呈现证据。
-    // 期望值一律由场景常量经 Core 的 CPU 参考管线生成，再辅以不依赖参考实现的方向性与绝对上界断言。
-
-    // PQ 阶梯场景预期的帧侧状态：1280×720、BT.2020 矩阵与原色、PQ 传输函数、Limited 范围，MaxCLL 与母版峰值均为 10000 nits。
-    private static HdrFrameExpectation CreatePqFrameExpectation(PixelFormat format) =>
-        new(HdrChartWidth, HdrChartHeight, format, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited,
-            MaxContentLightLevel: 10000f, MasteringDisplayMaxLuminance: 10000f);
-
-    // HLG 测试图场景预期的帧侧状态：1280×720、BT.2020 矩阵与原色、HLG 传输函数、Limited 范围，不带 HDR 静态元数据。
-    private static HdrFrameExpectation CreateHlgFrameExpectation(PixelFormat format) =>
-        new(HdrChartWidth, HdrChartHeight, format, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Hlg, ColorRange.Limited,
-            MaxContentLightLevel: 0f, MasteringDisplayMaxLuminance: 0f);
-
-    // 读取活对象（MainWindow 当前描述符、引擎 RenderOptions 与上传路径诊断、引擎已呈现帧计数）做场景守卫判定并记录独立检查项；
-    // 未通过时该场景的全部检查项按失败记录且不采样，返回 false。
-    private bool VerifyHdrStateGuard(HdrScene scene, bool requirePresentation)
-    {
-        long presentedAtSwitch = _presentedFramesAtSceneSwitch;
-        long presentedNow      = _window.Engine.PresentedFrameCount;
-        HdrSceneGuardResult result = EvaluateHdrSceneGuard(
-            _window.LastSubmittedDescriptor,
-            _window.Engine.RenderOptions,
-            _window.Engine.Diagnostics.ActiveUploadPath,
-            presentedAtSwitch,
-            presentedNow,
-            requirePresentation,
-            scene);
-
-        string presentation = requirePresentation
-            ? $"presentedAtSwitch={presentedAtSwitch}, presentedNow={presentedNow} (need >= {MinPresentedFramesAfterSwitch} since the switch)"
-            : $"presentedAtSwitch={presentedAtSwitch}, presentedNow={presentedNow} (not required)";
-        RecordResult(
-            scene.StepName + "_StateGuard",
-            result.MaySample,
-            string.Format(
-                CultureInfo.InvariantCulture,
-                "mismatchedFields={0}{1}, {2}, presentedSinceSwitch={3}, engineHoldsSceneFrame={4}, uploadPath=\"{5}\"",
-                result.MismatchCount,
-                result.MismatchCount == 0 ? string.Empty : " [" + result.Differences + "]",
-                presentation,
-                result.PresentedSinceSwitch,
-                result.EngineHoldsSceneFrame,
-                result.UploadPath));
-
-        if (result.MaySample) return true;
-
-        RecordSceneSkipped(scene, result.SkipReason);
-        return false;
-    }
-
-    // 场景守卫判定（纯函数）：逐字段比较活状态与场景常量，判定切换后的呈现证据，并核对引擎上传路径与场景位深是否自洽。
-    private static HdrSceneGuardResult EvaluateHdrSceneGuard(
-        VideoFrameDescriptor liveFrame, VideoRenderOptions liveOptions, string uploadPath,
-        long presentedAtSwitch, long presentedNow, bool requirePresentation, HdrScene scene)
-    {
-        StringBuilder differences = new();
-        int           mismatchCount = CompareHdrSceneState(liveFrame, liveOptions, scene, differences);
-
-        return new HdrSceneGuardResult(
-            mismatchCount,
-            differences.ToString(),
-            presentedNow - presentedAtSwitch,
-            !requirePresentation || HasPresentedSinceSwitch(presentedAtSwitch, presentedNow, MinPresentedFramesAfterSwitch),
-            MatchesUploadPath(uploadPath, scene.Frame.PixelFormat),
-            uploadPath);
-    }
-
-    // 逐字段比较活渲染状态与场景预期；不一致的字段按“字段: expected=预期 actual=实际”追加到 differences，返回不一致的字段数。
-    // 只取参与渲染语义的 HDR 元数据（MaxCLL 与母版峰值决定有效源峰值），字段名与 HdrGuardedFieldNames 一一对应。
-    private static int CompareHdrSceneState(VideoFrameDescriptor liveFrame, VideoRenderOptions liveOptions, HdrScene scene, StringBuilder differences)
-    {
-        HdrFrameExpectation expected     = scene.Frame;
-        int                mismatchCount = 0;
-
-        void Report(string field, object expectedValue, object actualValue)
-        {
-            if (mismatchCount++ > 0) differences.Append("; ");
-            differences.Append(field)
-                       .Append(": expected=").Append(Convert.ToString(expectedValue, CultureInfo.InvariantCulture))
-                       .Append(" actual=").Append(Convert.ToString(actualValue, CultureInfo.InvariantCulture));
-        }
-
-        if (liveFrame.Width != expected.Width) Report("width", expected.Width, liveFrame.Width);
-        if (liveFrame.Height != expected.Height) Report("height", expected.Height, liveFrame.Height);
-        if (liveFrame.PixelFormat != expected.PixelFormat) Report("pixelFormat", expected.PixelFormat, liveFrame.PixelFormat);
-        if (liveFrame.ColorMatrix != expected.ColorMatrix) Report("colorMatrix", expected.ColorMatrix, liveFrame.ColorMatrix);
-        if (liveFrame.ColorPrimaries != expected.ColorPrimaries) Report("colorPrimaries", expected.ColorPrimaries, liveFrame.ColorPrimaries);
-        if (liveFrame.TransferFunction != expected.TransferFunction) Report("transfer", expected.TransferFunction, liveFrame.TransferFunction);
-        if (liveFrame.ColorRange != expected.ColorRange) Report("range", expected.ColorRange, liveFrame.ColorRange);
-        if (liveFrame.HdrMetadata.MaxContentLightLevel != expected.MaxContentLightLevel)
-            Report("maxContentLightLevel", expected.MaxContentLightLevel, liveFrame.HdrMetadata.MaxContentLightLevel);
-        if (liveFrame.HdrMetadata.MasteringDisplayMaxLuminance != expected.MasteringDisplayMaxLuminance)
-            Report("masteringDisplayMaxLuminance", expected.MasteringDisplayMaxLuminance, liveFrame.HdrMetadata.MasteringDisplayMaxLuminance);
-
-        SandboxHdrOptions options = scene.Options;
-        if (liveOptions.PeakNits != options.PeakNits) Report("peakNits", options.PeakNits, liveOptions.PeakNits);
-        if (liveOptions.TargetNits != options.TargetNits) Report("targetNits", options.TargetNits, liveOptions.TargetNits);
-        if (liveOptions.TargetTransfer != options.TargetTransfer) Report("targetTransfer", options.TargetTransfer, liveOptions.TargetTransfer);
-        if (liveOptions.ToneMappingEnabled != options.ToneMappingEnabled) Report("toneMappingEnabled", options.ToneMappingEnabled, liveOptions.ToneMappingEnabled);
-        if (liveOptions.OverrideContentPeakNits != options.OverridePeakNits) Report("overrideContentPeakNits", options.OverridePeakNits, liveOptions.OverrideContentPeakNits);
-
-        return mismatchCount;
-    }
 
     // 呈现证据判定（纯函数）：切换时刻到当前的已呈现帧数增量达到 minFrames，即认为两个在途帧槽都已用当前场景的帧完成呈现并再多呈交一帧。
     // 引擎只在 vkQueuePresentKHR 返回 Success / Suboptimal 时递增该计数且永不清零，未呈现就返回的帧不计数；
@@ -1621,32 +1456,6 @@ internal sealed partial class SelfTestRunner
     private const double M4HdrBandedRmseOnRatio = 0.85;
     private const double M4HdrBandedRmseOnMax   = 1.0;
 
-    // SDR 暗场图：1280×720、BT.709 矩阵与原色、sRGB、Limited，不带 HDR 静态元数据，色调映射阶段不介入。
-    private static readonly M4Scene M4SdrDarkScene = new(SandboxPattern.DarkGradientChart,
-                                                         new VideoFrameDescriptor(DarkChartWidth, DarkChartHeight, PixelFormat.Yuv420P10Le, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Srgb, ColorRange.Limited),
-                                                         HdrBaselineOptions,
-                                                         UsesDescriptorTemplate: false);
-
-    // PQ 暗场图：内容按 PQ 模式生成，描述符经模板声明 BT.2020 矩阵与原色、PQ 传输函数与静态元数据（母版峰值与 MaxCLL 均为 10000 nits）。
-    private static readonly M4Scene M4PqDarkScene = new(SandboxPattern.DarkGradientChart,
-                                                        new VideoFrameDescriptor(DarkChartWidth, DarkChartHeight, PixelFormat.Yuv420P10Le, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, TransferFunction.Pq, ColorRange.Limited,
-                                                                                new HdrMetadata(10000f, 0f, 10000f, 400f)),
-                                                        HdrBaselineOptions,
-                                                        UsesDescriptorTemplate: true);
-
-    // PQ 阶梯图：帧侧预期沿用既有常量（BT.2020 / PQ / Limited，MaxCLL 与母版峰值均为 10000 nits）；
-    // 静态元数据四项都参与断言，MaxFALL 取合成测试图推荐描述符给出的固定值。
-    private static readonly M4Scene M4PqStepScene = new(SandboxPattern.PqStepChart,
-                                                        PqStepChartFrame.ToDescriptor() with { HdrMetadata = SyntheticTestBench.CreatePqStepChartDescriptor(PixelFormat.Yuv420P10Le).HdrMetadata },
-                                                        HdrBaselineOptions,
-                                                        UsesDescriptorTemplate: false);
-
-    // 画质状态。Deband 关闭且抖动开启的状态兼作抖动对照的开启侧与 Deband 对照的关闭侧。
-    private static readonly SandboxQualityOptions M4DitherOffQuality    = new(false, M4DebandIterations, M4DebandThreshold, M4DebandRange, false);
-    private static readonly SandboxQualityOptions M4DebandOffQuality    = new(false, M4DebandIterations, M4DebandThreshold, M4DebandRange, true);
-    private static readonly SandboxQualityOptions M4DebandOnQuality     = new(true, M4DebandIterations, M4DebandThreshold, M4DebandRange, true);
-    private static readonly SandboxQualityOptions M4LowThresholdQuality = new(true, M4DebandIterations, M4DebandLowThreshold, M4DebandRange, true);
-
     // 画质验收步骤。状态切换与截图必须拆成不同步骤：校验在同一拍内同步执行，等不到切换后的新帧，
     // 因此每个截图步骤都以“切换后已呈现足够帧数”为就绪门控，对照所需的上一状态截图保存在字段中。
     private void AppendM4Steps()
@@ -1747,121 +1556,6 @@ internal sealed partial class SelfTestRunner
         double scaling = _window.RenderScaling > 0 ? _window.RenderScaling : 1.0;
         return Math.Abs(clientWidth - width * scaling) <= 2 &&
                Math.Abs(clientHeight - height * scaling) <= 2;
-    }
-
-    // ===== 画质场景守卫 =====
-
-    // 守卫逐字段断言的全部字段名（帧侧 11 项、调优 5 项、缩放滤镜 1 项、画质 5 项）；纯逻辑自检按它逐项注入漂移，确认没有漏掉任何字段。
-    private static readonly string[] M4GuardedFieldNames =
-    [
-        "width", "height", "pixelFormat", "colorMatrix", "colorPrimaries", "transfer", "range",
-        "masteringDisplayMaxLuminance", "masteringDisplayMinLuminance", "maxContentLightLevel", "maxFrameAverageLightLevel",
-        "peakNits", "targetNits", "targetTransfer", "toneMappingEnabled", "overrideContentPeakNits",
-        "scalingFilter",
-        "debandEnabled", "debandIterations", "debandThreshold", "debandRange", "ditherEnabled",
-    ];
-
-    // 画质场景守卫判定（纯函数）：活的帧描述符与渲染选项对照场景常量逐字段断言，核对上传路径、引擎初始化与截图 ROI 前提，
-    // 判定切换后的呈现证据，并把该行声称覆盖的两个分支前提写成断言。期望值一律取自场景常量，不取自任何活对象。
-    private static M4SceneGuardResult EvaluateM4SceneGuard(
-        VideoFrameDescriptor liveFrame, VideoRenderOptions liveOptions, string uploadPath,
-        long presentedAtSwitch, long presentedNow, bool requirePresentation, bool engineInitialized, bool roiReady,
-        M4Scene scene, SandboxQualityOptions quality, bool expectDebandPass, bool expectToneMapPass)
-    {
-        StringBuilder differences = new();
-        int           mismatchCount = CompareM4SceneState(liveFrame, liveOptions, scene, quality, differences);
-        if (!engineInitialized)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "engineInitialized", true, false);
-        if (!roiReady)
-        {
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "darkChartRoi", "top and middle regions each hold a 64-row block", "view too small");
-        }
-
-        // 分支前提由同一份活状态推导：行名声称覆盖的 (deband.NeedsPass, toneMap.NeedsPass) 组合必须确实成立。
-        DebandParameters     deband  = ColorPipelineMath.ComputeDebandParameters(liveOptions);
-        HdrToneMapParameters toneMap = ColorPipelineMath.ComputeHdrToneMapParameters(liveFrame, liveOptions);
-        if (deband.NeedsPass != expectDebandPass)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "deband.NeedsPass", expectDebandPass, deband.NeedsPass);
-        if (toneMap.NeedsPass != expectToneMapPass)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "toneMap.NeedsPass", expectToneMapPass, toneMap.NeedsPass);
-
-        return new M4SceneGuardResult(new HdrSceneGuardResult(mismatchCount, differences.ToString(), presentedNow - presentedAtSwitch,
-                                                              !requirePresentation || HasPresentedSinceSwitch(presentedAtSwitch, presentedNow, MinPresentedFramesAfterSwitch),
-                                                              MatchesUploadPath(uploadPath, scene.Frame.PixelFormat),
-                                                              uploadPath),
-                                      deband.NeedsPass,
-                                      toneMap.NeedsPass);
-    }
-
-    // 逐字段比较活渲染状态与画质场景预期；不一致的字段按“字段: expected=预期 actual=实际”追加到 differences，返回不一致的字段数。
-    // HDR 静态元数据四项全部参与：SDR 场景要求四项均为 0，PQ 场景要求与场景常量逐项相等。
-    private static int CompareM4SceneState(
-        VideoFrameDescriptor liveFrame, VideoRenderOptions liveOptions, M4Scene scene, SandboxQualityOptions quality, StringBuilder differences)
-    {
-        VideoFrameDescriptor expected         = scene.Frame;
-        HdrMetadata          expectedMetadata = expected.HdrMetadata;
-        HdrMetadata          liveMetadata     = liveFrame.HdrMetadata;
-        SandboxHdrOptions    hdr              = scene.Hdr;
-        int                  mismatchCount    = 0;
-
-        if (liveFrame.Width != expected.Width)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "width", expected.Width, liveFrame.Width);
-        if (liveFrame.Height != expected.Height)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "height", expected.Height, liveFrame.Height);
-        if (liveFrame.PixelFormat != expected.PixelFormat)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "pixelFormat", expected.PixelFormat, liveFrame.PixelFormat);
-        if (liveFrame.ColorMatrix != expected.ColorMatrix)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "colorMatrix", expected.ColorMatrix, liveFrame.ColorMatrix);
-        if (liveFrame.ColorPrimaries != expected.ColorPrimaries)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "colorPrimaries", expected.ColorPrimaries, liveFrame.ColorPrimaries);
-        if (liveFrame.TransferFunction != expected.TransferFunction)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "transfer", expected.TransferFunction, liveFrame.TransferFunction);
-        if (liveFrame.ColorRange != expected.ColorRange)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "range", expected.ColorRange, liveFrame.ColorRange);
-        if (liveMetadata.MasteringDisplayMaxLuminance != expectedMetadata.MasteringDisplayMaxLuminance)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "masteringDisplayMaxLuminance", expectedMetadata.MasteringDisplayMaxLuminance, liveMetadata.MasteringDisplayMaxLuminance);
-        if (liveMetadata.MasteringDisplayMinLuminance != expectedMetadata.MasteringDisplayMinLuminance)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "masteringDisplayMinLuminance", expectedMetadata.MasteringDisplayMinLuminance, liveMetadata.MasteringDisplayMinLuminance);
-        if (liveMetadata.MaxContentLightLevel != expectedMetadata.MaxContentLightLevel)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "maxContentLightLevel", expectedMetadata.MaxContentLightLevel, liveMetadata.MaxContentLightLevel);
-        if (liveMetadata.MaxFrameAverageLightLevel != expectedMetadata.MaxFrameAverageLightLevel)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "maxFrameAverageLightLevel", expectedMetadata.MaxFrameAverageLightLevel, liveMetadata.MaxFrameAverageLightLevel);
-
-        if (liveOptions.PeakNits != hdr.PeakNits)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "peakNits", hdr.PeakNits, liveOptions.PeakNits);
-        if (liveOptions.TargetNits != hdr.TargetNits)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "targetNits", hdr.TargetNits, liveOptions.TargetNits);
-        if (liveOptions.TargetTransfer != hdr.TargetTransfer)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "targetTransfer", hdr.TargetTransfer, liveOptions.TargetTransfer);
-        if (liveOptions.ToneMappingEnabled != hdr.ToneMappingEnabled)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "toneMappingEnabled", hdr.ToneMappingEnabled, liveOptions.ToneMappingEnabled);
-        if (liveOptions.OverrideContentPeakNits != hdr.OverridePeakNits)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "overrideContentPeakNits", hdr.OverridePeakNits, liveOptions.OverrideContentPeakNits);
-        if (liveOptions.ScalingFilter != ScalingFilter.CatmullRom)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "scalingFilter", ScalingFilter.CatmullRom, liveOptions.ScalingFilter);
-
-        if (liveOptions.DebandEnabled != quality.DebandEnabled)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "debandEnabled", quality.DebandEnabled, liveOptions.DebandEnabled);
-        if (liveOptions.DebandIterations != quality.DebandIterations)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "debandIterations", quality.DebandIterations, liveOptions.DebandIterations);
-        if (liveOptions.DebandThreshold != quality.DebandThreshold)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "debandThreshold", quality.DebandThreshold, liveOptions.DebandThreshold);
-        if (liveOptions.DebandRange != quality.DebandRange)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "debandRange", quality.DebandRange, liveOptions.DebandRange);
-        if (liveOptions.DitherEnabled != quality.DitherEnabled)
-            mismatchCount = ReportM4Mismatch(differences, mismatchCount, "ditherEnabled", quality.DitherEnabled, liveOptions.DitherEnabled);
-
-        return mismatchCount;
-    }
-
-    // 追加一条不一致项并返回更新后的不一致字段数。
-    private static int ReportM4Mismatch(StringBuilder differences, int mismatchCount, string field, object expectedValue, object actualValue)
-    {
-        if (mismatchCount++ > 0) differences.Append("; ");
-        differences.Append(field)
-                   .Append(": expected=").Append(Convert.ToString(expectedValue, CultureInfo.InvariantCulture))
-                   .Append(" actual=").Append(Convert.ToString(actualValue, CultureInfo.InvariantCulture));
-        return mismatchCount;
     }
 
     // 读取活对象做画质场景守卫并记录独立的守卫行，返回判定结果；调用方在 MaySample 为 false 时把该场景的检查项按未评估记为失败且不采样。
@@ -2772,67 +2466,6 @@ internal sealed partial class SelfTestRunner
         OverrideContentPeakNits = hdrOptions.OverridePeakNits,
     };
 
-    // 参考值只由场景常量生成：帧描述符取写死的帧侧预期（像素格式不影响参考值），调优值即场景定义的取值，不读取任何活对象。
-    private static HdrToneMapParameters ComputeHdrParameters(HdrFrameExpectation frame, SandboxHdrOptions options) =>
-        ColorPipelineMath.ComputeHdrToneMapParameters(frame.ToDescriptor(), BuildHdrRenderOptions(options));
-
-    // 以 Core 的 CPU 参考管线（逆传输函数、色调映射、色域映射与目标 OETF）逐阶求期望的 8-bit 灰度码值。
-    // 参考只由传入的场景帧侧预期与调优取值生成，不绑定任何静态参考帧。
-    private static int[] ComputePqReferenceCodes(HdrFrameExpectation frame, SandboxHdrOptions options)
-    {
-        HdrToneMapParameters parameters = ComputeHdrParameters(frame, options);
-        int[] codes = new int[SyntheticTestBench.PqStepCount];
-        for (int i = 0; i < codes.Length; i++)
-        {
-            float pqCode = ColorPipelineMath.PqOetf(SyntheticTestBench.GetPqStepNits(i));
-            codes[i]     = To8BitCode(ColorPipelineMath.TransformHdrToSdr(new Vector3(pqCode), in parameters).X);
-        }
-
-        return codes;
-    }
-
-    private static int[] ComputeHlgReferenceCodes(HdrFrameExpectation frame, SandboxHdrOptions options)
-    {
-        HdrToneMapParameters parameters = ComputeHdrParameters(frame, options);
-        int[] codes = new int[SyntheticTestBench.HlgStepCount];
-        for (int i = 0; i < codes.Length; i++)
-        {
-            float hlgSignal = ColorPipelineMath.HlgOetf(SyntheticTestBench.GetHlgStepSceneLinear(i));
-            codes[i]        = To8BitCode(ColorPipelineMath.TransformHdrToSdr(new Vector3(hlgSignal), in parameters).X);
-        }
-
-        return codes;
-    }
-
-    // 底区色块的期望 8-bit RGB：PQ 色块由绝对亮度 nits 经 PQ OETF、HLG 彩条由场景线性光经 HLG OETF 进入同一参考管线。
-    private static Vector3[] ComputeHdrPatchReference(
-        HdrFrameExpectation frame,
-        SandboxHdrOptions options,
-        Func<int, Vector3> sourceNonLinearRgb)
-    {
-        HdrToneMapParameters parameters = ComputeHdrParameters(frame, options);
-        Vector3[] reference = new Vector3[SyntheticTestBench.HdrColorPatchCount];
-        for (int i = 0; i < reference.Length; i++)
-            reference[i] = ColorPipelineMath.TransformHdrToSdr(sourceNonLinearRgb(i), in parameters) * 255f;
-
-        return reference;
-    }
-
-    // 以指定的帧侧预期生成 PQ 底区色块的期望 8-bit RGB。
-    private static Vector3[] ComputePqPatchReference(HdrFrameExpectation frame, SandboxHdrOptions options) =>
-        ComputeHdrPatchReference(frame, options, i =>
-        {
-            Vector3 nits = SyntheticTestBench.GetPqColorPatchLinearNits(i);
-            return new Vector3(ColorPipelineMath.PqOetf(nits.X), ColorPipelineMath.PqOetf(nits.Y), ColorPipelineMath.PqOetf(nits.Z));
-        });
-
-    private static Vector3[] ComputeHlgPatchReference(HdrFrameExpectation frame, SandboxHdrOptions options) =>
-        ComputeHdrPatchReference(frame, options, i =>
-        {
-            Vector3 sceneLinear = SyntheticTestBench.GetHlgColorPatchSceneLinear(i);
-            return new Vector3(ColorPipelineMath.HlgOetf(sceneLinear.X), ColorPipelineMath.HlgOetf(sceneLinear.Y), ColorPipelineMath.HlgOetf(sceneLinear.Z));
-        });
-
     private static int To8BitCode(float normalized) => (int)MathF.Round(normalized * 255f);
 
     // [startIndex, endIndex] 闭区间内 |采样 - 参考| 的最大值；索引超出长度时自动截断。
@@ -3066,94 +2699,5 @@ internal sealed partial class SelfTestRunner
 
     // ReadyGate 为空时固定等待结束即校验；否则等到条件成立或超时后才校验。
     private readonly record struct TestStep(string Name, int WaitTicks, Action Setup, Action Verify, Func<bool>? ReadyGate = null);
-
-    // 灰阶采样点的 8-bit 通道码值。
-    private readonly record struct GrayCode(int R, int G, int B)
-    {
-        // 三通道均值的四舍五入，只供场景之间的相对比较使用。
-        public int Mean => (int)MathF.Round((R + G + B) / 3f);
-
-        // 三通道中的最大值，用于“全通道不超过上界”一类断言。
-        public int Max => Math.Max(R, Math.Max(G, B));
-
-        // 三通道中的最小值，用于“全通道不低于下界”一类断言。
-        public int Min => Math.Min(R, Math.Min(G, B));
-
-        // 中性灰的通道互差 max(R,G,B) − min(R,G,B)。
-        public int Spread => Max - Min;
-    }
-
-    // HDR 验收场景预期的帧侧状态：尺寸与色彩元数据逐项写死，只取自常量，不取自任何活对象或合成器的推荐描述符。
-    private readonly record struct HdrFrameExpectation(
-        int              Width,
-        int              Height,
-        PixelFormat      PixelFormat,
-        ColorMatrix      ColorMatrix,
-        ColorPrimaries   ColorPrimaries,
-        TransferFunction TransferFunction,
-        ColorRange       ColorRange,
-        float            MaxContentLightLevel,
-        float            MasteringDisplayMaxLuminance)
-    {
-        // 由预期常量重建供 CPU 参考计算使用的帧描述符。
-        public VideoFrameDescriptor ToDescriptor() =>
-            new(Width, Height, PixelFormat, ColorMatrix, ColorPrimaries, TransferFunction, ColorRange,
-                new HdrMetadata(MasteringDisplayMaxLuminance, 0f, MaxContentLightLevel, 0f));
-    }
-
-    // HDR 验收场景定义：步骤名、结果项名、测试图、帧侧预期与调优取值全部为常量，同时用于下发配置、断言活状态与生成参考值。
-    private readonly record struct HdrScene(
-        string              StepName,
-        string[]            ResultNames,
-        SandboxPattern      Pattern,
-        HdrFrameExpectation Frame,
-        SandboxHdrOptions   Options);
-
-    // 场景守卫的判定结果（纯数据）。
-    private readonly record struct HdrSceneGuardResult(
-        int    MismatchCount,
-        string Differences,
-        long   PresentedDelta,
-        bool   PresentedSinceSwitch,
-        bool   EngineHoldsSceneFrame,
-        string UploadPath)
-    {
-        // 活状态与场景预期逐字段一致、呈现证据成立且引擎持有该场景位深的帧时，才允许采样。
-        public bool MaySample => MismatchCount == 0 && PresentedSinceSwitch && EngineHoldsSceneFrame;
-
-        // 不允许采样时的原因，按状态、呈现证据、引擎持帧的顺序给出首个不满足项。
-        public string SkipReason
-        {
-            get
-            {
-                if (MismatchCount > 0) return "live render state does not match the scene [" + Differences + "]";
-                if (!PresentedSinceSwitch)
-                {
-                    return PresentedDelta < 0
-                        ? $"presented frame count went backwards since the scene switch (delta {PresentedDelta})"
-                        : $"only {PresentedDelta} frames presented since the scene switch (need >= {MinPresentedFramesAfterSwitch})";
-                }
-
-                return "engine upload path does not match the scene pixel format";
-            }
-        }
-    }
-
-    // 画质验收场景：测试图、帧侧预期（含 HDR 静态元数据）、调优取值，以及下发配置时是否经描述符模板携带 PQ 传输函数与元数据。
-    private readonly record struct M4Scene(
-        SandboxPattern       Pattern,
-        VideoFrameDescriptor Frame,
-        SandboxHdrOptions    Hdr,
-        bool                 UsesDescriptorTemplate);
-
-    // 画质场景守卫的判定结果：通用守卫结论之外，附带两个分支前提的实际取值，供守卫行写出。
-    private readonly record struct M4SceneGuardResult(HdrSceneGuardResult Guard, bool DebandNeedsPass, bool ToneMapNeedsPass)
-    {
-        // 活状态与场景预期逐字段一致、分支前提成立、呈现证据成立且引擎持有该场景位深的帧时，才允许采样。
-        public bool MaySample => Guard.MaySample;
-
-        // 不允许采样时的原因（含分支前提不符的说明）。
-        public string SkipReason => Guard.SkipReason;
-    }
 
 }
