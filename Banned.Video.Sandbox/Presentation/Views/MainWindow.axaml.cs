@@ -11,8 +11,6 @@ using Banned.Video.Sandbox.Models;
 using Banned.Video.Sandbox.Services;
 using Banned.Video.Sandbox.Utils;
 using Banned.Video.Vulkan.Services;
-using System;
-using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -26,19 +24,8 @@ namespace Banned.Video.Sandbox.Presentation.Views;
 /// </summary>
 public sealed partial class MainWindow : Window
 {
-    private const byte PaddingSentinel = 0xAA;
-
     private static readonly TimeSpan CloseStatusDelay = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan SelfTestDrainTimeout = TimeSpan.FromSeconds(30);
-
-    private const int SmpteWidth = 1280;
-    private const int SmpteHeight = 720;
-    private const int DiagonalGridWidth = 320;
-    private const int DiagonalGridHeight = 180;
-    private const int HdrChartWidth = 1280;
-    private const int HdrChartHeight = 720;
-    private const int DarkChartWidth = 1280;
-    private const int DarkChartHeight = 720;
 
     private static readonly TimeSpan DiagnosticsInterval = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ReattachDelay = TimeSpan.FromMilliseconds(500);
@@ -65,9 +52,7 @@ public sealed partial class MainWindow : Window
     private readonly string? _selfTestScreenSelector;
     private readonly Action<int>? _selfTestCompleted;
 
-    private byte[] _plane0Buffer = [];
-    private byte[] _plane1Buffer = [];
-    private byte[] _plane2Buffer = [];
+    private readonly SandboxFrameSource _frames = new();
 
     private SandboxPattern _currentPattern = SandboxPattern.Smpte;
     private PixelFormat _currentFormat = PixelFormat.Yuv420P;
@@ -78,17 +63,8 @@ public sealed partial class MainWindow : Window
     // 显式指定的描述符模板；非空时提交帧的传输函数与 HDR 元数据取自它（见 CreateDescriptor），为 null 时按图案取推荐描述符。
     private VideoFrameDescriptor? _currentDescriptorTemplate;
     private ScalingFilter _currentFilter = ScalingFilter.CatmullRom;
-    private float _currentPeakNits = SandboxHdrOptions.Default.PeakNits;
-    private float _currentTargetNits = SandboxHdrOptions.Default.TargetNits;
-    private TransferFunction _currentTargetTransfer = SandboxHdrOptions.Default.TargetTransfer;
-    private bool _currentToneMappingEnabled = SandboxHdrOptions.Default.ToneMappingEnabled;
-    private bool _currentOverridePeakNits = SandboxHdrOptions.Default.OverridePeakNits;
-    private bool _currentDebandEnabled = SandboxQualityOptions.Default.DebandEnabled;
-    private int _currentDebandIterations = SandboxQualityOptions.Default.DebandIterations;
-    private float _currentDebandThreshold = SandboxQualityOptions.Default.DebandThreshold;
-    private float _currentDebandRange = SandboxQualityOptions.Default.DebandRange;
-    private bool _currentDitherEnabled = SandboxQualityOptions.Default.DitherEnabled;
-    private VideoFrameDescriptor _lastSubmittedDescriptor;
+    private SandboxHdrOptions _hdr = SandboxHdrOptions.Default;
+    private SandboxQualityOptions _quality = SandboxQualityOptions.Default;
 
     private SelfTestRunner? _selfTestRunner;
     private MpvHookShader? _loadedHookShader;
@@ -217,7 +193,7 @@ public sealed partial class MainWindow : Window
     ///     <para>获取最近一次提交给渲染后端的帧描述符；尚未提交过帧时为宽高为 0 的默认描述符。</para>
     ///     <para>Gets the frame descriptor most recently submitted to the render backend, or a default descriptor with zero width and height before any frame has been submitted.</para>
     /// </summary>
-    internal VideoFrameDescriptor LastSubmittedDescriptor => _lastSubmittedDescriptor;
+    internal VideoFrameDescriptor LastSubmittedDescriptor => _frames.LastSubmittedDescriptor;
 
     /// <summary>
     ///     <para>获取自检选屏失败导致的启动中止状态；为 <see langword="true" /> 时窗口保持未激活（引擎未初始化、定时器未启动）且不得展示，应用应直接以失败码退出。</para>
@@ -352,6 +328,7 @@ public sealed partial class MainWindow : Window
         SandboxQualityOptions? qualityOptions = null,
         VideoFrameDescriptor? descriptorTemplate = null)
     {
+        VideoRenderOptions renderOptions = BuildRenderOptions(filter, hdrOptions, qualityOptions ?? _quality);
         bool frameChanged =
             _currentPattern != pattern ||
             _currentFormat != format ||
@@ -367,12 +344,7 @@ public sealed partial class MainWindow : Window
         _currentDescriptorPrimaries = descriptorPrimaries;
         _currentDescriptorTemplate  = descriptorTemplate;
         _currentFilter              = filter;
-
-        _currentPeakNits           = hdrOptions.PeakNits;
-        _currentTargetNits         = hdrOptions.TargetNits;
-        _currentTargetTransfer     = hdrOptions.TargetTransfer;
-        _currentToneMappingEnabled = hdrOptions.ToneMappingEnabled;
-        _currentOverridePeakNits   = hdrOptions.OverridePeakNits;
+        _hdr                        = hdrOptions;
 
         _suppressUiEvents = true;
         try
@@ -402,7 +374,7 @@ public sealed partial class MainWindow : Window
 
         if (_engine.IsInitialized)
         {
-            _engine.RenderOptions            = BuildRenderOptions();
+            _engine.RenderOptions            = renderOptions;
             _engine.ForcePacked10BitFallback = forcePacked10BitFallback;
 
             if (frameChanged)
@@ -436,16 +408,7 @@ public sealed partial class MainWindow : Window
     {
         ObjectDisposedException.ThrowIf(_closed, this);
 
-        // 先按候选值构造并校验渲染选项：非法值在改动任何字段与控件之前抛出；校验通过后下发的就是这个实例，字段、控件与后端取值保持一致。
-        VideoRenderOptions renderOptions = BuildRenderOptions() with
-        {
-            DebandEnabled    = options.DebandEnabled,
-            DebandIterations = options.DebandIterations,
-            DebandThreshold  = options.DebandThreshold,
-            DebandRange      = options.DebandRange,
-            DitherEnabled    = options.DitherEnabled,
-        };
-        renderOptions.Validate();
+        VideoRenderOptions renderOptions = BuildRenderOptions(_currentFilter, _hdr, options);
 
         _suppressUiEvents = true;
         try
@@ -858,54 +821,7 @@ public sealed partial class MainWindow : Window
     {
         ObjectDisposedException.ThrowIf(_closed, this);
 
-        VideoFrameDescriptor descriptor =
-            CreateDescriptor(_currentPattern, _currentFormat, _currentMatrix, _currentRange, _currentDescriptorPrimaries, _currentDescriptorTemplate);
-
-        int rowBytes0 = descriptor.GetPlaneRowBytes(0);
-        int height0   = descriptor.GetPlaneHeight(0);
-        int stride0   = ComputePaddedStride(rowBytes0);
-        int size0     = checked(stride0 * height0);
-        EnsureBuffer(ref _plane0Buffer, size0);
-        Span<byte> span0 = _plane0Buffer.AsSpan(0, size0);
-        FillTrailingPadding(span0, rowBytes0, stride0, height0);
-
-        int rowBytes1 = descriptor.GetPlaneRowBytes(1);
-        int height1   = descriptor.GetPlaneHeight(1);
-        int stride1   = ComputePaddedStride(rowBytes1);
-        int size1     = checked(stride1 * height1);
-        EnsureBuffer(ref _plane1Buffer, size1);
-        Span<byte> span1 = _plane1Buffer.AsSpan(0, size1);
-        FillTrailingPadding(span1, rowBytes1, stride1, height1);
-
-        int rowBytes2 = descriptor.GetPlaneRowBytes(2);
-        int height2   = descriptor.GetPlaneHeight(2);
-        int stride2   = ComputePaddedStride(rowBytes2);
-        int size2     = checked(stride2 * height2);
-        EnsureBuffer(ref _plane2Buffer, size2);
-        Span<byte> span2 = _plane2Buffer.AsSpan(0, size2);
-        FillTrailingPadding(span2, rowBytes2, stride2, height2);
-
-        SyntheticTestBench.GenerateDarkGradientChart(descriptor, span0, stride0, span1, stride1, span2, stride2);
-
-        // 仅在右下角 markerSize × markerSize 源像素写入 10-bit Limited 白/黑标记，其余全部像素与原暗场图逐位一致。
-        int startX = descriptor.Width - markerSize;
-        int startY = descriptor.Height - markerSize;
-        ushort lumaCode = brightMarker ? (ushort)940 : (ushort)64;
-        for (int y = startY; y < descriptor.Height; y++)
-        {
-            int rowOffset = y * stride0;
-            for (int x = startX; x < descriptor.Width; x++)
-                BinaryPrimitives.WriteUInt16LittleEndian(span0.Slice(rowOffset + x * 2, 2), lumaCode);
-        }
-
-        VideoFrameData frame = new(
-            descriptor,
-            new VideoFramePlane(span0, stride0),
-            new VideoFramePlane(span1, stride1),
-            new VideoFramePlane(span2, stride2));
-
-        _engine.SubmitFrame(frame);
-        _lastSubmittedDescriptor = descriptor;
+        _frames.Submit(_engine, _currentPattern, CreateCurrentDescriptor(), marker: (markerSize, brightMarker));
     }
 
     /// <summary>
@@ -922,12 +838,7 @@ public sealed partial class MainWindow : Window
     // 调用方须已置 _suppressUiEvents，否则控件事件会再次触发下发。文本显示字段的真实取值；滑块位置超出刻度范围时由控件自行夹取。
     private void WriteQualityState(SandboxQualityOptions options)
     {
-        _currentDebandEnabled    = options.DebandEnabled;
-        _currentDebandIterations = options.DebandIterations;
-        _currentDebandThreshold  = options.DebandThreshold;
-        _currentDebandRange      = options.DebandRange;
-        _currentDitherEnabled    = options.DitherEnabled;
-
+        _quality = options;
         DebandCheckBox.IsChecked               = options.DebandEnabled;
         DebandThresholdSlider.Value            = options.DebandThreshold;
         DebandThresholdText.Text               = FormatDebandThreshold(options.DebandThreshold);
@@ -954,14 +865,13 @@ public sealed partial class MainWindow : Window
     {
         if (!_engine.IsInitialized) return;
 
-        VideoFrameDescriptor encodeDescriptor = CreateDescriptor(
+        VideoFrameDescriptor encodeDescriptor = SandboxFrameSource.CreateDescriptor(
             SandboxPattern.Smpte,
             PixelFormat.Yuv420P,
             ColorMatrix.Bt709,
             encodeRange);
 
-        VideoFrameDescriptor submitDescriptor = encodeDescriptor with { ColorRange = descriptorRange };
-        GenerateAndSubmitFrame(SandboxPattern.Smpte, encodeDescriptor, submitDescriptor);
+        _frames.Submit(_engine, SandboxPattern.Smpte, encodeDescriptor, descriptorRange);
         UpdateDiagnostics();
     }
 
@@ -1292,11 +1202,7 @@ public sealed partial class MainWindow : Window
         if (_suppressUiEvents || _closed) return;
 
         _currentFilter = FilterComboBox.SelectedIndex == 1 ? ScalingFilter.Bilinear : ScalingFilter.CatmullRom;
-
-        if (_engine.IsInitialized)
-            _engine.RenderOptions = BuildRenderOptions();
-
-        UpdateDiagnostics();
+        ApplyRenderOptions();
     }
 
     private void OnForceFallbackChanged(object? sender, RoutedEventArgs e)
@@ -1313,8 +1219,8 @@ public sealed partial class MainWindow : Window
     {
         if (_suppressUiEvents || _closed) return;
 
-        _currentPeakNits       = SliderToPeakNits(PeakNitsSlider.Value);
-        PeakNitsValueText.Text = FormatPeakNits(_currentPeakNits);
+        _hdr = _hdr with { PeakNits = SliderToPeakNits(PeakNitsSlider.Value) };
+        PeakNitsValueText.Text = FormatPeakNits(_hdr.PeakNits);
         ApplyRenderOptions();
     }
 
@@ -1322,14 +1228,17 @@ public sealed partial class MainWindow : Window
     {
         if (_suppressUiEvents || _closed) return;
 
-        _currentTargetNits = TargetNitsComboBox.SelectedIndex switch
+        _hdr = _hdr with
         {
-            0 => 100f,
-            2 => 300f,
-            3 => 400f,
-            _ => 203f,
+            TargetNits = TargetNitsComboBox.SelectedIndex switch
+            {
+                0 => 100f,
+                2 => 300f,
+                3 => 400f,
+                _ => 203f,
+            },
+            TargetTransfer = TargetTransferComboBox.SelectedIndex == 1 ? TransferFunction.Bt1886 : TransferFunction.Srgb,
         };
-        _currentTargetTransfer = TargetTransferComboBox.SelectedIndex == 1 ? TransferFunction.Bt1886 : TransferFunction.Srgb;
         ApplyRenderOptions();
     }
 
@@ -1337,8 +1246,11 @@ public sealed partial class MainWindow : Window
     {
         if (_suppressUiEvents || _closed) return;
 
-        _currentOverridePeakNits    = OverridePeakCheckBox.IsChecked == true;
-        _currentToneMappingEnabled  = ToneMappingCheckBox.IsChecked == true;
+        _hdr = _hdr with
+        {
+            OverridePeakNits   = OverridePeakCheckBox.IsChecked == true,
+            ToneMappingEnabled = ToneMappingCheckBox.IsChecked == true,
+        };
         ApplyRenderOptions();
     }
 
@@ -1347,8 +1259,11 @@ public sealed partial class MainWindow : Window
     {
         if (_suppressUiEvents || _closed) return;
 
-        _currentDebandEnabled = DebandCheckBox.IsChecked == true;
-        _currentDitherEnabled = DitherCheckBox.IsChecked == true;
+        _quality = _quality with
+        {
+            DebandEnabled = DebandCheckBox.IsChecked == true,
+            DitherEnabled = DitherCheckBox.IsChecked == true,
+        };
         ApplyRenderOptions();
     }
 
@@ -1357,8 +1272,8 @@ public sealed partial class MainWindow : Window
     {
         if (_suppressUiEvents || _closed) return;
 
-        _currentDebandThreshold  = (float)(Math.Round(DebandThresholdSlider.Value / 0.002) * 0.002);
-        DebandThresholdText.Text = FormatDebandThreshold(_currentDebandThreshold);
+        _quality = _quality with { DebandThreshold = (float)(Math.Round(DebandThresholdSlider.Value / 0.002) * 0.002) };
+        DebandThresholdText.Text = FormatDebandThreshold(_quality.DebandThreshold);
         ApplyRenderOptions();
     }
 
@@ -1367,8 +1282,8 @@ public sealed partial class MainWindow : Window
     {
         if (_suppressUiEvents || _closed) return;
 
-        _currentDebandRange = (float)(Math.Round(DebandRangeSlider.Value / 2.0) * 2.0);
-        DebandRangeText.Text = FormatDebandRange(_currentDebandRange) + " px";
+        _quality = _quality with { DebandRange = (float)(Math.Round(DebandRangeSlider.Value / 2.0) * 2.0) };
+        DebandRangeText.Text = FormatDebandRange(_quality.DebandRange) + " px";
         ApplyRenderOptions();
     }
 
@@ -1379,7 +1294,7 @@ public sealed partial class MainWindow : Window
 
         int selectedIndex = DebandIterationsComboBox.SelectedIndex;
         if (selectedIndex >= 0)
-            _currentDebandIterations = selectedIndex + 1;
+            _quality = _quality with { DebandIterations = selectedIndex + 1 };
 
         ApplyRenderOptions();
     }
@@ -1594,133 +1509,48 @@ public sealed partial class MainWindow : Window
         Exiting,
     }
 
-    private void SubmitCurrentTestFrame()
+    /// <summary>
+    ///     <para>从当前图案和颜色设置构造帧描述符。</para>
+    ///     <para>Builds a frame descriptor from the current pattern and color settings.</para>
+    /// </summary>
+    private VideoFrameDescriptor CreateCurrentDescriptor() =>
+        SandboxFrameSource.CreateDescriptor(_currentPattern, _currentFormat, _currentMatrix, _currentRange,
+                                            _currentDescriptorPrimaries, _currentDescriptorTemplate);
+
+    /// <summary>
+    ///     <para>提交当前测试图。</para>
+    ///     <para>Submits the current test pattern.</para>
+    /// </summary>
+    private void SubmitCurrentTestFrame() => _frames.Submit(_engine, _currentPattern, CreateCurrentDescriptor());
+
+    /// <summary>
+    ///     <para>按当前控件状态构造渲染选项。</para>
+    ///     <para>Builds render options from the current control state.</para>
+    /// </summary>
+    private VideoRenderOptions BuildRenderOptions() => BuildRenderOptions(_currentFilter, _hdr, _quality);
+
+    /// <summary>
+    ///     <para>在更新控件或引擎之前统一构造并校验候选选项。</para>
+    ///     <para>Builds and validates candidate options before updating controls or the engine.</para>
+    /// </summary>
+    private static VideoRenderOptions BuildRenderOptions(ScalingFilter filter, SandboxHdrOptions hdr, SandboxQualityOptions quality)
     {
-        VideoFrameDescriptor descriptor =
-            CreateDescriptor(_currentPattern, _currentFormat, _currentMatrix, _currentRange, _currentDescriptorPrimaries, _currentDescriptorTemplate);
-        GenerateAndSubmitFrame(_currentPattern, descriptor, descriptor);
-    }
-
-    private void GenerateAndSubmitFrame(
-        SandboxPattern pattern,
-        VideoFrameDescriptor encodeDescriptor,
-        VideoFrameDescriptor submitDescriptor)
-    {
-        int planeCount = encodeDescriptor.PlaneCount;
-
-        int rowBytes0 = encodeDescriptor.GetPlaneRowBytes(0);
-        int height0   = encodeDescriptor.GetPlaneHeight(0);
-        int stride0   = ComputePaddedStride(rowBytes0);
-        int size0     = checked(stride0 * height0);
-        EnsureBuffer(ref _plane0Buffer, size0);
-        Span<byte> span0 = _plane0Buffer.AsSpan(0, size0);
-        FillTrailingPadding(span0, rowBytes0, stride0, height0);
-
-        int rowBytes1 = encodeDescriptor.GetPlaneRowBytes(1);
-        int height1   = encodeDescriptor.GetPlaneHeight(1);
-        int stride1   = ComputePaddedStride(rowBytes1);
-        int size1     = checked(stride1 * height1);
-        EnsureBuffer(ref _plane1Buffer, size1);
-        Span<byte> span1 = _plane1Buffer.AsSpan(0, size1);
-        FillTrailingPadding(span1, rowBytes1, stride1, height1);
-
-        Span<byte> span2 = default;
-        int stride2 = 0;
-        if (planeCount == 3)
+        VideoRenderOptions options = new(filter)
         {
-            int rowBytes2 = encodeDescriptor.GetPlaneRowBytes(2);
-            int height2   = encodeDescriptor.GetPlaneHeight(2);
-            stride2       = ComputePaddedStride(rowBytes2);
-            int size2     = checked(stride2 * height2);
-            EnsureBuffer(ref _plane2Buffer, size2);
-            span2 = _plane2Buffer.AsSpan(0, size2);
-            FillTrailingPadding(span2, rowBytes2, stride2, height2);
-        }
-
-        switch (pattern)
-        {
-            case SandboxPattern.DiagonalGrid:
-                SyntheticTestBench.GenerateDiagonalGrid(encodeDescriptor, span0, stride0, span1, stride1, span2, stride2);
-                break;
-            case SandboxPattern.PqStepChart:
-                SyntheticTestBench.GeneratePqStepChart(encodeDescriptor, span0, stride0, span1, stride1, span2, stride2);
-                break;
-            case SandboxPattern.HlgTestChart:
-                SyntheticTestBench.GenerateHlgTestChart(encodeDescriptor, span0, stride0, span1, stride1, span2, stride2);
-                break;
-            case SandboxPattern.DarkGradientChart:
-                SyntheticTestBench.GenerateDarkGradientChart(encodeDescriptor, span0, stride0, span1, stride1, span2, stride2);
-                break;
-            default:
-                SyntheticTestBench.GenerateSmpteBars(encodeDescriptor, span0, stride0, span1, stride1, span2, stride2);
-                break;
-        }
-
-        VideoFrameData frame = new(
-            submitDescriptor,
-            new VideoFramePlane(span0, stride0),
-            new VideoFramePlane(span1, stride1),
-            planeCount == 3 ? new VideoFramePlane(span2, stride2) : default);
-
-        _engine.SubmitFrame(frame);
-        _lastSubmittedDescriptor = submitDescriptor;
-    }
-
-    private static VideoFrameDescriptor CreateDescriptor(
-        SandboxPattern pattern,
-        PixelFormat format,
-        ColorMatrix matrix,
-        ColorRange range,
-        ColorPrimaries? descriptorPrimaries = null,
-        VideoFrameDescriptor? descriptorTemplate = null)
-    {
-        (int width, int height) = pattern switch
-        {
-            SandboxPattern.DiagonalGrid      => (DiagonalGridWidth, DiagonalGridHeight),
-            SandboxPattern.PqStepChart       => (HdrChartWidth, HdrChartHeight),
-            SandboxPattern.HlgTestChart      => (HdrChartWidth, HdrChartHeight),
-            SandboxPattern.DarkGradientChart => (DarkChartWidth, DarkChartHeight),
-            _                                => (SmpteWidth, SmpteHeight),
+            PeakNits                = hdr.PeakNits,
+            TargetNits              = hdr.TargetNits,
+            TargetTransfer          = hdr.TargetTransfer,
+            ToneMappingEnabled      = hdr.ToneMappingEnabled,
+            OverrideContentPeakNits = hdr.OverridePeakNits,
+            DebandEnabled           = quality.DebandEnabled,
+            DebandIterations        = quality.DebandIterations,
+            DebandThreshold         = quality.DebandThreshold,
+            DebandRange             = quality.DebandRange,
+            DitherEnabled           = quality.DitherEnabled,
         };
-
-        // 原色优先级：显式指定 > 描述符模板的原色 > 矩阵的常规搭配（BT.601 / BT.2020 矩阵配同号原色，其余即 BT.709 矩阵配 BT.709 原色）。
-        ColorPrimaries primaries = descriptorPrimaries ?? descriptorTemplate?.ColorPrimaries ?? (matrix switch
-        {
-            ColorMatrix.Bt601  => ColorPrimaries.Bt601,
-            ColorMatrix.Bt2020 => ColorPrimaries.Bt2020,
-            _                  => ColorPrimaries.Bt709,
-        });
-
-        // 传输函数与静态 HDR 元数据取自 SyntheticTestBench 为该图案给出的推荐描述符，与合成内容保持自洽（SMPTE 与斜线网格图没有推荐描述符，
-        // 即 sRGB 且无 HDR 元数据）；调用方给出描述符模板时改以模板为准，用于同一图案的 PQ 等变体。
-        VideoFrameDescriptor recommended = pattern switch
-        {
-            SandboxPattern.PqStepChart       => SyntheticTestBench.CreatePqStepChartDescriptor(format),
-            SandboxPattern.HlgTestChart      => SyntheticTestBench.CreateHlgTestChartDescriptor(format),
-            SandboxPattern.DarkGradientChart => SyntheticTestBench.CreateDarkGradientChartDescriptor(format),
-            _                                => default,
-        };
-
-        // 模板只出借传输函数、HDR 元数据与上面的原色回退值；宽高、像素格式、矩阵与范围一律由其余参数决定。
-        VideoFrameDescriptor reference = descriptorTemplate ?? recommended;
-
-        return new VideoFrameDescriptor(width, height, format, matrix, primaries, reference.TransferFunction, range, reference.HdrMetadata);
+        options.Validate();
+        return options;
     }
-
-    // HDR 调优项、Deband / 抖动调优项与缩放滤镜共同构成渲染选项；所有下发路径统一经此构造，避免切换单项时重置其余项。
-    private VideoRenderOptions BuildRenderOptions() => new(_currentFilter)
-    {
-        PeakNits                = _currentPeakNits,
-        TargetNits              = _currentTargetNits,
-        TargetTransfer          = _currentTargetTransfer,
-        ToneMappingEnabled      = _currentToneMappingEnabled,
-        OverrideContentPeakNits = _currentOverridePeakNits,
-        DebandEnabled           = _currentDebandEnabled,
-        DebandIterations        = _currentDebandIterations,
-        DebandThreshold         = _currentDebandThreshold,
-        DebandRange             = _currentDebandRange,
-        DitherEnabled           = _currentDitherEnabled,
-    };
 
     // PeakNits 滑块为对数刻度：位置 v∈[0,1] 对应 100·100^v nits，并取整到两位有效数字，使 400 / 1000 / 4000 / 10000 可精确停留。
     private static float SliderToPeakNits(double value)
@@ -1752,22 +1582,4 @@ public sealed partial class MainWindow : Window
         400f => 3,
         _    => -1,
     };
-
-    // 刻意构造 64 字节对齐并额外追加 64 字节行尾填充的非紧凑 Stride，持续验证上传剥离无错位。
-    private static int ComputePaddedStride(int rowBytes) => ((rowBytes + 63) & ~63) + 64;
-
-    private static void EnsureBuffer(ref byte[] buffer, int requiredSize)
-    {
-        if (buffer.Length < requiredSize)
-            buffer = new byte[requiredSize];
-    }
-
-    private static void FillTrailingPadding(Span<byte> buffer, int rowBytes, int stride, int height)
-    {
-        int paddingBytes = stride - rowBytes;
-        if (paddingBytes <= 0) return;
-
-        for (int y = 0; y < height; y++)
-            buffer.Slice(y * stride + rowBytes, paddingBytes).Fill(PaddingSentinel);
-    }
 }
