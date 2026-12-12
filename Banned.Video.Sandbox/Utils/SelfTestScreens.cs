@@ -54,12 +54,14 @@ internal static class SelfTestScreens
             if (screen is null)
                 failure = "no primary screen";
         }
-        else if (TryParsePixelSize(selector, out int width, out int height))
+        else if (TryParsePixelSize(selector, out int width, out int height, out int? percent))
         {
             int matchCount = 0;
             foreach (Screen candidate in screens.All)
             {
-                if (candidate.Bounds.Width == width && candidate.Bounds.Height == height)
+                if (candidate.Bounds.Width == width &&
+                    candidate.Bounds.Height == height &&
+                    (percent is null || Math.Abs(candidate.Scaling * 100 - percent.Value) < 0.01))
                 {
                     matchCount++;
                     screen = candidate;
@@ -67,7 +69,7 @@ internal static class SelfTestScreens
             }
 
             if (matchCount == 0)
-                failure = $"no screen has bounds {width}x{height}";
+                failure = $"no screen matches {selector}";
             else if (matchCount > 1)
             {
                 screen  = null;
@@ -76,7 +78,7 @@ internal static class SelfTestScreens
         }
         else
         {
-            failure = $"invalid selector \"{selector}\" (expected \"{PrimaryScreenSelector}\" or WxH)";
+            failure = $"invalid selector \"{selector}\" (expected \"{PrimaryScreenSelector}\", WxH or WxH@P%)";
         }
 
         if (screen is null)
@@ -85,17 +87,30 @@ internal static class SelfTestScreens
         return screen is not null;
     }
 
-    // 严格解析 WxH（分隔符 x 不区分大小写），不接受空白与符号，避免笔误被当成有效尺寸。
-    private static bool TryParsePixelSize(string selector, out int width, out int height)
+    /// <summary>
+    ///     <para>解析物理分辨率和可选的缩放百分比。</para>
+    ///     <para>Parses a physical resolution with an optional scaling percentage.</para>
+    /// </summary>
+    internal static bool TryParsePixelSize(ReadOnlySpan<char> selector, out int width, out int height, out int? percent)
     {
         width  = 0;
         height = 0;
+        percent = null;
+        int scale = selector.IndexOf('@');
+        if (scale >= 0)
+        {
+            if (selector[^1] != '%' ||
+                !int.TryParse(selector[(scale + 1)..^1], NumberStyles.None, CultureInfo.InvariantCulture, out int value) ||
+                value <= 0) return false;
+            percent = value;
+            selector = selector[..scale];
+        }
 
-        int separator = selector.AsSpan().IndexOfAny('x', 'X');
+        int separator = selector.IndexOfAny('x', 'X');
         return separator > 0 &&
                separator < selector.Length - 1 &&
-               int.TryParse(selector.AsSpan(0, separator), NumberStyles.None, CultureInfo.InvariantCulture, out width) &&
-               int.TryParse(selector.AsSpan(separator + 1), NumberStyles.None, CultureInfo.InvariantCulture, out height) &&
+               int.TryParse(selector[..separator], NumberStyles.None, CultureInfo.InvariantCulture, out width) &&
+               int.TryParse(selector[(separator + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out height) &&
                width > 0 &&
                height > 0;
     }

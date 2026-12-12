@@ -303,14 +303,15 @@ internal sealed partial class SelfTestRunner
         _window.Height = targetHeight;
     }
 
-    // 未给 selector 时沿用主屏；给定 selector 时按当前显示器列表重解析，目标屏消失即抛错，不回退主屏。
-    private Screen? GetSelfTestScreen()
+    // 按当前显示器列表重解析，目标屏消失即抛错，不回退主屏。
+    private Screen GetSelfTestScreen()
     {
-        if (_screenSelector is null)
-            return _window.Screens.Primary;
-
-        if (!SelfTestScreens.TrySelectScreen(_window.Screens, _screenSelector, out Screen? screen, out string failure))
+        if (!SelfTestScreens.TrySelectScreen(_window.Screens, _screenSelector ?? string.Empty, out Screen? screen, out string failure))
             throw new InvalidOperationException($"Self-test screen \"{_screenSelector}\" is unavailable: {failure}");
+
+        if (_window.TryGetWindowScreenRect(out var origin, out int width, out int height) &&
+            !screen.Bounds.Contains(new PixelRect(origin, new PixelSize(width, height))))
+            throw new InvalidOperationException($"Window {origin} {width}x{height} is outside {screen.Bounds}.");
 
         return screen;
     }

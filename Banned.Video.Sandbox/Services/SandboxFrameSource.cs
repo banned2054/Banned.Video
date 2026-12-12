@@ -33,6 +33,20 @@ internal sealed class SandboxFrameSource
     internal VideoFrameDescriptor LastSubmittedDescriptor { get; private set; }
 
     /// <summary>
+    ///     <para>提交平面合法但超出设备图像宽度上限的 NV12 帧，验证上传失败后的恢复。</para>
+    ///     <para>Submits valid NV12 planes wider than the device image limit to exercise recovery from an upload failure.</para>
+    /// </summary>
+    internal static void SubmitOversizedNv12(IVideoRenderEngine engine)
+    {
+        var desc = new VideoFrameDescriptor(131072, 2, PixelFormat.Nv12, ColorMatrix.Bt709,
+                                            ColorPrimaries.Bt709, TransferFunction.Srgb, ColorRange.Limited);
+        byte[] y = new byte[desc.GetCompactPlaneSize(0)];
+        byte[] uv = new byte[desc.GetCompactPlaneSize(1)];
+        engine.SubmitFrame(new VideoFrameData(desc, new VideoFramePlane(y, desc.GetPlaneRowBytes(0)),
+                                              new VideoFramePlane(uv, desc.GetPlaneRowBytes(1))));
+    }
+
+    /// <summary>
     ///     <para>角标仅适用于有限范围三平面 10 位暗场图，边长须为帧内正偶数。</para>
     ///     <para>Markers require a limited-range planar 10-bit dark chart and a positive even side that fits the frame.</para>
     /// </summary>
