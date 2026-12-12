@@ -66,18 +66,6 @@ public sealed partial class CompositionOverlay : UserControl
     }
 
     /// <summary>
-    ///     <para>获取控制栏与 OSD 是否整体可见。</para>
-    ///     <para>Gets whether the control bar and OSD are visible as a whole.</para>
-    /// </summary>
-    internal bool IsOverlayVisible => _overlayVisible;
-
-    /// <summary>
-    ///     <para>获取圆角裁剪容器是否处于启用状态。</para>
-    ///     <para>Gets whether the rounded clip container is enabled.</para>
-    /// </summary>
-    internal bool IsClipScenarioEnabled => ClipContainer.IsVisible;
-
-    /// <summary>
     ///     <para>获取圆角裁剪容器使用的逻辑圆角半径。</para>
     ///     <para>Gets the logical corner radius used by the rounded clip container.</para>
     /// </summary>

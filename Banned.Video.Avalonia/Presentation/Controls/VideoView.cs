@@ -219,18 +219,6 @@ public sealed class VideoView : Panel
     internal string? LastPresentationError => string.IsNullOrEmpty(_shared.LastError) ? _lastError : _shared.LastError;
 
     /// <summary>
-    ///     <para>获取最近一次帧调度失败的原因；仅在调度停止时非空。</para>
-    ///     <para>Gets the reason of the latest frame scheduling failure; only non-null while scheduling is stopped.</para>
-    /// </summary>
-    internal string? SchedulingError => _lastError;
-
-    /// <summary>
-    ///     <para>获取最近一次共享合成附着失败的原因分类。</para>
-    ///     <para>Gets the reason classification of the latest shared composition attach failure.</para>
-    /// </summary>
-    internal SharedCompositionFailureKind CompositionFailure => _shared.Failure;
-
-    /// <summary>
     ///     <para>获取已成功交付给合成器的共享帧数量。</para>
     ///     <para>Gets the number of shared frames successfully delivered to the compositor.</para>
     /// </summary>
@@ -241,12 +229,6 @@ public sealed class VideoView : Panel
     ///     <para>Gets the cumulative bytes allocated by the shared submission path, including <c>UpdateWithKeyedMutexAsync</c> and continuation registration; diagnostics only and never part of the zero-allocation budget.</para>
     /// </summary>
     internal long SharedUpdateAllocations => _shared.UpdateAllocations;
-
-    /// <summary>
-    ///     <para>获取当前绑定的引擎以共享纹理能力接口呈现的视图；引擎不支持该能力时为 <see langword="null" />。</para>
-    ///     <para>Gets the bound engine seen through the shared texture capability interface, or <see langword="null" /> when it does not implement that capability.</para>
-    /// </summary>
-    internal ISharedTextureRenderEngine? SharedEngine => _engine as ISharedTextureRenderEngine;
 
     /// <summary>
     ///     <para>获取当前已导入合成器的共享纹理槽位数量。</para>
