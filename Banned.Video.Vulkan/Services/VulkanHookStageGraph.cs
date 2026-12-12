@@ -15,14 +15,14 @@ namespace Banned.Video.Vulkan.Services;
 /// </summary>
 /// <remarks>
 ///     <para>
-///         建图期允许分配，执行期只查已缓存句柄并录制显式屏障，因此每帧零托管堆分配。所有中间图像使用
+///         每个实例由一个帧槽独占，调用方确认本槽 GPU 工作完成后才能再次录制。建图期允许分配，录制期只更新帧参数并使用缓存句柄。所有中间图像使用
 ///         <c>VK_FORMAT_R16G16B16A16_SFLOAT</c>；读写分离由"每个 Pass 分配独立输出图像"保证。图像布局转换全部由本类型用显式
 ///         <c>vkCmdPipelineBarrier</c> 完成，RenderPass 的初始与最终布局保持一致。
 ///     </para>
 ///     <para>
-///         Graph building may allocate while execution only looks up cached handles and records explicit barriers, so each frame
-///         allocates nothing on the managed heap. Every intermediate image is <c>VK_FORMAT_R16G16B16A16_SFLOAT</c>, and read/write
-///         separation comes from giving every pass its own output image. All layout transitions are recorded here with explicit
+///         Each instance belongs to one frame slot. The caller must wait for that slot's GPU work before recording again.
+///         Building may allocate, but recording only updates frame parameters and uses cached handles. Each pass writes to its
+///         own <c>VK_FORMAT_R16G16B16A16_SFLOAT</c> image to separate reads and writes. All transitions are recorded with explicit
 ///         <c>vkCmdPipelineBarrier</c> calls, keeping render-pass initial and final layouts identical.
 ///     </para>
 /// </remarks>
@@ -41,25 +41,18 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
     internal const int TexInfoArrayLength = 16;
 
     /// <summary>
-    ///     <para>单个帧槽 hook UBO 的数据字节数：<c>uOutputInfo</c> + <c>uFrameInfo</c> + <c>uTexInfo[16]</c>，共 18 个 <c>vec4</c>。</para>
-    ///     <para>Data bytes of one frame slot in the hook UBO: <c>uOutputInfo</c> + <c>uFrameInfo</c> + <c>uTexInfo[16]</c>, 18 <c>vec4</c> values.</para>
+    ///     <para>每节点 UBO 的字节数，包含 <c>uOutputInfo</c>、<c>uFrameInfo</c> 和 <c>uTexInfo[16]</c>。</para>
+    ///     <para>Byte size of each node's UBO containing <c>uOutputInfo</c>, <c>uFrameInfo</c> and <c>uTexInfo[16]</c>.</para>
     /// </summary>
     internal const uint HookUniformDataSize = (2 + TexInfoArrayLength) * 16;
 
     private const int FullscreenVertexCount = 3;
-    private const int FrameSlotCount = 2;
     private const VkFormat GraphFormat = VkFormat.R16G16B16A16Sfloat;
-
-    private static readonly byte[] s_mainEntryPoint = "main\0"u8.ToArray();
 
     private readonly VulkanContext _context;
     private readonly RenderPassCache _renderPassCache;
     private readonly VkShaderModule _vertexModule;
     private readonly List<Node> _nodes = new();
-    private readonly Dictionary<string, Slot> _slots = new(StringComparer.OrdinalIgnoreCase);
-    private VkExtent2D _outputExtent;
-    private Slot? _outputSlot;
-    private uint _uniformOffsetAlignment;
     private bool _disposed;
 
     /// <summary>
@@ -86,40 +79,10 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
     }
 
     /// <summary>
-    ///     <para>获取该阶段最终输出的图像视图；没有可执行 Pass 时为 <see cref="VkImageView.Null" />。</para>
-    ///     <para>Gets the image view of the stage's final output, or <see cref="VkImageView.Null" /> when no pass is executable.</para>
+    ///     <para>阶段的最终主槽。无可执行 Pass 时为空，仅写旁路纹理时沿用输入。</para>
+    ///     <para>The final main slot. It is empty without executable passes and retains the input for side outputs only.</para>
     /// </summary>
-    internal VkImageView OutputView => _outputSlot?.View ?? VkImageView.Null;
-
-    /// <summary>
-    ///     <para>获取该阶段最终输出的采样描述符集；没有可执行 Pass 时为 <see cref="VkDescriptorSet.Null" />。</para>
-    ///     <para>Gets the sampled descriptor set of the stage's final output, or <see cref="VkDescriptorSet.Null" /> when no pass is executable.</para>
-    /// </summary>
-    internal VkDescriptorSet OutputDescriptor => _outputSlot?.DescriptorSet ?? VkDescriptorSet.Null;
-
-    /// <summary>
-    ///     <para>获取该阶段最终输出宽度（像素）；没有可执行 Pass 时为 0。</para>
-    ///     <para>Gets the final output width in pixels, or 0 when no pass is executable.</para>
-    /// </summary>
-    internal int OutputWidth => _outputSlot?.Width ?? 0;
-
-    /// <summary>
-    ///     <para>获取该阶段最终输出高度（像素）；没有可执行 Pass 时为 0。</para>
-    ///     <para>Gets the final output height in pixels, or 0 when no pass is executable.</para>
-    /// </summary>
-    internal int OutputHeight => _outputSlot?.Height ?? 0;
-
-    /// <summary>
-    ///     <para>获取实际建立的 Pass 节点数量。</para>
-    ///     <para>Gets the number of pass nodes actually built.</para>
-    /// </summary>
-    internal int NodeCount => _nodes.Count;
-
-    /// <summary>
-    ///     <para>获取该阶段是否需要建立额外的描述符集布局：任一 Pass 的绑定数量决定 <c>binding 1..N</c> 的最大值。</para>
-    ///     <para>Gets the sampled binding count this stage requires: the largest binding count across its passes drives <c>binding 1..N</c>.</para>
-    /// </summary>
-    internal int RequiredSampledBindings { get; private set; }
+    internal Slot Output { get; private set; }
 
     /// <summary>
     ///     <para>按建图结果重建执行序列：为每个 Pass 编译 SPIR-V、创建管线与 UBO、分配输出图像，并按纹理环境解析绑定来源。</para>
@@ -133,9 +96,13 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
     ///     <para>提供每个 Pass 原始 GLSL 代码体的着色器模型。</para>
     ///     <para>The shader model supplying each pass's raw GLSL body.</para>
     /// </param>
-    /// <param name="inputSlot">
-    ///     <para>阶段初始主槽；本类型只引用，不拥有它。</para>
-    ///     <para>The stage's initial main slot; referenced but not owned by this type.</para>
+    /// <param name="inputView">
+    ///     <para>借用阶段初始主槽的视图。</para>
+    ///     <para>The borrowed view of the stage's initial main slot.</para>
+    /// </param>
+    /// <param name="sampler">
+    ///     <para>所有绑定共用的线性采样器，由图持有并在全部节点释放后销毁。</para>
+    ///     <para>Linear sampler shared by all bindings. The owning graph destroys it after every node is released.</para>
     /// </param>
     /// <param name="createDescriptorSetLayout">
     ///     <para>按采样绑定数量创建描述符集布局的工厂；缓存命中时由调用方复用。</para>
@@ -164,7 +131,7 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
     ///     <para><see langword="true" /> when every pass built successfully; on failure this build's resources are released and the caller should fall back to pass-through.</para>
     /// </returns>
     internal bool TryBuild(
-        HookGraphPlan plan, MpvHookShader shader, Slot inputSlot,
+        HookGraphPlan plan, MpvHookShader shader, VkImageView inputView, VkSampler sampler,
         Func<int, VkDescriptorSetLayout> createDescriptorSetLayout,
         ShadercCompiler compiler, out string? diagnosticMessage,
         IReadOnlyList<NamedSlot>? externalSlots = null,
@@ -178,24 +145,24 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
 
         if (!plan.HasWork) return true;
 
-        _slots.Clear();
-        _outputExtent = outputExtent;
-
         // 外部槽先写入，阶段主槽随后覆盖同名项，保证 HOOKED/主槽语义优先于外部注入。
+        Dictionary<string, VkImageView> views = new(StringComparer.OrdinalIgnoreCase);
         if (externalSlots is not null)
         {
             for (int i = 0; i < externalSlots.Count; i++)
             {
                 NamedSlot external = externalSlots[i];
-                _slots[external.Name] = external.Value;
+                views[external.Name] = external.View;
             }
         }
 
-        _slots["HOOKED"]                  = inputSlot;
-        _slots[StageMainName(plan.Stage)] = inputSlot;
+        string mainName = StageMainName(plan.Stage);
+        views["HOOKED"] = views[mainName] = inputView;
 
         try
         {
+            _context.InstanceApi.vkGetPhysicalDeviceMemoryProperties(_context.PhysicalDevice,
+                                                                     out VkPhysicalDeviceMemoryProperties memoryProperties);
             for (int i = 0; i < plan.Passes.Count; i++)
             {
                 HookPlannedPass planned = plan.Passes[i];
@@ -211,29 +178,16 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
                 string glsl = VulkanGlsl450Rewriter.Rewrite(pass, plan.Stage);
                 ReadOnlyMemory<byte> spirv = compiler.CompileFragment(glsl, $"{shader.Name}#pass{planned.PassIndex}");
 
-                Node node = BuildNode(planned, spirv.Span, layout);
-                _nodes.Add(node);
+                Node node = BuildNode(planned, spirv.Span, layout, memoryProperties);
+                BindNodeDescriptors(node, planned.Bindings, sampler, views);
+                InitializeUniforms(node.Uniform, planned, outputExtent);
 
-                if (planned.Bindings.Count > RequiredSampledBindings)
-                    RequiredSampledBindings = planned.Bindings.Count;
-
-                Slot outputSlot = new(node.OutputImage, node.OutputView, node.OutputSampler,
-                                      node.DescriptorSet, planned.OutputWidth, planned.OutputHeight);
-
-                if (planned.OverwritesCurrentStage)
-                {
-                    _slots["HOOKED"]                  = outputSlot;
-                    _slots[StageMainName(plan.Stage)] = outputSlot;
-                    _outputSlot                       = outputSlot;
-                }
-                else
-                {
-                    _slots[planned.SaveTarget] = outputSlot;
-                }
+                if (planned.OverwritesCurrentStage) views["HOOKED"] = views[mainName] = node.OutputView;
+                else views[planned.SaveTarget] = node.OutputView;
             }
 
-            // 全部 Pass 只写旁路纹理时，阶段输出回退到执行前的主槽。
-            _outputSlot ??= inputSlot;
+            // 规划器跟踪主槽尺寸，若全部 Pass 只写旁路纹理，HOOKED 仍指向输入。
+            Output = new Slot(views["HOOKED"], plan.OutputWidth, plan.OutputHeight);
             return true;
         }
         catch (Exception exception)
@@ -250,36 +204,31 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
     ///     <para>Records every pass of the stage: writes the UBO, transitions layouts, binds the descriptor set, and draws for each node.</para>
     /// </summary>
     /// <param name="cmd"><para>处于录制状态的命令缓冲。</para><para>Command buffer currently in recording state.</para></param>
-    /// <param name="frameSlot"><para>当前帧槽索引，用于写入对应槽的 UBO 副本。</para><para>Current frame slot index, selecting the UBO copy to write.</para></param>
     /// <param name="frameNumber"><para>呈现帧序号，供 <c>frame</c> 变量使用。</para><para>Presented frame index for the <c>frame</c> variable.</para></param>
     /// <param name="randomSeed"><para>本帧随机种子，供 <c>random</c> 变量使用。</para><para>Per-frame random seed for the <c>random</c> variable.</para></param>
-    internal void Record(VkCommandBuffer cmd, int frameSlot, long frameNumber, float randomSeed)
+    internal void Record(VkCommandBuffer cmd, long frameNumber, float randomSeed)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if ((uint)frameSlot >= FrameSlotCount) throw new ArgumentOutOfRangeException(nameof(frameSlot), frameSlot, "帧槽索引超出范围。");
 
         for (int i = 0; i < _nodes.Count; i++)
         {
             Node node = _nodes[i];
+            ref Vector4 frameInfo = ref node.Uniform.Data[1];
+            frameInfo.X = frameNumber;
+            frameInfo.Y = randomSeed;
 
-            WriteHookUniforms(node, frameSlot, frameNumber, randomSeed);
-
-            TransitionToColorAttachment(cmd, node.OutputImage, node.OutputLayout);
+            if (node.OutputLayout != VkImageLayout.ColorAttachmentOptimal)
+                VulkanImageOperations.TransitionToColorAttachment(_context.DeviceApi, cmd, node.OutputImage, node.OutputLayout);
             node.OutputLayout = VkImageLayout.ColorAttachmentOptimal;
 
-            BeginPass(cmd, node.Framebuffer, node.OutputWidth, node.OutputHeight);
-            _context.DeviceApi.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Graphics, node.Pipeline);
-
-            _context.DeviceApi.vkCmdBindDescriptorSets(
-                cmd, VkPipelineBindPoint.Graphics, node.PipelineLayout, 0,
-                node.DescriptorSets.AsSpan(frameSlot, 1));
-
+            VulkanPipelineOperations.BeginPass(_context.DeviceApi, cmd, node.Framebuffer, node.RenderPass, node.Extent);
+            VulkanPipelineOperations.BindPipelineAndDescriptor(_context.DeviceApi, cmd, node.Pipeline, node.PipelineLayout, node.DescriptorSet);
             _context.DeviceApi.vkCmdDraw(cmd, FullscreenVertexCount, 1, 0, 0);
             _context.DeviceApi.vkCmdEndRenderPass(cmd);
 
             // 本节点输出可能被链内后续 Pass 采样，必须在下一节点录制前就转入只读布局；
             // 延迟到整条链结束会让后续 Pass 采样到仍处于附件布局的图像（验证层报 layout 不匹配）。
-            TransitionToShaderRead(cmd, node.OutputImage, node.OutputLayout);
+            VulkanImageOperations.TransitionToShaderRead(_context.DeviceApi, cmd, node.OutputImage, node.OutputLayout);
             node.OutputLayout = VkImageLayout.ShaderReadOnlyOptimal;
         }
     }
@@ -296,114 +245,86 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
         ReleaseNodes();
     }
 
-    private Node BuildNode(HookPlannedPass planned, ReadOnlySpan<byte> spirv, VkDescriptorSetLayout descriptorSetLayout)
+    /// <summary>
+    ///     <para>创建单帧槽的 Pass 资源。节点先登记，再由建图失败路径统一回收。</para>
+    ///     <para>Creates pass resources for one frame slot. Registration precedes allocation so build rollback owns partial nodes.</para>
+    /// </summary>
+    private Node BuildNode(
+        in HookPlannedPass planned, ReadOnlySpan<byte> spirv, VkDescriptorSetLayout descriptorSetLayout,
+        in VkPhysicalDeviceMemoryProperties memoryProperties)
     {
         VkDeviceApi deviceApi = _context.DeviceApi;
+        VkExtent2D extent = new((uint)planned.OutputWidth, (uint)planned.OutputHeight);
+        Node node = new(_renderPassCache.GetIntermediate(GraphFormat), extent);
+        _nodes.Add(node);
 
-        // 节点在 TryBuild 里 _nodes.Add 之后才对外可见，因此建图中途失败必须在此自行逆序回收：
-        // 任何一步抛出后，外层 ReleaseNodes 看不到这个半成品节点。
-        VkShaderModule fragmentModule   = VkShaderModule.Null;
-        VkPipelineLayout pipelineLayout = VkPipelineLayout.Null;
-        VkPipeline pipeline             = VkPipeline.Null;
-        VkImage image                   = VkImage.Null;
-        VkDeviceMemory memory           = VkDeviceMemory.Null;
-        VkSampler outputSampler         = VkSampler.Null;
-        VkImageView view                = VkImageView.Null;
-        VkFramebuffer framebuffer       = VkFramebuffer.Null;
-        VkDescriptorPool descriptorPool = VkDescriptorPool.Null;
-        UniformBlock uniform            = default;
-
+        VkShaderModule fragmentModule = CreateShaderModule(spirv);
         try
         {
-            fragmentModule   = CreateShaderModule(spirv);
-            pipelineLayout   = CreatePipelineLayout(descriptorSetLayout);
-
-            VkRenderPass renderPass = _renderPassCache.GetIntermediate(GraphFormat);
-            pipeline        = CreatePipeline(renderPass, pipelineLayout, fragmentModule, planned.PassIndex);
-            image           = CreateImage((uint)planned.OutputWidth, (uint)planned.OutputHeight);
-            memory          = AllocateAndBindMemory(deviceApi, image);
-            outputSampler   = CreateSampler(deviceApi);
-            view            = CreateImageView(deviceApi, image);
-            framebuffer     = CreateFramebuffer(renderPass, view, planned.OutputWidth, planned.OutputHeight);
-            descriptorPool  = CreateDescriptorPool(deviceApi, planned.Bindings.Count);
-
-            VkDescriptorSet[] descriptorSets = AllocateDescriptorSets(deviceApi, descriptorPool, descriptorSetLayout);
-            uniform = CreateUniformBlock(deviceApi);
-
-            Node node = new(planned, pipeline, pipelineLayout, image, memory, view, framebuffer,
-                            descriptorPool, descriptorSets, uniform, outputSampler);
-
-            BindNodeDescriptors(node);
-            WriteHookUniforms(node, 0, 0, 0f);
-            WriteHookUniforms(node, 1, 0, 0f);
-
-            return node;
-        }
-        catch
-        {
-            // 依赖逆序销毁：描述符集随池一起释放，framebuffer → view → sampler → image → memory，pipeline → pipelineLayout。
-            // AllocateAndBindMemory 与 CreateUniformBlock 已各自清理失败前分配的资源，这里只处理已成功返回的句柄。
-            uniform.Release(deviceApi);
-            if (descriptorPool.IsNotNull) deviceApi.vkDestroyDescriptorPool(descriptorPool);
-            if (framebuffer.IsNotNull) deviceApi.vkDestroyFramebuffer(framebuffer);
-            if (view.IsNotNull) deviceApi.vkDestroyImageView(view);
-            if (outputSampler.IsNotNull) deviceApi.vkDestroySampler(outputSampler);
-            if (image.IsNotNull) deviceApi.vkDestroyImage(image);
-            if (memory.IsNotNull) deviceApi.vkFreeMemory(memory);
-            if (pipeline.IsNotNull) deviceApi.vkDestroyPipeline(pipeline);
-            if (pipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(pipelineLayout);
-            throw;
+            node.PipelineLayout = CreatePipelineLayout(descriptorSetLayout);
+            node.Pipeline =
+                VulkanPipelineOperations.CreateFullscreenPipeline(deviceApi, node.RenderPass, node.PipelineLayout,
+                                                                  _vertexModule, fragmentModule, $"创建 hook Pass {planned.PassIndex} 图形管线失败。");
         }
         finally
         {
-            // 管线创建后不再需要模块，成功与失败路径都在此处统一销毁。
-            if (fragmentModule.IsNotNull) deviceApi.vkDestroyShaderModule(fragmentModule);
+            deviceApi.vkDestroyShaderModule(fragmentModule);
         }
+
+        (node.OutputImage, node.OutputMemory, node.OutputView) =
+            VulkanImageOperations.CreateColorImage(deviceApi, memoryProperties, extent, GraphFormat,
+                                                   VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled,
+                                                   imageError: $"创建 hook Pass 输出图像 {extent.width}x{extent.height} 失败。",
+                                                   allocationError: "为 hook Pass 输出图像分配内存失败。", bindError: "绑定 hook Pass 输出图像内存失败。",
+                                                   viewError: "创建 hook Pass 图像视图失败。",
+                                                   memoryTypeError: "未找到满足 hook Pass 输出图像要求的 DeviceLocal 内存类型。");
+        node.Framebuffer =
+            VulkanPipelineOperations.CreateFramebuffer(deviceApi, node.RenderPass, node.OutputView, extent, "创建 hook Pass 帧缓冲失败。");
+        node.DescriptorPool = CreateDescriptorPool(deviceApi, planned.Bindings.Count);
+        node.DescriptorSet =
+            VulkanPipelineOperations.AllocateDescriptorSet(deviceApi, node.DescriptorPool, descriptorSetLayout, "分配 hook Pass 描述符集失败。");
+        node.Uniform = CreateUniformBlock(deviceApi, memoryProperties);
+        return node;
     }
 
-    // 描述符集只在建图期写入一次：binding 0 为 UBO，binding 1..N 为已解析的输入纹理。
-    private void BindNodeDescriptors(Node node)
+    /// <summary>
+    ///     <para>建图时一次写入节点的 UBO 和全部采样绑定，描述符集随节点的池释放。</para>
+    ///     <para>Writes the node's UBO and all sampled bindings once at build time. Its pool owns the descriptor set.</para>
+    /// </summary>
+    private void BindNodeDescriptors(
+        Node node, IReadOnlyList<string> bindings, VkSampler sampler, Dictionary<string, VkImageView> views)
     {
-        int bindingCount = node.Plan.Bindings.Count;
-
-        // 每个帧槽绑定到自己的 UBO 切片；范围限制为该槽数据长度，避免着色器读到相邻槽。
-        VkDescriptorBufferInfo* bufferInfos = stackalloc VkDescriptorBufferInfo[FrameSlotCount];
-        for (int slot = 0; slot < FrameSlotCount; slot++)
+        int bindingCount = bindings.Count;
+        VkDescriptorBufferInfo bufferInfo = new()
         {
-            bufferInfos[slot] = new VkDescriptorBufferInfo
-            {
-                buffer = node.Uniform.Buffer,
-                offset = (ulong)node.Uniform.Stride * (ulong)slot,
-                range  = HookUniformDataSize,
-            };
-        }
+            buffer = node.Uniform.Buffer,
+            range  = HookUniformDataSize,
+        };
 
         VkDescriptorImageInfo* imageInfos = stackalloc VkDescriptorImageInfo[Math.Max(bindingCount, 1)];
         VkWriteDescriptorSet* writes = stackalloc VkWriteDescriptorSet[bindingCount + 1];
 
         writes[0] = new VkWriteDescriptorSet
         {
-            dstSet          = node.DescriptorSets[0],
+            dstSet          = node.DescriptorSet,
             dstBinding      = 0,
             descriptorCount = 1,
             descriptorType  = VkDescriptorType.UniformBuffer,
-            pBufferInfo     = &bufferInfos[0],
+            pBufferInfo     = &bufferInfo,
         };
 
         for (int i = 0; i < bindingCount; i++)
         {
-            Slot slot = _slots[node.Plan.Bindings[i]];
-
             imageInfos[i] = new VkDescriptorImageInfo
             {
-                sampler     = slot.Sampler,
-                imageView   = slot.View,
+                sampler     = sampler,
+                imageView   = views[bindings[i]],
                 imageLayout = VkImageLayout.ShaderReadOnlyOptimal,
             };
 
             writes[i + 1] = new VkWriteDescriptorSet
             {
-                dstSet          = node.DescriptorSets[0],
+                dstSet          = node.DescriptorSet,
                 dstBinding      = 1 + (uint)i,
                 descriptorCount = 1,
                 descriptorType  = VkDescriptorType.CombinedImageSampler,
@@ -412,155 +333,102 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
         }
 
         _context.DeviceApi.vkUpdateDescriptorSets((uint)(bindingCount + 1), writes, 0, null);
-
-        // 第二个帧槽的描述符集内容相同，只有 UBO 偏移不同，因此替换目标集与 bufferInfo 后重放同一批写入。
-        if (node.DescriptorSets[1].IsNotNull)
-        {
-            writes[0].pBufferInfo = &bufferInfos[1];
-            for (int i = 0; i <= bindingCount; i++) writes[i].dstSet = node.DescriptorSets[1];
-            _context.DeviceApi.vkUpdateDescriptorSets((uint)(bindingCount + 1), writes, 0, null);
-        }
     }
 
-    // 每帧只写入已持久映射的 UBO 副本：OUTPUT 信息、frame/random/对齐偏移与各绑定尺寸及其倒数。
-    // OUTPUT_size 必须是最终呈现目标尺寸，与 //!WIDTH 求值保持同一套；缺失任一维时整体回退该 Pass 输出尺寸，避免宽高混用两套来源。
-    private void WriteHookUniforms(Node node, int frameSlot, long frameNumber, float randomSeed)
+    /// <summary>
+    ///     <para>建图时写入固定尺寸、对齐偏移和纹理信息。录制时仅更新 <c>uFrameInfo.xy</c>。</para>
+    ///     <para>Writes fixed sizes, alignment and texture data at build time. Only <c>uFrameInfo.xy</c> changes when recording.</para>
+    /// </summary>
+    private static void InitializeUniforms(UniformBlock uniform, in HookPlannedPass planned, VkExtent2D outputExtent)
     {
-        int outputWidth  = (int)_outputExtent.width;
-        int outputHeight = (int)_outputExtent.height;
+        // OUTPUT_size 使用呈现目标尺寸，缺失任一维时整体回退到本 Pass 的输出尺寸。
+        int outputWidth  = (int)outputExtent.width;
+        int outputHeight = (int)outputExtent.height;
         if (outputWidth == 0 || outputHeight == 0)
         {
-            outputWidth  = node.OutputWidth;
-            outputHeight = node.OutputHeight;
+            outputWidth  = planned.OutputWidth;
+            outputHeight = planned.OutputHeight;
         }
 
-        Span<Vector4> data = stackalloc Vector4[2 + TexInfoArrayLength];
+        Span<Vector4> data = uniform.Data;
         data[0] = new Vector4(outputWidth, outputHeight,
                               outputWidth > 0 ? 1f / outputWidth : 0f,
                               outputHeight > 0 ? 1f / outputHeight : 0f);
-        data[1] = new Vector4(frameNumber, randomSeed, node.Plan.AlignOffset.X, node.Plan.AlignOffset.Y);
+        data[1] = new Vector4(0f, 0f, planned.AlignOffset.X, planned.AlignOffset.Y);
 
-        for (int i = 0; i < node.Plan.BindingTextureInfo.Count && i < TexInfoArrayLength; i++)
-        {
-            data[2 + i] = node.Plan.BindingTextureInfo[i];
-        }
-
-        byte* destination = (byte*)node.Uniform.MappedPointer + node.Uniform.Stride * frameSlot;
-        fixed (Vector4* source = data)
-        {
-            Buffer.MemoryCopy(source, destination, node.Uniform.Stride, HookUniformDataSize);
-        }
+        int count = Math.Min(planned.BindingTextureInfo.Count, TexInfoArrayLength);
+        for (int i = 0; i < count; i++) data[2 + i] = planned.BindingTextureInfo[i];
+        data[(2 + count)..].Clear();
     }
 
-    private UniformBlock CreateUniformBlock(VkDeviceApi deviceApi)
+    /// <summary>
+    ///     <para>创建持久映射的单节点 UBO，失败时只释放已经成功取得的资源。</para>
+    ///     <para>Creates one persistently mapped UBO per node and releases only acquired resources on failure.</para>
+    /// </summary>
+    private static UniformBlock CreateUniformBlock(VkDeviceApi deviceApi, in VkPhysicalDeviceMemoryProperties memoryProperties)
     {
-        // 两个帧槽共用一块缓冲，第二个槽必须按设备的 minUniformBufferOffsetAlignment 对齐才能作为 UBO 绑定偏移；
-        // 直接按数据长度切片在多数设备上（对齐要求 256）不合法。
-        uint stride = AlignUp(HookUniformDataSize, ResolveUniformBufferOffsetAlignment());
-
         VkBufferCreateInfo bufferInfo = new()
         {
-            size        = stride * FrameSlotCount,
+            size        = HookUniformDataSize,
             usage       = VkBufferUsageFlags.UniformBuffer,
             sharingMode = VkSharingMode.Exclusive,
         };
 
-        VkResult createResult = deviceApi.vkCreateBuffer(in bufferInfo, out VkBuffer buffer);
-        VulkanApi.CheckResult(createResult, "创建 hook UBO 失败。");
-
-        deviceApi.vkGetBufferMemoryRequirements(buffer, out VkMemoryRequirements requirements);
-        _context.InstanceApi.vkGetPhysicalDeviceMemoryProperties(
-            _context.PhysicalDevice, out VkPhysicalDeviceMemoryProperties memoryProperties);
-
-        VkMemoryAllocateInfo allocateInfo = new()
+        VulkanApi.CheckResult(deviceApi.vkCreateBuffer(in bufferInfo, out VkBuffer buffer), "创建 hook UBO 失败。");
+        UniformBlock uniform = new() { Buffer = buffer };
+        try
         {
-            allocationSize  = requirements.size,
-            memoryTypeIndex = FindHostVisibleMemoryType(requirements.memoryTypeBits, memoryProperties),
-        };
+            deviceApi.vkGetBufferMemoryRequirements(buffer, out VkMemoryRequirements requirements);
+            const VkMemoryPropertyFlags flags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent;
+            VkMemoryAllocateInfo allocateInfo = new()
+            {
+                allocationSize  = requirements.size,
+                memoryTypeIndex = VulkanImageOperations.FindMemoryType(requirements.memoryTypeBits, flags, memoryProperties,
+                                                                       "未找到满足 hook UBO 要求的 HostVisible|HostCoherent 内存类型。"),
+            };
 
-        VkResult allocateResult = deviceApi.vkAllocateMemory(&allocateInfo, out VkDeviceMemory memory);
-        if (allocateResult != VkResult.Success)
-        {
-            deviceApi.vkDestroyBuffer(buffer);
-            VulkanApi.CheckResult(allocateResult, "为 hook UBO 分配内存失败。");
+            VulkanApi.CheckResult(deviceApi.vkAllocateMemory(&allocateInfo, out VkDeviceMemory memory), "为 hook UBO 分配内存失败。");
+            uniform.Memory = memory;
+            VulkanApi.CheckResult(deviceApi.vkBindBufferMemory(buffer, memory, 0), "绑定 hook UBO 内存失败。");
+
+            void* mapped = null;
+            VkResult result = deviceApi.vkMapMemory(memory, 0, VulkanApi.VK_WHOLE_SIZE, VkMemoryMapFlags.None, &mapped);
+            VulkanApi.CheckResult(result, "映射 hook UBO 内存失败。");
+            uniform.MappedPointer = mapped;
+            return uniform;
         }
-
-        VkResult bindResult = deviceApi.vkBindBufferMemory(buffer, memory, 0);
-        if (bindResult != VkResult.Success)
+        catch
         {
-            deviceApi.vkFreeMemory(memory);
-            deviceApi.vkDestroyBuffer(buffer);
-            VulkanApi.CheckResult(bindResult, "绑定 hook UBO 内存失败。");
+            uniform.Release(deviceApi);
+            throw;
         }
-
-        void* mapped = null;
-        VkResult mapResult = deviceApi.vkMapMemory(memory, 0, VulkanApi.VK_WHOLE_SIZE, VkMemoryMapFlags.None, &mapped);
-        if (mapResult != VkResult.Success)
-        {
-            deviceApi.vkFreeMemory(memory);
-            deviceApi.vkDestroyBuffer(buffer);
-            VulkanApi.CheckResult(mapResult, "映射 hook UBO 内存失败。");
-        }
-
-        return new UniformBlock(buffer, memory, (IntPtr)mapped, stride);
     }
 
-    // 每个 Pass 的 UBO 都按设备对齐要求切片，第二个帧槽以 stride 为描述符偏移。
-    private uint ResolveUniformBufferOffsetAlignment()
-    {
-        if (_uniformOffsetAlignment > 0) return _uniformOffsetAlignment;
-
-        VkPhysicalDeviceLimits limits = _context.InstanceApi
-            .vkGetPhysicalDeviceProperties(_context.PhysicalDevice).limits;
-        ulong alignment = limits.minUniformBufferOffsetAlignment;
-        if (alignment == 0) alignment = 1;
-
-        _uniformOffsetAlignment = alignment > uint.MaxValue ? uint.MaxValue : (uint)alignment;
-        return _uniformOffsetAlignment;
-    }
-
-    private static uint AlignUp(uint value, uint alignment) =>
-        alignment <= 1 ? value : checked((value + alignment - 1) / alignment * alignment);
-
-    private static uint FindHostVisibleMemoryType(uint memoryTypeBits, VkPhysicalDeviceMemoryProperties memoryProperties)
-    {
-        for (int i = 0; i < memoryProperties.memoryTypeCount; i++)
-        {
-            if ((memoryTypeBits & (1u << i)) == 0) continue;
-
-            VkMemoryPropertyFlags flags = memoryProperties.memoryTypes[i].propertyFlags;
-            if ((flags & VkMemoryPropertyFlags.HostVisible) != 0 && (flags & VkMemoryPropertyFlags.HostCoherent) != 0)
-                return (uint)i;
-        }
-
-        throw new NotSupportedException("未找到满足 hook UBO 要求的 HostVisible|HostCoherent 内存类型。");
-    }
-
+    /// <summary>
+    ///     <para>释放完整或部分构建的节点并清空阶段绑定。</para>
+    ///     <para>Releases complete or partially built nodes and clears stage bindings.</para>
+    /// </summary>
     private void ReleaseNodes()
     {
-        bool hasDevice = _context.HasDevice;
-
-        for (int i = 0; i < _nodes.Count; i++)
+        if (_context.HasDevice)
         {
-            Node node = _nodes[i];
-            if (!hasDevice) continue;
-
             VkDeviceApi deviceApi = _context.DeviceApi;
-            node.Uniform.Release(deviceApi);
-            if (node.DescriptorPool.IsNotNull) deviceApi.vkDestroyDescriptorPool(node.DescriptorPool);
-            if (node.Framebuffer.IsNotNull) deviceApi.vkDestroyFramebuffer(node.Framebuffer);
-            if (node.OutputView.IsNotNull) deviceApi.vkDestroyImageView(node.OutputView);
-            if (node.OutputSampler.IsNotNull) deviceApi.vkDestroySampler(node.OutputSampler);
-            if (node.OutputImage.IsNotNull) deviceApi.vkDestroyImage(node.OutputImage);
-            if (node.OutputMemory.IsNotNull) deviceApi.vkFreeMemory(node.OutputMemory);
-            if (node.Pipeline.IsNotNull) deviceApi.vkDestroyPipeline(node.Pipeline);
-            if (node.PipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(node.PipelineLayout);
+            for (int i = _nodes.Count - 1; i >= 0; i--)
+            {
+                Node node = _nodes[i];
+                if (node.DescriptorPool.IsNotNull) deviceApi.vkDestroyDescriptorPool(node.DescriptorPool);
+                node.Uniform.Release(deviceApi);
+                if (node.Framebuffer.IsNotNull) deviceApi.vkDestroyFramebuffer(node.Framebuffer);
+                if (node.OutputView.IsNotNull) deviceApi.vkDestroyImageView(node.OutputView);
+                if (node.OutputImage.IsNotNull) deviceApi.vkDestroyImage(node.OutputImage);
+                if (node.OutputMemory.IsNotNull) deviceApi.vkFreeMemory(node.OutputMemory);
+                if (node.Pipeline.IsNotNull) deviceApi.vkDestroyPipeline(node.Pipeline);
+                if (node.PipelineLayout.IsNotNull) deviceApi.vkDestroyPipelineLayout(node.PipelineLayout);
+            }
         }
 
         _nodes.Clear();
-        _slots.Clear();
-        _outputSlot            = null;
-        RequiredSampledBindings = 0;
+        Output = default;
     }
 
     private static string StageMainName(MpvHookStage stage) => stage == MpvHookStage.Luma ? "LUMA" : "MAIN";
@@ -572,15 +440,16 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
         return module;
     }
 
+    /// <summary>
+    ///     <para>为节点的唯一描述符集创建管线布局。</para>
+    ///     <para>Creates the pipeline layout for the node's single descriptor set.</para>
+    /// </summary>
     private VkPipelineLayout CreatePipelineLayout(VkDescriptorSetLayout descriptorSetLayout)
     {
-        VkDescriptorSetLayout* setLayouts = stackalloc VkDescriptorSetLayout[1];
-        setLayouts[0] = descriptorSetLayout;
-
         VkPipelineLayoutCreateInfo createInfo = new()
         {
             setLayoutCount = 1,
-            pSetLayouts    = setLayouts,
+            pSetLayouts    = &descriptorSetLayout,
         };
 
         VkResult result = _context.DeviceApi.vkCreatePipelineLayout(in createInfo, out VkPipelineLayout layout);
@@ -588,230 +457,20 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
         return layout;
     }
 
-    private VkPipeline CreatePipeline(
-        VkRenderPass renderPass, VkPipelineLayout pipelineLayout, VkShaderModule fragmentModule, int passIndex)
-    {
-        VkPipelineShaderStageCreateInfo* stages = stackalloc VkPipelineShaderStageCreateInfo[2];
-
-        fixed (byte* entryPoint = s_mainEntryPoint)
-        {
-            stages[0] = new VkPipelineShaderStageCreateInfo
-            {
-                stage  = VkShaderStageFlags.Vertex,
-                module = _vertexModule,
-                pName  = entryPoint,
-            };
-
-            stages[1] = new VkPipelineShaderStageCreateInfo
-            {
-                stage  = VkShaderStageFlags.Fragment,
-                module = fragmentModule,
-                pName  = entryPoint,
-            };
-
-            VkPipelineVertexInputStateCreateInfo vertexInput = new();
-            VkPipelineInputAssemblyStateCreateInfo inputAssembly = new()
-            {
-                topology               = VkPrimitiveTopology.TriangleList,
-                primitiveRestartEnable = false,
-            };
-            VkPipelineViewportStateCreateInfo viewportState = new() { viewportCount = 1, scissorCount = 1 };
-            VkPipelineRasterizationStateCreateInfo rasterization = new()
-            {
-                depthClampEnable        = false,
-                rasterizerDiscardEnable = false,
-                polygonMode             = VkPolygonMode.Fill,
-                cullMode                = VkCullModeFlags.None,
-                frontFace               = VkFrontFace.CounterClockwise,
-                depthBiasEnable         = false,
-                lineWidth               = 1f,
-            };
-            VkPipelineMultisampleStateCreateInfo multisample = new()
-            {
-                rasterizationSamples = VkSampleCountFlags.Count1,
-                sampleShadingEnable  = false,
-            };
-            VkPipelineColorBlendAttachmentState blendAttachment = new()
-            {
-                blendEnable         = false,
-                srcColorBlendFactor = VkBlendFactor.One,
-                dstColorBlendFactor = VkBlendFactor.Zero,
-                colorBlendOp        = VkBlendOp.Add,
-                srcAlphaBlendFactor = VkBlendFactor.One,
-                dstAlphaBlendFactor = VkBlendFactor.Zero,
-                alphaBlendOp        = VkBlendOp.Add,
-                colorWriteMask      = VkColorComponentFlags.All,
-            };
-            VkPipelineColorBlendStateCreateInfo colorBlend = new()
-            {
-                logicOpEnable   = false,
-                logicOp         = VkLogicOp.Copy,
-                attachmentCount = 1,
-                pAttachments    = &blendAttachment,
-            };
-
-            VkDynamicState* dynamicStates = stackalloc VkDynamicState[2];
-            dynamicStates[0] = VkDynamicState.Viewport;
-            dynamicStates[1] = VkDynamicState.Scissor;
-
-            VkPipelineDynamicStateCreateInfo dynamicState = new()
-            {
-                dynamicStateCount = 2,
-                pDynamicStates    = dynamicStates,
-            };
-
-            VkGraphicsPipelineCreateInfo createInfo = new()
-            {
-                stageCount          = 2,
-                pStages             = stages,
-                pVertexInputState   = &vertexInput,
-                pInputAssemblyState = &inputAssembly,
-                pViewportState      = &viewportState,
-                pRasterizationState = &rasterization,
-                pMultisampleState   = &multisample,
-                pColorBlendState    = &colorBlend,
-                pDynamicState       = &dynamicState,
-                layout              = pipelineLayout,
-                renderPass          = renderPass,
-                subpass             = 0,
-                basePipelineHandle  = VkPipeline.Null,
-                basePipelineIndex   = -1,
-            };
-
-            VkPipeline pipeline = VkPipeline.Null;
-            VkResult result = _context.DeviceApi.vkCreateGraphicsPipelines(VkPipelineCache.Null, 1, &createInfo, &pipeline);
-            VulkanApi.CheckResult(result, $"创建 hook Pass {passIndex} 图形管线失败。");
-            return pipeline;
-        }
-    }
-
-    private VkImage CreateImage(uint width, uint height)
-    {
-        VkImageCreateInfo createInfo = new()
-        {
-            imageType     = VkImageType.Image2D,
-            format        = GraphFormat,
-            extent        = new VkExtent3D(width, height, 1),
-            mipLevels     = 1,
-            arrayLayers   = 1,
-            samples       = VkSampleCountFlags.Count1,
-            tiling        = VkImageTiling.Optimal,
-            usage         = VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled,
-            sharingMode   = VkSharingMode.Exclusive,
-            initialLayout = VkImageLayout.Undefined,
-        };
-
-        VkResult result = _context.DeviceApi.vkCreateImage(in createInfo, out VkImage image);
-        VulkanApi.CheckResult(result, $"创建 hook Pass 输出图像 {width}x{height} 失败。");
-        return image;
-    }
-
-    private VkDeviceMemory AllocateAndBindMemory(VkDeviceApi deviceApi, VkImage image)
-    {
-        deviceApi.vkGetImageMemoryRequirements(image, out VkMemoryRequirements requirements);
-
-        _context.InstanceApi.vkGetPhysicalDeviceMemoryProperties(
-            _context.PhysicalDevice, out VkPhysicalDeviceMemoryProperties memoryProperties);
-
-        VkMemoryAllocateInfo allocateInfo = new()
-        {
-            allocationSize  = requirements.size,
-            memoryTypeIndex = FindDeviceLocalMemoryType(requirements.memoryTypeBits, memoryProperties),
-        };
-
-        VkResult result = deviceApi.vkAllocateMemory(&allocateInfo, out VkDeviceMemory memory);
-        VulkanApi.CheckResult(result, "为 hook Pass 输出图像分配内存失败。");
-
-        VkResult bindResult = deviceApi.vkBindImageMemory(image, memory, 0);
-        if (bindResult != VkResult.Success)
-        {
-            deviceApi.vkFreeMemory(memory);
-            VulkanApi.CheckResult(bindResult, "绑定 hook Pass 输出图像内存失败。");
-        }
-
-        return memory;
-    }
-
-    private static uint FindDeviceLocalMemoryType(uint memoryTypeBits, VkPhysicalDeviceMemoryProperties memoryProperties)
-    {
-        for (int i = 0; i < memoryProperties.memoryTypeCount; i++)
-        {
-            if ((memoryTypeBits & (1u << i)) == 0) continue;
-            if ((memoryProperties.memoryTypes[i].propertyFlags & VkMemoryPropertyFlags.DeviceLocal) != 0) return (uint)i;
-        }
-
-        throw new NotSupportedException("未找到满足 hook Pass 输出图像要求的 DeviceLocal 内存类型。");
-    }
-
-    private static VkSampler CreateSampler(VkDeviceApi deviceApi)
-    {
-        VkSamplerCreateInfo createInfo = new()
-        {
-            magFilter        = VkFilter.Linear,
-            minFilter        = VkFilter.Linear,
-            mipmapMode       = VkSamplerMipmapMode.Linear,
-            addressModeU     = VkSamplerAddressMode.ClampToEdge,
-            addressModeV     = VkSamplerAddressMode.ClampToEdge,
-            addressModeW     = VkSamplerAddressMode.ClampToEdge,
-            mipLodBias       = 0f,
-            anisotropyEnable = false,
-            maxAnisotropy    = 1f,
-            compareEnable    = false,
-            compareOp        = VkCompareOp.Always,
-            minLod           = 0f,
-            maxLod           = 0f,
-            borderColor      = VkBorderColor.FloatOpaqueBlack,
-        };
-
-        VkResult result = deviceApi.vkCreateSampler(in createInfo, out VkSampler sampler);
-        VulkanApi.CheckResult(result, "创建 hook Pass 采样器失败。");
-        return sampler;
-    }
-
-    private static VkImageView CreateImageView(VkDeviceApi deviceApi, VkImage image)
-    {
-        VkImageViewCreateInfo createInfo = new()
-        {
-            image            = image,
-            viewType         = VkImageViewType.Image2D,
-            format           = GraphFormat,
-            components       = VkComponentMapping.Identity,
-            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
-        };
-
-        VkResult result = deviceApi.vkCreateImageView(in createInfo, out VkImageView view);
-        VulkanApi.CheckResult(result, "创建 hook Pass 图像视图失败。");
-        return view;
-    }
-
-    private VkFramebuffer CreateFramebuffer(VkRenderPass renderPass, VkImageView view, int width, int height)
-    {
-        VkFramebufferCreateInfo createInfo = new()
-        {
-            renderPass      = renderPass,
-            attachmentCount = 1,
-            pAttachments    = &view,
-            width           = (uint)width,
-            height          = (uint)height,
-            layers          = 1,
-        };
-
-        VkResult result = _context.DeviceApi.vkCreateFramebuffer(in createInfo, out VkFramebuffer framebuffer);
-        VulkanApi.CheckResult(result, "创建 hook Pass 帧缓冲失败。");
-        return framebuffer;
-    }
-
+    /// <summary>
+    ///     <para>为节点的唯一描述符集预留一个 UBO 及实际需要的纹理绑定。</para>
+    ///     <para>Reserves one UBO and the required texture bindings for the node's single descriptor set.</para>
+    /// </summary>
     private static VkDescriptorPool CreateDescriptorPool(VkDeviceApi deviceApi, int sampledBindingCount)
     {
         VkDescriptorPoolSize* poolSizes = stackalloc VkDescriptorPoolSize[2];
-        poolSizes[0] = new VkDescriptorPoolSize(VkDescriptorType.UniformBuffer, FrameSlotCount);
-        poolSizes[1] = new VkDescriptorPoolSize(
-            VkDescriptorType.CombinedImageSampler, (uint)(Math.Max(sampledBindingCount, 1) * FrameSlotCount));
+        poolSizes[0] = new VkDescriptorPoolSize(VkDescriptorType.UniformBuffer, 1);
+        poolSizes[1] = new VkDescriptorPoolSize(VkDescriptorType.CombinedImageSampler, (uint)sampledBindingCount);
 
         VkDescriptorPoolCreateInfo createInfo = new()
         {
-            maxSets       = FrameSlotCount,
-            poolSizeCount = 2,
+            maxSets       = 1,
+            poolSizeCount = sampledBindingCount == 0 ? 1u : 2u,
             pPoolSizes    = poolSizes,
         };
 
@@ -820,164 +479,64 @@ internal sealed unsafe class VulkanHookStageGraph : IDisposable
         return pool;
     }
 
-    private static VkDescriptorSet[] AllocateDescriptorSets(
-        VkDeviceApi deviceApi, VkDescriptorPool pool, VkDescriptorSetLayout layout)
-    {
-        VkDescriptorSetLayout* setLayouts = stackalloc VkDescriptorSetLayout[FrameSlotCount];
-        for (int i = 0; i < FrameSlotCount; i++) setLayouts[i] = layout;
-
-        VkDescriptorSetAllocateInfo allocateInfo = new()
-        {
-            descriptorPool     = pool,
-            descriptorSetCount = FrameSlotCount,
-            pSetLayouts        = setLayouts,
-        };
-
-        VkDescriptorSet* sets = stackalloc VkDescriptorSet[FrameSlotCount];
-        VkResult result = deviceApi.vkAllocateDescriptorSets(allocateInfo, sets);
-        VulkanApi.CheckResult(result, "分配 hook Pass 描述符集失败。");
-
-        VkDescriptorSet[] managed = new VkDescriptorSet[FrameSlotCount];
-        for (int i = 0; i < FrameSlotCount; i++) managed[i] = sets[i];
-        return managed;
-    }
-
-    private void TransitionToColorAttachment(VkCommandBuffer cmd, VkImage image, VkImageLayout current)
-    {
-        if (current == VkImageLayout.ColorAttachmentOptimal) return;
-
-        bool fromShaderRead = current == VkImageLayout.ShaderReadOnlyOptimal;
-
-        RecordImageBarrier(cmd, image,
-                           fromShaderRead ? VkPipelineStageFlags.FragmentShader : VkPipelineStageFlags.TopOfPipe,
-                           fromShaderRead ? VkAccessFlags.ShaderRead : VkAccessFlags.None,
-                           VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
-                           current, VkImageLayout.ColorAttachmentOptimal);
-    }
-
-    private void TransitionToShaderRead(VkCommandBuffer cmd, VkImage image, VkImageLayout current)
-    {
-        RecordImageBarrier(cmd, image,
-                           VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
-                           VkPipelineStageFlags.FragmentShader, VkAccessFlags.ShaderRead,
-                           current, VkImageLayout.ShaderReadOnlyOptimal);
-    }
-
-    private void RecordImageBarrier(
-        VkCommandBuffer cmd, VkImage image, VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
-        VkPipelineStageFlags dstStage, VkAccessFlags dstAccess, VkImageLayout oldLayout, VkImageLayout newLayout)
-    {
-        Span<VkImageMemoryBarrier> barriers = stackalloc VkImageMemoryBarrier[1];
-        barriers[0] = new VkImageMemoryBarrier
-        {
-            srcAccessMask       = srcAccess,
-            dstAccessMask       = dstAccess,
-            oldLayout           = oldLayout,
-            newLayout           = newLayout,
-            srcQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-            dstQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-            image               = image,
-            subresourceRange    = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
-        };
-
-        _context.DeviceApi.vkCmdPipelineBarrier(cmd, srcStage, dstStage, VkDependencyFlags.None,
-                                                Span<VkMemoryBarrier>.Empty, Span<VkBufferMemoryBarrier>.Empty, barriers);
-    }
-
-    private void BeginPass(VkCommandBuffer cmd, VkFramebuffer framebuffer, int width, int height)
-    {
-        VkClearValue clearValue = new(0f, 0f, 0f, 1f);
-
-        VkRenderPassBeginInfo beginInfo = new()
-        {
-            renderPass      = _renderPassCache.GetIntermediate(GraphFormat),
-            framebuffer     = framebuffer,
-            renderArea      = new VkRect2D(0, 0, (uint)width, (uint)height),
-            clearValueCount = 1,
-            pClearValues    = &clearValue,
-        };
-
-        _context.DeviceApi.vkCmdBeginRenderPass(cmd, &beginInfo, VkSubpassContents.Inline);
-        _context.DeviceApi.vkCmdSetViewport(cmd, 0, new VkViewport(0f, 0f, width, height, 0f, 1f));
-        _context.DeviceApi.vkCmdSetScissor(cmd, 0, new VkRect2D(0, 0, (uint)width, (uint)height));
-    }
-
     /// <summary>
-    ///     <para>阶段图上可引用的纹理槽：图像、视图与采样描述符集，以及该槽当前尺寸。</para>
-    ///     <para>A texture slot referenceable from the stage graph: image, view, sampled descriptor set, and current size.</para>
+    ///     <para>借用阶段输入或输出的采样视图及其像素尺寸。</para>
+    ///     <para>A borrowed stage input or output view with its pixel dimensions.</para>
     /// </summary>
-    /// <param name="Image"><para>纹理图像。</para><para>The texture image.</para></param>
     /// <param name="View"><para>图像视图。</para><para>The image view.</para></param>
-    /// <param name="Sampler"><para>与视图布局匹配的采样器。</para><para>The sampler matching the view layout.</para></param>
-    /// <param name="DescriptorSet"><para>首帧槽的采样描述符集。</para><para>The sampled descriptor set of the first frame slot.</para></param>
     /// <param name="Width"><para>纹理宽度（像素）。</para><para>Texture width in pixels.</para></param>
     /// <param name="Height"><para>纹理高度（像素）。</para><para>Texture height in pixels.</para></param>
-    internal readonly record struct Slot(
-        VkImage Image, VkImageView View, VkSampler Sampler, VkDescriptorSet DescriptorSet, int Width, int Height);
+    internal readonly record struct Slot(VkImageView View, int Width, int Height);
 
     /// <summary>
     ///     <para>阶段开始前已存在的命名纹理槽，用于把 <c>LUMA</c> 阶段输出暴露给 <c>MAIN</c> 阶段的 <c>//!BIND LUMA</c>。</para>
     ///     <para>A named texture slot that already exists before the stage starts, exposing the <c>LUMA</c> stage output to <c>//!BIND LUMA</c> in the <c>MAIN</c> stage.</para>
     /// </summary>
-    internal readonly record struct NamedSlot(string Name, Slot Value);
+    internal readonly record struct NamedSlot(string Name, VkImageView View);
 
-    private sealed class Node
+    /// <summary>
+    ///     <para>单帧槽中一个 Pass 的资源。渲染通道由缓存持有，描述符集由节点的池持有。</para>
+    ///     <para>Resources for one pass in one frame slot. The cache owns the render pass and the node's pool owns the descriptor set.</para>
+    /// </summary>
+    private sealed class Node(VkRenderPass renderPass, VkExtent2D extent)
     {
-        internal Node(
-            HookPlannedPass plan, VkPipeline pipeline, VkPipelineLayout pipelineLayout,
-            VkImage outputImage, VkDeviceMemory outputMemory, VkImageView outputView, VkFramebuffer framebuffer,
-            VkDescriptorPool descriptorPool, VkDescriptorSet[] descriptorSets, UniformBlock uniform, VkSampler outputSampler)
-        {
-            Plan           = plan;
-            Pipeline       = pipeline;
-            PipelineLayout = pipelineLayout;
-            OutputImage    = outputImage;
-            OutputMemory   = outputMemory;
-            OutputView     = outputView;
-            OutputSampler  = outputSampler;
-            Framebuffer    = framebuffer;
-            DescriptorPool = descriptorPool;
-            DescriptorSets = descriptorSets;
-            DescriptorSet  = descriptorSets[0];
-            Uniform        = uniform;
-        }
-
-        internal HookPlannedPass Plan { get; }
-
-        internal VkPipeline Pipeline { get; }
-
-        internal VkPipelineLayout PipelineLayout { get; }
-
-        internal VkImage OutputImage { get; }
-
-        internal VkDeviceMemory OutputMemory { get; }
-
-        internal VkImageView OutputView { get; }
-
-        internal VkSampler OutputSampler { get; }
-
-        internal VkFramebuffer Framebuffer { get; }
-
-        internal VkDescriptorPool DescriptorPool { get; }
-
-        internal VkDescriptorSet[] DescriptorSets { get; }
-
-        internal VkDescriptorSet DescriptorSet { get; }
-
-        internal UniformBlock Uniform { get; }
-
-        internal VkImageLayout OutputLayout { get; set; } = VkImageLayout.Undefined;
-
-        internal int OutputWidth => Plan.OutputWidth;
-
-        internal int OutputHeight => Plan.OutputHeight;
+        internal readonly VkRenderPass RenderPass = renderPass;
+        internal readonly VkExtent2D Extent = extent;
+        internal VkPipeline Pipeline;
+        internal VkPipelineLayout PipelineLayout;
+        internal VkImage OutputImage;
+        internal VkDeviceMemory OutputMemory;
+        internal VkImageView OutputView;
+        internal VkImageLayout OutputLayout = VkImageLayout.Undefined;
+        internal VkFramebuffer Framebuffer;
+        internal VkDescriptorPool DescriptorPool;
+        internal VkDescriptorSet DescriptorSet;
+        internal UniformBlock Uniform;
     }
 
-    private readonly record struct UniformBlock(VkBuffer Buffer, VkDeviceMemory Memory, IntPtr MappedPointer, uint Stride)
+    /// <summary>
+    ///     <para>节点独占的持久映射缓冲，按资源取得顺序登记句柄。</para>
+    ///     <para>A persistently mapped buffer owned by one node. Handles are recorded as they are acquired.</para>
+    /// </summary>
+    private struct UniformBlock
     {
-        internal void Release(VkDeviceApi deviceApi)
+        internal VkBuffer Buffer;
+        internal VkDeviceMemory Memory;
+        internal void* MappedPointer;
+
+        /// <summary>
+        ///     <para>从零偏移开始的完整 std140 数据区。</para>
+        ///     <para>The complete std140 data region starting at offset zero.</para>
+        /// </summary>
+        internal readonly Span<Vector4> Data => new(MappedPointer, 2 + TexInfoArrayLength);
+
+        /// <summary>
+        ///     <para>解除已有映射后销毁缓冲，最后释放内存。</para>
+        ///     <para>Unmaps any active mapping, destroys the buffer and then frees its memory.</para>
+        /// </summary>
+        internal readonly void Release(VkDeviceApi deviceApi)
         {
-            if (MappedPointer != IntPtr.Zero) deviceApi.vkUnmapMemory(Memory);
+            if (MappedPointer != null) deviceApi.vkUnmapMemory(Memory);
             if (Buffer.IsNotNull) deviceApi.vkDestroyBuffer(Buffer);
             if (Memory.IsNotNull) deviceApi.vkFreeMemory(Memory);
         }

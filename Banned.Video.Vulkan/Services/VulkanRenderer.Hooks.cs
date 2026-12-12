@@ -503,7 +503,7 @@ internal sealed unsafe partial class VulkanRenderer
         TransitionLumaInputToShaderRead(cmd, frameSlot);
 
         float randomSeed = NextRandomSeed();
-        for (int i = 0; i < chain.Length; i++) chain[i].Record(cmd, frameSlot, _hookFrameNumber, randomSeed);
+        for (int i = 0; i < chain.Length; i++) chain[i].Record(cmd, _hookFrameNumber, randomSeed);
     }
 
     /// <summary>
@@ -517,7 +517,7 @@ internal sealed unsafe partial class VulkanRenderer
         // 只加载 MAIN 脚本时 LUMA 阶段不录制，帧号与种子必须在这里推进；两个阶段共用同一帧的推进结果。
         float randomSeed = NextRandomSeed();
         VulkanHookStageGraph[] chain = _mainChains[frameSlot];
-        for (int i = 0; i < chain.Length; i++) chain[i].Record(cmd, frameSlot, _hookFrameNumber, randomSeed);
+        for (int i = 0; i < chain.Length; i++) chain[i].Record(cmd, _hookFrameNumber, randomSeed);
     }
 
     // 每帧只在第一次进入 hook 录制时推进帧序号并生成随机种子，LUMA 与 MAIN 共用同一帧的帧号与种子。
@@ -752,16 +752,9 @@ internal sealed unsafe partial class VulkanRenderer
         IReadOnlyList<VulkanHookStageGraph.NamedSlot>? externalGraphSlots = null;
         if (stage == MpvHookStage.Main && context.LumaChains is { } lumaChains)
         {
-            VulkanHookStageGraph[] lumaChain = lumaChains[slot];
-            VulkanHookStageGraph last = lumaChain[lumaChain.Length - 1];
-
-            externalPlanSlots = [new HookExternalSlot(LumaSlotName, last.OutputWidth, last.OutputHeight)];
-            externalGraphSlots =
-            [
-                new VulkanHookStageGraph.NamedSlot(LumaSlotName,
-                    new VulkanHookStageGraph.Slot(VkImage.Null, last.OutputView, graph.Sampler,
-                                                  last.OutputDescriptor, last.OutputWidth, last.OutputHeight)),
-            ];
+            VulkanHookStageGraph.Slot luma = lumaChains[slot][^1].Output;
+            externalPlanSlots = [new HookExternalSlot(LumaSlotName, luma.Width, luma.Height)];
+            externalGraphSlots = [new VulkanHookStageGraph.NamedSlot(LumaSlotName, luma.View)];
         }
 
         try
@@ -802,11 +795,10 @@ internal sealed unsafe partial class VulkanRenderer
                 if (!plan.HasWork) continue;
 
                 VulkanHookStageGraph stageGraph = new(_context, _renderPassCache, _fullscreenVertexModule);
-                if (!stageGraph.TryBuild(
-                        plan, shader, inputSlot, GetOrCreateHookSetLayout, context.Compiler, out string? message,
-                        externalGraphSlots, stageOutputExtent))
+                chain.Add(stageGraph);
+                if (!stageGraph.TryBuild(plan, shader, inputSlot.View, graph.Sampler, GetOrCreateHookSetLayout,
+                                         context.Compiler, out string? message, externalGraphSlots, stageOutputExtent))
                 {
-                    stageGraph.Dispose();
                     diagnostics.Add(new HookDiagnostic(
                         HookDiagnosticSeverity.Error,
                         message ?? "外部着色器 Pass 编译失败，已回退基础管线。", shader.Name, -1, 0));
@@ -816,18 +808,11 @@ internal sealed unsafe partial class VulkanRenderer
                     return Array.Empty<VulkanHookStageGraph>();
                 }
 
-                chain.Add(stageGraph);
-
-                outputExtent = new VkExtent2D((uint)plan.OutputWidth, (uint)plan.OutputHeight);
+                inputSlot = stageGraph.Output;
+                outputExtent = new VkExtent2D((uint)inputSlot.Width, (uint)inputSlot.Height);
 
                 // Plan 已把继承的累积偏移作为起点算进结果，这里直接沿用，不再叠加或反算。
                 accumulatedOffset = plan.AccumulatedOffset;
-
-                // VulkanHookStageGraph 只公开输出视图与描述符集：下一个着色器以视图为主槽输入，
-                // 输出图像句柄留在该链自己的节点内，由它负责布局转换与释放。
-                inputSlot = new VulkanHookStageGraph.Slot(
-                    VkImage.Null, stageGraph.OutputView, graph.Sampler, stageGraph.OutputDescriptor,
-                    plan.OutputWidth, plan.OutputHeight);
             }
         }
         catch (Exception exception)
@@ -852,20 +837,17 @@ internal sealed unsafe partial class VulkanRenderer
 
     private static string StageName(MpvHookStage stage) => stage == MpvHookStage.Luma ? "LUMA" : "MAIN";
 
+    /// <summary>
+    ///     <para>选择本槽的归一化亮度视图或当前源域 RGB 视图，图像仍归原资源持有者管理。</para>
+    ///     <para>Selects the slot's normalized luma or current source RGB view without transferring image ownership.</para>
+    /// </summary>
     private VulkanHookStageGraph.Slot CreateStageInputSlot(
         HookGraphState graph, MpvHookStage stage, int slot, int width, int height, bool debandNeedsPass)
     {
-        if (stage == MpvHookStage.Luma)
-        {
-            return new VulkanHookStageGraph.Slot(
-                graph.LumaInputImages[slot], graph.LumaInputViews[slot], graph.Sampler, VkDescriptorSet.Null, width, height);
-        }
-
-        // MAIN 的初始主槽是 Deband（启用时）或 YUV→RGB（关闭时）写入的源域图像。
-        int sourceIndex = debandNeedsPass ? 1 : 0;
-        return new VulkanHookStageGraph.Slot(
-            _texturePool.GetSourceImage(slot, sourceIndex), _texturePool.GetSourceView(slot, sourceIndex),
-            graph.Sampler, VkDescriptorSet.Null, width, height);
+        VkImageView view = stage == MpvHookStage.Luma
+            ? graph.LumaInputViews[slot]
+            : _texturePool.GetSourceView(slot, debandNeedsPass ? 1 : 0);
+        return new VulkanHookStageGraph.Slot(view, width, height);
     }
 
     private void CreateLumaInputResources(HookGraphState graph, int width, int height)
@@ -924,7 +906,7 @@ internal sealed unsafe partial class VulkanRenderer
         for (int slot = 0; slot < HookFrameSlotCount; slot++)
         {
             sets[slot] = AllocateDescriptorSet(graph.Pool, layout);
-            WriteSingleTextureDescriptor(sets[slot], chains[slot][^1].OutputView, graph.Sampler);
+            WriteSingleTextureDescriptor(sets[slot], chains[slot][^1].Output.View, graph.Sampler);
         }
     }
 
