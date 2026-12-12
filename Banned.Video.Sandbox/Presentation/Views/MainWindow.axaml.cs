@@ -164,7 +164,7 @@ public sealed partial class MainWindow : Window
         {
             Screen? startupScreen = null;
             if (selfTestScreenSelector is not null &&
-                !SelfTestRunner.TrySelectScreen(Screens, selfTestScreenSelector, out startupScreen, out string failure))
+                !SelfTestScreens.TrySelectScreen(Screens, selfTestScreenSelector, out startupScreen, out string failure))
             {
                 // 选屏失败不展示窗口：写入失败报告并回调失败码后直接返回，跳过引擎初始化、定时器启动与事件订阅，由 App 决定不指派主窗口。
                 SelfTestRunner.WriteScreenSelectionFailure(_selfTestReportPath, failure);

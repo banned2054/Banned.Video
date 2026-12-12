@@ -25,7 +25,7 @@ namespace Banned.Video.Sandbox.Services;
 ///     <para>驱动沙盒主窗口执行端到端画质、缩放、回退路径、表面生命周期、稳态零分配与 HDR 转 SDR 色调映射自动化验收的状态机。</para>
 ///     <para>State machine that drives the sandbox main window through end-to-end visual quality, scaling, fallback path, surface lifecycle, steady-state zero-allocation, and HDR-to-SDR tone mapping verification.</para>
 /// </summary>
-internal sealed class SelfTestRunner
+internal sealed partial class SelfTestRunner
 {
     private const int SmpteWidth = 1280;
     private const int SmpteHeight = 720;
@@ -36,7 +36,6 @@ internal sealed class SelfTestRunner
     private const int SteadyStateTargetFrames = 80;
     // 步骤就绪门控（稳态帧数或场景切换后的呈现证据）的超时；超时后交给校验按证据不足判失败。
     private const double SteadyStateTimeoutSeconds = 15.0;
-    private const string PrimaryScreenSelector = "primary";
 
     // HDR 灰阶与 CPU 参考的最大单通道误差（8-bit 码值）；色块经色域映射与去饱和，容差略宽。
     private const int HdrGrayTolerance = 3;
@@ -955,7 +954,6 @@ internal sealed class SelfTestRunner
 
     // 实测窗口是否仍有足够的横向空间让视频控件宽于 16/9；不足时说明工作区过窄，宽度约束分支无法被选中。
 
-
     private void SetWindowSizeSafe(double requestedWidth, double requestedHeight)
     {
         double targetWidth  = requestedWidth;
@@ -983,7 +981,7 @@ internal sealed class SelfTestRunner
         if (_screenSelector is null)
             return _window.Screens.Primary;
 
-        if (!TrySelectScreen(_window.Screens, _screenSelector, out Screen? screen, out string failure))
+        if (!SelfTestScreens.TrySelectScreen(_window.Screens, _screenSelector, out Screen? screen, out string failure))
             throw new InvalidOperationException($"Self-test screen \"{_screenSelector}\" is unavailable: {failure}");
 
         return screen;
@@ -1110,7 +1108,7 @@ internal sealed class SelfTestRunner
                       viewH > 0;
 
         Screen? screen    = GetSelfTestScreen();
-        string screenText = screen is null ? "n/a" : FormatScreenBounds(screen.Bounds);
+        string screenText = screen is null ? "n/a" : SelfTestScreens.FormatScreenBounds(screen.Bounds);
         string scaleText  = screen is null ? "n/a" : screen.Scaling.ToString(CultureInfo.InvariantCulture);
 
         string detail = string.Format(
@@ -6004,114 +6002,11 @@ internal sealed class SelfTestRunner
     ///     <para>Destination path for the verification report text file.</para>
     /// </param>
     /// <param name="failure">
-    ///     <para>由 <see cref="TrySelectScreen" /> 给出的选屏失败原因。</para>
-    ///     <para>The screen-selection failure reason reported by <see cref="TrySelectScreen" />.</para>
+    ///     <para>由 <see cref="SelfTestScreens.TrySelectScreen" /> 给出的选屏失败原因。</para>
+    ///     <para>The screen-selection failure reason reported by <see cref="SelfTestScreens.TrySelectScreen" />.</para>
     /// </param>
     internal static void WriteScreenSelectionFailure(string reportPath, string failure) =>
         WriteReport(reportPath, [$"[FAIL] ScreenSelection: {failure}"], 0, 1, 0, false);
-
-    /// <summary>
-    ///     <para>按选择器在当前显示器列表中解析自检目标屏：<c>primary</c> 取主屏，<c>WxH</c> 按 <see cref="Screen.Bounds" /> 像素宽高精确匹配且必须唯一。</para>
-    ///     <para>Resolves the self-test target display from the current display list by selector: <c>primary</c> picks the primary screen, and <c>WxH</c> matches the <see cref="Screen.Bounds" /> pixel dimensions exactly and must be unique.</para>
-    /// </summary>
-    /// <param name="screens">
-    ///     <para>当前显示器列表。</para>
-    ///     <para>The current display list.</para>
-    /// </param>
-    /// <param name="selector">
-    ///     <para>命令行给出的原始选择器。</para>
-    ///     <para>The raw selector given on the command line.</para>
-    /// </param>
-    /// <param name="screen">
-    ///     <para>成功时返回唯一匹配的目标屏。</para>
-    ///     <para>Receives the uniquely matched target display on success.</para>
-    /// </param>
-    /// <param name="failure">
-    ///     <para>失败时返回失败原因，并逐一列出全部可用屏的矩形与缩放。</para>
-    ///     <para>Receives the failure reason on failure, listing every available display with its bounds and scaling.</para>
-    /// </param>
-    /// <returns>
-    ///     <para>唯一匹配到目标屏时返回 <see langword="true" />；选择器为空或格式无效、无匹配、匹配到多块同尺寸屏时返回 <see langword="false" />。</para>
-    ///     <para><see langword="true" /> when exactly one display matches; <see langword="false" /> when the selector is empty or malformed, matches nothing, or matches several same-sized displays.</para>
-    /// </returns>
-    internal static bool TrySelectScreen(Screens screens, string selector, [NotNullWhen(true)] out Screen? screen, out string failure)
-    {
-        screen  = null;
-        failure = string.Empty;
-
-        if (string.IsNullOrWhiteSpace(selector))
-        {
-            failure = "selector is empty";
-        }
-        else if (string.Equals(selector, PrimaryScreenSelector, StringComparison.OrdinalIgnoreCase))
-        {
-            screen = screens.Primary;
-            if (screen is null)
-                failure = "no primary screen";
-        }
-        else if (TryParsePixelSize(selector, out int width, out int height))
-        {
-            int matchCount = 0;
-            foreach (Screen candidate in screens.All)
-            {
-                if (candidate.Bounds.Width == width && candidate.Bounds.Height == height)
-                {
-                    matchCount++;
-                    screen = candidate;
-                }
-            }
-
-            if (matchCount == 0)
-                failure = $"no screen has bounds {width}x{height}";
-            else if (matchCount > 1)
-            {
-                screen  = null;
-                failure = $"{matchCount} screens have bounds {width}x{height}, selector is ambiguous";
-            }
-        }
-        else
-        {
-            failure = $"invalid selector \"{selector}\" (expected \"{PrimaryScreenSelector}\" or WxH)";
-        }
-
-        if (screen is null)
-            failure += $"; available screens: {DescribeScreens(screens)}";
-
-        return screen is not null;
-    }
-
-    // 严格解析 WxH（分隔符 x 不区分大小写），不接受空白与符号，避免笔误被当成有效尺寸。
-    private static bool TryParsePixelSize(string selector, out int width, out int height)
-    {
-        width  = 0;
-        height = 0;
-
-        int separator = selector.AsSpan().IndexOfAny('x', 'X');
-        return separator > 0 &&
-               separator < selector.Length - 1 &&
-               int.TryParse(selector.AsSpan(0, separator), NumberStyles.None, CultureInfo.InvariantCulture, out width) &&
-               int.TryParse(selector.AsSpan(separator + 1), NumberStyles.None, CultureInfo.InvariantCulture, out height) &&
-               width > 0 &&
-               height > 0;
-    }
-
-    private static string DescribeScreens(Screens screens)
-    {
-        StringBuilder builder = new();
-        foreach (Screen screen in screens.All)
-        {
-            if (builder.Length > 0)
-                builder.Append(", ");
-
-            builder.Append(FormatScreenBounds(screen.Bounds)).Append(" scale=")
-                   .Append(screen.Scaling.ToString(CultureInfo.InvariantCulture));
-        }
-
-        return builder.Length > 0 ? builder.ToString() : "none";
-    }
-
-    private static string FormatScreenBounds(PixelRect bounds) =>
-        $"({bounds.X},{bounds.Y})-({bounds.Right},{bounds.Bottom})";
 
     // 单条自检结果的三态：跳过表示前提不成立、该项并未考核，既不进入通过数也不使整体失败。
     private enum SelfTestOutcome
