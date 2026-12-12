@@ -1251,6 +1251,22 @@ public sealed class SyntheticTestBenchTests
     }
 
     /// <summary>
+    ///     <para>在最小尺寸下，生成入口决定阶梯与色块的编码，描述符中的传输标记不改变输出。</para>
+    ///     <para>At minimum dimensions the chart entry point determines step and patch encoding regardless of the transfer tag.</para>
+    /// </summary>
+    [TestCase(false, 14, 195, 723)]
+    [TestCase(true, 10, 279, 894)]
+    public void HdrChart_UsesRequestedEncodingAtMinimumSize(bool isHlgChart, int width, int secondStep, int whitePatch)
+    {
+        TransferFunction tag = isHlgChart ? TransferFunction.Pq : TransferFunction.Hlg;
+        VideoFrameDescriptor descriptor = new(width, 4, PixelFormat.P010, ColorMatrix.Bt2020, ColorPrimaries.Bt2020, tag, ColorRange.Limited);
+        (byte[] luma, _, _) = GenerateHdrChartCompact(descriptor, isHlgChart);
+        int stride = descriptor.GetPlaneRowBytes(0);
+        Assert.That(ReadRawSample(PixelFormat.P010, luma, stride, 1, 1), Is.EqualTo(secondStep << 6));
+        Assert.That(ReadRawSample(PixelFormat.P010, luma, stride, 0, 2), Is.EqualTo(whitePatch << 6));
+    }
+
+    /// <summary>
     ///     <para>
     ///         验证最小合法尺寸下每个声明的阶梯/色块都出现，且写入的采样与按公开标准独立推导的参考码值逐像素一致：
     ///         PQ 阶梯图为 14×8（14 阶各占 1 列，7 个色块各占 2 列），HLG 测试图为 10×8（10 阶各占 1 列，7 个彩条按 2,1,2,1,2,1,1 列分配）。
@@ -2382,43 +2398,52 @@ public sealed class SyntheticTestBenchTests
     private static ushort HandDerivedGrayLumaCode(double nonLinearValue, int bitDepth) =>
         (ushort)Math.Round(bitDepth == 8 ? 16.0 + 219.0 * nonLinearValue : 64.0 + 876.0 * nonLinearValue, MidpointRounding.AwayFromZero);
 
-    // 快速读取亮度码值，不做逐采样断言（存储合法性由 CountInvalidTenBitStorage 汇总检查）：
-    // 8-bit 取字节；Yuv420P10Le 取 16 位小端；P010 取 16 位小端后右移 6 位还原为 10-bit 码值。
-    private static ushort ReadLumaCode(PixelFormat format, ReadOnlySpan<byte> plane0, int stride0, int x, int y)
+    /// <summary>
+    ///     <para>按样本列和字节步长读取原始存储值，保留 P010 的全部 16 位。</para>
+    ///     <para>Reads a stored sample by column and byte stride, preserving all 16 bits of P010.</para>
+    /// </summary>
+    private static ushort ReadRawSample(PixelFormat format, ReadOnlySpan<byte> plane, int stride, int x, int y) => format switch
     {
-        if (format is PixelFormat.Yuv420P or PixelFormat.Nv12) return plane0[y * stride0 + x];
+        PixelFormat.Yuv420P or PixelFormat.Nv12 => plane[y * stride + x],
+        PixelFormat.Yuv420P10Le or PixelFormat.P010 => BinaryPrimitives.ReadUInt16LittleEndian(plane.Slice(y * stride + x * 2, 2)),
+        _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Undefined pixel format."),
+    };
 
-        ushort raw = BinaryPrimitives.ReadUInt16LittleEndian(plane0.Slice(y * stride0 + x * 2, 2));
-        return format == PixelFormat.P010 ? (ushort)(raw >> 6) : raw;
+    /// <summary>
+    ///     <para>以色度坐标读取分平面或交错存储的原始 Cb、Cr。</para>
+    ///     <para>Reads raw planar or interleaved Cb and Cr at chroma coordinates.</para>
+    /// </summary>
+    private static (ushort Cb, ushort Cr) ReadRawChroma(
+        PixelFormat format, ReadOnlySpan<byte> plane1, int stride1, ReadOnlySpan<byte> plane2, int stride2, int cx, int cy)
+    {
+        if (format is PixelFormat.Nv12 or PixelFormat.P010)
+            return (ReadRawSample(format, plane1, stride1, cx * 2, cy), ReadRawSample(format, plane1, stride1, cx * 2 + 1, cy));
+
+        return (ReadRawSample(format, plane1, stride1, cx, cy), ReadRawSample(format, plane2, stride2, cx, cy));
     }
 
-    // 快速读取色度码值（还原为位深范围内的有效码值），不做逐采样断言。
+    /// <summary>
+    ///     <para>将存储值还原为码值，仅 P010 需要右移。</para>
+    ///     <para>Restores the sample code from storage, shifting only P010.</para>
+    /// </summary>
+    private static ushort UnpackCode(PixelFormat format, ushort raw) => format == PixelFormat.P010 ? (ushort)(raw >> 6) : raw;
+
+    /// <summary>
+    ///     <para>读取暗场亮度码值，存储合法性由整平面统计检查。</para>
+    ///     <para>Reads a dark chart luma code with storage checked separately across the entire plane.</para>
+    /// </summary>
+    private static ushort ReadLumaCode(PixelFormat format, ReadOnlySpan<byte> plane0, int stride0, int x, int y) =>
+        UnpackCode(format, ReadRawSample(format, plane0, stride0, x, y));
+
+    /// <summary>
+    ///     <para>读取暗场色度码值，存储合法性由整平面统计检查。</para>
+    ///     <para>Reads dark chart chroma codes with storage checked separately across the entire plane.</para>
+    /// </summary>
     private static (ushort Cb, ushort Cr) ReadChromaCode(
         PixelFormat format, ReadOnlySpan<byte> plane1, int stride1, ReadOnlySpan<byte> plane2, int stride2, int cx, int cy)
     {
-        switch (format)
-        {
-            case PixelFormat.Yuv420P:
-                return (plane1[cy * stride1 + cx], plane2[cy * stride2 + cx]);
-
-            case PixelFormat.Nv12:
-            {
-                int offset = cy * stride1 + cx * 2;
-                return (plane1[offset], plane1[offset + 1]);
-            }
-
-            case PixelFormat.Yuv420P10Le:
-                return (BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(cy * stride1 + cx * 2, 2)),
-                        BinaryPrimitives.ReadUInt16LittleEndian(plane2.Slice(cy * stride2 + cx * 2, 2)));
-
-            default:
-            {
-                int    offset = cy * stride1 + cx * 4;
-                ushort rawCb  = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(offset, 2));
-                ushort rawCr  = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(offset + 2, 2));
-                return ((ushort)(rawCb >> 6), (ushort)(rawCr >> 6));
-            }
-        }
+        (ushort cb, ushort cr) = ReadRawChroma(format, plane1, stride1, plane2, stride2, cx, cy);
+        return (UnpackCode(format, cb), UnpackCode(format, cr));
     }
 
     // 统计 10-bit 平面中不合规的 16 位存储值个数：Yuv420P10Le 要求不超过 1023，P010 要求低 6 位为 0；8-bit 格式恒为 0。
@@ -2771,6 +2796,10 @@ public sealed class SyntheticTestBenchTests
         foreach (byte[] plane in planes) Assert.That(plane, Has.All.EqualTo(sentinel), $"{isHlgChart}/{format} {width}x{height} must not be written");
     }
 
+    /// <summary>
+    ///     <para>校验存储后归一化原始 YUV，10 位归一化函数接收未解包的值。</para>
+    ///     <para>Validates storage and normalizes raw YUV, passing packed samples to the 10-bit normalizer.</para>
+    /// </summary>
     private static Vector3 ReadNormalizedYuvSample(
         VideoFrameDescriptor descriptor,
         ReadOnlySpan<byte> plane0, int stride0,
@@ -2778,90 +2807,48 @@ public sealed class SyntheticTestBenchTests
         ReadOnlySpan<byte> plane2, int stride2,
         int x, int y)
     {
-        int cx = x / 2;
-        int cy = y / 2;
+        PixelFormat format = descriptor.PixelFormat;
+        ushort rawY = ReadRawSample(format, plane0, stride0, x, y);
+        (ushort rawCb, ushort rawCr) = ReadRawChroma(format, plane1, stride1, plane2, stride2, x / 2, y / 2);
+        if (descriptor.BitDepth == 8) return new Vector3(rawY / 255f, rawCb / 255f, rawCr / 255f);
 
-        if (descriptor.BitDepth == 8)
-        {
-            byte yVal = plane0[y * stride0 + x];
-            (ushort cbVal, ushort crVal) = ReadChromaCodesAndValidateStorage(descriptor, plane1, stride1, plane2, stride2, cx, cy);
-            return new Vector3(yVal / 255f, cbVal / 255f, crVal / 255f);
-        }
-
-        ushort rawY = BinaryPrimitives.ReadUInt16LittleEndian(plane0.Slice(y * stride0 + x * 2, 2));
-        ValidateTenBitStorage(descriptor.PixelFormat, rawY, $"Y at ({x},{y})");
-
-        ushort rawCb;
-        ushort rawCr;
-        if (descriptor.PixelFormat == PixelFormat.Yuv420P10Le)
-        {
-            rawCb = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(cy * stride1 + cx * 2, 2));
-            rawCr = BinaryPrimitives.ReadUInt16LittleEndian(plane2.Slice(cy * stride2 + cx * 2, 2));
-        }
-        else
-        {
-            int uvOffset = cy * stride1 + cx * 4;
-            rawCb = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(uvOffset, 2));
-            rawCr = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(uvOffset + 2, 2));
-        }
-
-        ValidateTenBitStorage(descriptor.PixelFormat, rawCb, $"Cb at ({cx},{cy})");
-        ValidateTenBitStorage(descriptor.PixelFormat, rawCr, $"Cr at ({cx},{cy})");
-
-        return new Vector3(ColorPipelineMath.Normalize10BitSample(rawY, descriptor.PixelFormat),
-                           ColorPipelineMath.Normalize10BitSample(rawCb, descriptor.PixelFormat),
-                           ColorPipelineMath.Normalize10BitSample(rawCr, descriptor.PixelFormat));
+        ValidateTenBitStorage(format, rawY, $"Y at ({x},{y})");
+        ValidateTenBitStorage(format, rawCb, $"Cb at ({x / 2},{y / 2})");
+        ValidateTenBitStorage(format, rawCr, $"Cr at ({x / 2},{y / 2})");
+        return new Vector3(ColorPipelineMath.Normalize10BitSample(rawY, format),
+                           ColorPipelineMath.Normalize10BitSample(rawCb, format),
+                           ColorPipelineMath.Normalize10BitSample(rawCr, format));
     }
 
+    /// <summary>
+    ///     <para>读取亮度码值，解包前校验 10 位存储。</para>
+    ///     <para>Reads a luma code, checking 10-bit storage before unpacking.</para>
+    /// </summary>
     private static ushort ReadLumaCodeAndValidateStorage(
         VideoFrameDescriptor descriptor, ReadOnlySpan<byte> plane0, int stride0, int x, int y)
     {
-        if (descriptor.BitDepth == 8) return plane0[y * stride0 + x];
-
-        ushort raw = BinaryPrimitives.ReadUInt16LittleEndian(plane0.Slice(y * stride0 + x * 2, 2));
-        ValidateTenBitStorage(descriptor.PixelFormat, raw, $"Y at ({x},{y})");
-        return descriptor.PixelFormat == PixelFormat.P010 ? (ushort)(raw >> 6) : raw;
+        PixelFormat format = descriptor.PixelFormat;
+        ushort raw = ReadRawSample(format, plane0, stride0, x, y);
+        if (descriptor.BitDepth == 10) ValidateTenBitStorage(format, raw, $"Y at ({x},{y})");
+        return UnpackCode(format, raw);
     }
 
+    /// <summary>
+    ///     <para>读取色度码值，解包前分别校验两个通道的 10 位存储。</para>
+    ///     <para>Reads chroma codes, checking both channels' 10-bit storage before unpacking.</para>
+    /// </summary>
     private static (ushort Cb, ushort Cr) ReadChromaCodesAndValidateStorage(
-        VideoFrameDescriptor descriptor,
-        ReadOnlySpan<byte> plane1, int stride1,
-        ReadOnlySpan<byte> plane2, int stride2,
-        int cx, int cy)
+        VideoFrameDescriptor descriptor, ReadOnlySpan<byte> plane1, int stride1, ReadOnlySpan<byte> plane2, int stride2, int cx, int cy)
     {
-        switch (descriptor.PixelFormat)
+        PixelFormat format = descriptor.PixelFormat;
+        (ushort cb, ushort cr) = ReadRawChroma(format, plane1, stride1, plane2, stride2, cx, cy);
+        if (descriptor.BitDepth == 10)
         {
-            case PixelFormat.Yuv420P:
-                return (plane1[cy * stride1 + cx], plane2[cy * stride2 + cx]);
-
-            case PixelFormat.Nv12:
-            {
-                int offset = cy * stride1 + cx * 2;
-                return (plane1[offset], plane1[offset + 1]);
-            }
-
-            case PixelFormat.Yuv420P10Le:
-            {
-                ushort cb = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(cy * stride1 + cx * 2, 2));
-                ushort cr = BinaryPrimitives.ReadUInt16LittleEndian(plane2.Slice(cy * stride2 + cx * 2, 2));
-                ValidateTenBitStorage(PixelFormat.Yuv420P10Le, cb, $"Cb at ({cx},{cy})");
-                ValidateTenBitStorage(PixelFormat.Yuv420P10Le, cr, $"Cr at ({cx},{cy})");
-                return (cb, cr);
-            }
-
-            case PixelFormat.P010:
-            {
-                int    offset = cy * stride1 + cx * 4;
-                ushort rawCb  = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(offset, 2));
-                ushort rawCr  = BinaryPrimitives.ReadUInt16LittleEndian(plane1.Slice(offset + 2, 2));
-                ValidateTenBitStorage(PixelFormat.P010, rawCb, $"Cb at ({cx},{cy})");
-                ValidateTenBitStorage(PixelFormat.P010, rawCr, $"Cr at ({cx},{cy})");
-                return ((ushort)(rawCb >> 6), (ushort)(rawCr >> 6));
-            }
-
-            default:
-                throw new ArgumentOutOfRangeException(nameof(descriptor), descriptor.PixelFormat, "Undefined pixel format.");
+            ValidateTenBitStorage(format, cb, $"Cb at ({cx},{cy})");
+            ValidateTenBitStorage(format, cr, $"Cr at ({cx},{cy})");
         }
+
+        return (UnpackCode(format, cb), UnpackCode(format, cr));
     }
 
     private static void ValidateTenBitStorage(PixelFormat format, ushort raw, string context)

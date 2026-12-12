@@ -1,6 +1,7 @@
 using Banned.Video.Core.Models;
 using System.Buffers.Binary;
 using System.Numerics;
+using YuvBand = (ushort YStorage, ushort Cb, ushort Cr);
 
 namespace Banned.Video.Core.Utils;
 
@@ -940,21 +941,12 @@ public static class SyntheticTestBench
 
         const int rampCount = 4;
 
-        Span<ushort> barY  = stackalloc ushort[SmpteBarCount];
-        Span<ushort> barCb = stackalloc ushort[SmpteBarCount];
-        Span<ushort> barCr = stackalloc ushort[SmpteBarCount];
-        Span<ushort> rampY  = stackalloc ushort[rampCount];
-        Span<ushort> rampCb = stackalloc ushort[rampCount];
-        Span<ushort> rampCr = stackalloc ushort[rampCount];
+        Span<YuvBand> bars = stackalloc YuvBand[SmpteBarCount];
+        Span<YuvBand> ramp = stackalloc YuvBand[rampCount];
+        for (int i = 0; i < bars.Length; i++) bars[i] = EncodeNonLinearRgb(descriptor, GetSmpteBarRgb(i));
+        for (int i = 0; i < ramp.Length; i++) ramp[i] = EncodeNonLinearRgb(descriptor, GetSmpteRampRgb(i));
 
-        for (int i = 0; i < SmpteBarCount; i++)
-            (barY[i], barCb[i], barCr[i]) = EncodeNonLinearRgb(descriptor, GetSmpteBarRgb(i));
-
-        for (int i = 0; i < rampCount; i++)
-            (rampY[i], rampCb[i], rampCr[i]) = EncodeNonLinearRgb(descriptor, GetSmpteRampRgb(i));
-
-        WriteBandedYuvFrame(descriptor, plane0, stride0, plane1, stride1, plane2, stride2,
-                            barY, barCb, barCr, rampY, rampCb, rampCr);
+        WriteBandedYuvFrame(descriptor, plane0, stride0, plane1, stride1, plane2, stride2, bars, ramp);
     }
 
     /// <summary>
@@ -1035,35 +1027,8 @@ public static class SyntheticTestBench
         VideoFrameDescriptor descriptor,
         Span<byte> plane0, int stride0,
         Span<byte> plane1, int stride1,
-        Span<byte> plane2 = default, int stride2 = 0)
-    {
-        ValidatePlaneBuffers(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
-        ValidateHdrChartSize(descriptor.Width, descriptor.Height, PqStepCount, "PQ step chart");
-
-        Span<ushort> stepY   = stackalloc ushort[PqStepCount];
-        Span<ushort> stepCb  = stackalloc ushort[PqStepCount];
-        Span<ushort> stepCr  = stackalloc ushort[PqStepCount];
-        Span<ushort> patchY  = stackalloc ushort[HdrColorPatchCount];
-        Span<ushort> patchCb = stackalloc ushort[HdrColorPatchCount];
-        Span<ushort> patchCr = stackalloc ushort[HdrColorPatchCount];
-
-        ReadOnlySpan<float> luminances = PqStepLuminances;
-        for (int i = 0; i < PqStepCount; i++)
-        {
-            float pqCode = ColorPipelineMath.PqOetf(luminances[i]);
-            (stepY[i], stepCb[i], stepCr[i]) = EncodeNonLinearRgb(descriptor, new Vector3(pqCode, pqCode, pqCode));
-        }
-
-        for (int i = 0; i < HdrColorPatchCount; i++)
-        {
-            Vector3 nits = GetPqColorPatchLinearNits(i);
-            (patchY[i], patchCb[i], patchCr[i]) = EncodeNonLinearRgb(
-                descriptor, new Vector3(ColorPipelineMath.PqOetf(nits.X), ColorPipelineMath.PqOetf(nits.Y), ColorPipelineMath.PqOetf(nits.Z)));
-        }
-
-        WriteBandedYuvFrame(descriptor, plane0, stride0, plane1, stride1, plane2, stride2,
-                            stepY, stepCb, stepCr, patchY, patchCb, patchCr);
-    }
+        Span<byte> plane2 = default, int stride2 = 0) =>
+        GenerateHdrChart(descriptor, plane0, stride0, plane1, stride1, plane2, stride2, isPq: true);
 
     /// <summary>
     ///     <para>
@@ -1143,35 +1108,8 @@ public static class SyntheticTestBench
         VideoFrameDescriptor descriptor,
         Span<byte> plane0, int stride0,
         Span<byte> plane1, int stride1,
-        Span<byte> plane2 = default, int stride2 = 0)
-    {
-        ValidatePlaneBuffers(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
-        ValidateHdrChartSize(descriptor.Width, descriptor.Height, HlgStepCount, "HLG test chart");
-
-        Span<ushort> stepY   = stackalloc ushort[HlgStepCount];
-        Span<ushort> stepCb  = stackalloc ushort[HlgStepCount];
-        Span<ushort> stepCr  = stackalloc ushort[HlgStepCount];
-        Span<ushort> patchY  = stackalloc ushort[HdrColorPatchCount];
-        Span<ushort> patchCb = stackalloc ushort[HdrColorPatchCount];
-        Span<ushort> patchCr = stackalloc ushort[HdrColorPatchCount];
-
-        ReadOnlySpan<float> steps = HlgStepSceneLinear;
-        for (int i = 0; i < HlgStepCount; i++)
-        {
-            float hlgSignal = ColorPipelineMath.HlgOetf(steps[i]);
-            (stepY[i], stepCb[i], stepCr[i]) = EncodeNonLinearRgb(descriptor, new Vector3(hlgSignal, hlgSignal, hlgSignal));
-        }
-
-        for (int i = 0; i < HdrColorPatchCount; i++)
-        {
-            Vector3 sceneLinear = GetHlgColorPatchSceneLinear(i);
-            (patchY[i], patchCb[i], patchCr[i]) = EncodeNonLinearRgb(
-                descriptor, new Vector3(ColorPipelineMath.HlgOetf(sceneLinear.X), ColorPipelineMath.HlgOetf(sceneLinear.Y), ColorPipelineMath.HlgOetf(sceneLinear.Z)));
-        }
-
-        WriteBandedYuvFrame(descriptor, plane0, stride0, plane1, stride1, plane2, stride2,
-                            stepY, stepCb, stepCr, patchY, patchCb, patchCr);
-    }
+        Span<byte> plane2 = default, int stride2 = 0) =>
+        GenerateHdrChart(descriptor, plane0, stride0, plane1, stride1, plane2, stride2, isPq: false);
 
     /// <summary>
     ///     <para>在调用方提供的平面缓冲区中生成含多角度斜线、网格与同心圆的中性灰阶 YUV 测试帧（零堆分配）。</para>
@@ -1221,19 +1159,10 @@ public static class SyntheticTestBench
     {
         ValidatePlaneBuffers(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
 
-        int  bitDepth = descriptor.BitDepth;
-        bool is10Bit  = bitDepth == 10;
-
-        (ushort bgYCode, ushort neutralCb, ushort neutralCr) =
-            ColorPipelineMath.RgbToYuvCode(0.12f, 0.12f, 0.12f, descriptor.ColorMatrix, descriptor.ColorRange, bitDepth);
-        (ushort gridYCode, _, _) =
-            ColorPipelineMath.RgbToYuvCode(0.38f, 0.38f, 0.38f, descriptor.ColorMatrix, descriptor.ColorRange, bitDepth);
-        (ushort lineYCode, _, _) =
-            ColorPipelineMath.RgbToYuvCode(0.95f, 0.95f, 0.95f, descriptor.ColorMatrix, descriptor.ColorRange, bitDepth);
-
-        ushort bgY   = is10Bit ? ColorPipelineMath.Encode10BitStorage(bgYCode, descriptor.PixelFormat) : bgYCode;
-        ushort gridY = is10Bit ? ColorPipelineMath.Encode10BitStorage(gridYCode, descriptor.PixelFormat) : gridYCode;
-        ushort lineY = is10Bit ? ColorPipelineMath.Encode10BitStorage(lineYCode, descriptor.PixelFormat) : lineYCode;
+        bool is10Bit = descriptor.BitDepth == 10;
+        (ushort bgY, ushort neutralCb, ushort neutralCr) = EncodeNonLinearGray(descriptor, 0.12f);
+        ushort gridY = EncodeNonLinearGray(descriptor, 0.38f).YStorage;
+        ushort lineY = EncodeNonLinearGray(descriptor, 0.95f).YStorage;
 
         (float sin15, float cos15) = MathF.SinCos(15f * MathF.PI / 180f);
         (float sin30, float cos30) = MathF.SinCos(30f * MathF.PI / 180f);
@@ -1300,10 +1229,7 @@ public static class SyntheticTestBench
                         sample = bgY;
                 }
 
-                if (is10Bit)
-                    BinaryPrimitives.WriteUInt16LittleEndian(row.Slice(x * 2, 2), sample);
-                else
-                    row[x] = (byte)sample;
+                WriteLumaSample(row, x, sample, is10Bit);
             }
         }
 
@@ -1994,41 +1920,63 @@ public static class SyntheticTestBench
         31, 16, 8, 4, 2, 1, 31,
     ];
 
-    // 把"顶区 75% + 底区 25%、各自等宽竖条"的图案写入 4:2:0 平面。top*/bottom* 为各竖条的码值表：
-    // Y 为可直接写入平面的 16-bit 存储值（P010 已左移 6 位），Cb/Cr 为位深范围内的有效码值；竖条数即表长。
+    /// <summary>
+    ///     <para>按生成入口选择 PQ 或 HLG 编码，不依赖描述符声明的传输函数。</para>
+    ///     <para>Encodes the chart as PQ or HLG according to the entry point, independently of the descriptor's transfer function.</para>
+    /// </summary>
+    private static void GenerateHdrChart(
+        VideoFrameDescriptor descriptor, Span<byte> plane0, int stride0,
+        Span<byte> plane1, int stride1, Span<byte> plane2, int stride2, bool isPq)
+    {
+        ValidatePlaneBuffers(descriptor, plane0, stride0, plane1, stride1, plane2, stride2);
+        ReadOnlySpan<float> levels = isPq ? PqStepLuminances : HlgStepSceneLinear;
+        ValidateHdrChartSize(descriptor.Width, descriptor.Height, levels.Length, isPq ? "PQ step chart" : "HLG test chart");
+
+        Span<YuvBand> steps   = stackalloc YuvBand[levels.Length];
+        Span<YuvBand> patches = stackalloc YuvBand[HdrColorPatchCount];
+        for (int i = 0; i < levels.Length; i++)
+            steps[i] = EncodeNonLinearGray(descriptor, EncodeHdrSignal(levels[i], isPq));
+
+        for (int i = 0; i < patches.Length; i++)
+        {
+            Vector3 rgb = isPq ? GetPqColorPatchLinearNits(i) : GetHlgColorPatchSceneLinear(i);
+            Vector3 signal = new(EncodeHdrSignal(rgb.X, isPq), EncodeHdrSignal(rgb.Y, isPq), EncodeHdrSignal(rgb.Z, isPq));
+            patches[i] = EncodeNonLinearRgb(descriptor, signal);
+        }
+
+        WriteBandedYuvFrame(descriptor, plane0, stride0, plane1, stride1, plane2, stride2, steps, patches);
+    }
+
+    /// <summary>
+    ///     <para>对 PQ 绝对亮度或 HLG 场景线性值应用对应的传输函数。</para>
+    ///     <para>Applies the corresponding transfer function to absolute PQ luminance or a scene-linear HLG value.</para>
+    /// </summary>
+    private static float EncodeHdrSignal(float value, bool isPq) =>
+        isPq ? ColorPipelineMath.PqOetf(value) : ColorPipelineMath.HlgOetf(value);
+
+    /// <summary>
+    ///     <para>将上下两区的等宽竖条写入 4:2:0 平面。亮度已打包，色度在取均值后打包。</para>
+    ///     <para>Writes two regions of equal-width bands to 4:2:0 planes. Luma is prepacked and chroma is packed after averaging.</para>
+    /// </summary>
     private static void WriteBandedYuvFrame(
         VideoFrameDescriptor descriptor,
         Span<byte> plane0, int stride0,
         Span<byte> plane1, int stride1,
         Span<byte> plane2, int stride2,
-        ReadOnlySpan<ushort> topY, ReadOnlySpan<ushort> topCb, ReadOnlySpan<ushort> topCr,
-        ReadOnlySpan<ushort> bottomY, ReadOnlySpan<ushort> bottomCb, ReadOnlySpan<ushort> bottomCr)
+        ReadOnlySpan<YuvBand> top, ReadOnlySpan<YuvBand> bottom)
     {
-        int   width       = descriptor.Width;
-        int   height      = descriptor.Height;
-        int   topHeight   = GetHdrChartTopHeight(height);
-        int   topBands    = topY.Length;
-        int   bottomBands = bottomY.Length;
-        bool  is10Bit     = descriptor.BitDepth == 10;
-        int   rowBytes0   = descriptor.GetPlaneRowBytes(0);
+        int  width     = descriptor.Width;
+        int  height    = descriptor.Height;
+        int  topHeight = GetHdrChartTopHeight(height);
+        bool is10Bit   = descriptor.BitDepth == 10;
+        int  rowBytes0 = descriptor.GetPlaneRowBytes(0);
 
         for (int y = 0; y < height; y++)
         {
-            bool                 isTop   = y < topHeight;
-            int                  bands   = isTop ? topBands : bottomBands;
-            ReadOnlySpan<ushort> yTable  = isTop ? topY : bottomY;
-            Span<byte>           row     = plane0.Slice(y * stride0, rowBytes0);
-
-            if (is10Bit)
-            {
-                for (int x = 0; x < width; x++)
-                    BinaryPrimitives.WriteUInt16LittleEndian(row.Slice(x * 2, 2), yTable[GetBandIndex(x, bands, width)]);
-            }
-            else
-            {
-                for (int x = 0; x < width; x++)
-                    row[x] = (byte)yTable[GetBandIndex(x, bands, width)];
-            }
+            ReadOnlySpan<YuvBand> bands = y < topHeight ? top : bottom;
+            Span<byte> row = plane0.Slice(y * stride0, rowBytes0);
+            for (int x = 0; x < width; x++)
+                WriteLumaSample(row, x, bands[GetBandIndex(x, bands.Length, width)].YStorage, is10Bit);
         }
 
         int chromaWidth     = descriptor.ChromaWidth;
@@ -2040,28 +1988,27 @@ public static class SyntheticTestBench
         // 顶区高度为偶数，2x2 亮度块在垂直方向总处于同一区域，4 像素均值化简为水平相邻 2 像素的均值。
         for (int cy = 0; cy < chromaHeight; cy++)
         {
-            bool                 isTop   = cy < topChromaHeight;
-            int                  bands   = isTop ? topBands : bottomBands;
-            ReadOnlySpan<ushort> cbTable = isTop ? topCb : bottomCb;
-            ReadOnlySpan<ushort> crTable = isTop ? topCr : bottomCr;
-            Span<byte>           row1    = plane1.Slice(cy * stride1, rowBytes1);
-            Span<byte>           row2    = descriptor.PlaneCount == 3 ? plane2.Slice(cy * stride2, rowBytes2) : default;
+            ReadOnlySpan<YuvBand> bands = cy < topChromaHeight ? top : bottom;
+            Span<byte> row1 = plane1.Slice(cy * stride1, rowBytes1);
+            Span<byte> row2 = descriptor.PlaneCount == 3 ? plane2.Slice(cy * stride2, rowBytes2) : default;
 
             for (int cx = 0; cx < chromaWidth; cx++)
             {
-                int    x0   = cx * 2;
-                int    idx0 = GetBandIndex(x0, bands, width);
-                int    idx1 = GetBandIndex(x0 + 1, bands, width);
-                ushort cb   = idx0 == idx1 ? cbTable[idx0] : (ushort)((cbTable[idx0] + cbTable[idx1] + 1) >> 1);
-                ushort cr   = idx0 == idx1 ? crTable[idx0] : (ushort)((crTable[idx0] + crTable[idx1] + 1) >> 1);
+                YuvBand left  = bands[GetBandIndex(cx * 2, bands.Length, width)];
+                YuvBand right = bands[GetBandIndex(cx * 2 + 1, bands.Length, width)];
+                ushort cb = (ushort)((left.Cb + right.Cb + 1) >> 1);
+                ushort cr = (ushort)((left.Cr + right.Cr + 1) >> 1);
 
                 WriteChromaSample(descriptor.PixelFormat, row1, row2, cx, cb, cr);
             }
         }
     }
 
-    // 按描述符的色彩矩阵、量化范围与位深把单个非线性 R'G'B' 编码为 Y'CbCr；Y 返回可直接写入平面的 16-bit 存储值。
-    private static (ushort YStorage, ushort Cb, ushort Cr) EncodeNonLinearRgb(VideoFrameDescriptor descriptor, Vector3 nonLinearRgb)
+    /// <summary>
+    ///     <para>按帧矩阵、量化范围与位深编码非线性 RGB，返回已打包的亮度及未打包的色度码值。</para>
+    ///     <para>Encodes nonlinear RGB using the frame matrix, range and bit depth, returning packed luma and unpacked chroma codes.</para>
+    /// </summary>
+    private static YuvBand EncodeNonLinearRgb(VideoFrameDescriptor descriptor, Vector3 nonLinearRgb)
     {
         (ushort yCode, ushort cbCode, ushort crCode) =
             ColorPipelineMath.RgbToYuvCode(nonLinearRgb.X, nonLinearRgb.Y, nonLinearRgb.Z, descriptor.ColorMatrix, descriptor.ColorRange, descriptor.BitDepth);
@@ -2232,9 +2179,12 @@ public static class SyntheticTestBench
             row[x] = (byte)sample;
     }
 
-    // 三通道相等的非线性 R'G'B' 的 Y'CbCr 编码；暗场图的全部数值都是中性灰。
-    private static (ushort YStorage, ushort Cb, ushort Cr) EncodeNonLinearGray(VideoFrameDescriptor descriptor, float value) =>
-        EncodeNonLinearRgb(descriptor, new Vector3(value, value, value));
+    /// <summary>
+    ///     <para>将三通道相等的非线性灰度编码为条带码值。</para>
+    ///     <para>Encodes a nonlinear gray level with equal RGB channels as a YUV band.</para>
+    /// </summary>
+    private static YuvBand EncodeNonLinearGray(VideoFrameDescriptor descriptor, float value) =>
+        EncodeNonLinearRgb(descriptor, new Vector3(value));
 
     // 暗场图的最小尺寸契约：宽度不小于 64 保证中区 64 个竖条每个至少占 1 列；高度为不小于 320 的偶数时顶区与中区各约占 40% 与 35%，
     // 底区至少 80 行，足以容纳最靠下的 2 px 文字（相对底区顶偏移 64、高 14）。不满足时拒绝生成，不会静默裁掉任何竖条或文字行。
