@@ -15,9 +15,223 @@ namespace Banned.Video.Sandbox.Services;
 
 internal sealed partial class SelfTestRunner
 {
+    // ===== M6 共享显存合成呈现验收状态 =====
+    private bool _m6SharedSupported;
+    private (long Presented, VideoRenderOptions Options, int HookGeneration) _m6BeforeSwitch;
     private long _m6DeliveredAtChange;
+
+    private PixelSize _m6ExtentBeforeResize;
+    private (PixelSize Extent, long Delivered) _m6Resized;
+    private long _m6PresentedBeforeReturn;
     private CapturedImage? _m6OverlayOffCapture;
     private PixelRect _m6OverlayRect;
+
+    // ===== M6 共享显存合成呈现验收 =====
+
+    // 共享模式没有 Swapchain，呈现帧计数不增长，因此门控一律改用合成器已交付的共享帧数。
+    private const int M6MinSharedFrames = 3;
+    private const int M6MinSteadyFrames = 80;
+    private const string M6UnsupportedSkipReason = "device does not support D3D11 NT handle + KeyedMutex, so shared composition is skipped";
+    private const string M6SharedResizeCheck = "M6_SharedResize";
+    private const string M6SharedWindowCloseCheck = "M6_SharedWindowClose";
+
+    // 叠层取证：控制栏与视频同列上部的通道差下限（8-bit 码值），足以区分半透明混合与纯视频内容。
+    private const int M6OverlayMinChannelDelta = 6;
+
+    // 圆角取证：四角取样点距角点的逻辑像素间距（换算为物理像素后使用）。
+    // 半径 R 的圆角在角点对角线方向上的边界位于距角点 R·(1 − 1/√2) ≈ 0.293R 处：24 逻辑单位圆角对应约 7 逻辑像素，
+    // 取 4 逻辑像素保证 5×5 取样窗口整体落在被裁掉的区域，因此四角读数必然不同于容器填充色。
+    private const int M6CornerInsetPixels = 4;
+
+    // 中心纯色区域允许的通道互差上限（8-bit 码值），用于区分纯色填充与四角透出的视频内容。
+    private const double M6ClipFillSpreadTolerance = 6.0;
+
+    // 控制栏的源色与不透明度，必须与 CompositionOverlay.axaml 中 Background="#B3121A22" 保持一致。
+    // 该字符串按 #AARRGGBB 解析：A=0xB3、R=0x12、G=0x1A、B=0x22。
+    // 混合判据按这组值计算期望像素，因此把控制栏改成完全不透明会让实测明显偏离期望。
+    private const byte   M6OverlayBarSourceR     = 0x12;
+    private const byte   M6OverlayBarSourceG     = 0x1A;
+    private const byte   M6OverlayBarSourceB     = 0x22;
+    private const double M6OverlayBarSourceAlpha = 0xB3 / 255.0;
+
+    // 单点允许的最大混合偏差（8-bit 码值）：容纳 8-bit 量化、sRGB 混合与合成器舍入。
+    private const int M6AlphaBlendTolerance = 10;
+
+    // 允许超差采样点占全部已覆盖采样点的比例上限。
+    private const double M6AlphaBlendViolationRatio = 0.02;
+
+    // 诊断时留档的采样点数量上限。
+    private const int DiagnosticSampleCount = 12;
+
+    // 纯背景取样带的高度（物理像素）：控制栏 52 逻辑单位高，两条带分别贴上下边缘。
+    private const int BandHeight = 4;
+
+    // 叠层取证前等待的拍数：等合成器把带叠层的视觉树提交上屏。
+    private const int M6OverlayCaptureSettleTicks = 8;
+
+    // 通道序取证：SMPTE 红条索引 5、蓝条索引 6；容差与既有彩条判据一致。
+    private const int SmpteRedBarIndex  = 5;
+    private const int SmpteBlueBarIndex = 6;
+    private const int SmpteBarTolerance = 12;
+
+    // 主导通道判据的余量：红条 R 通道须比另外两个通道至少高这么多码值，蓝条同理。
+    private const double SmpteDominanceMargin = 20.0;
+
+    private const int M6ChannelCaptureSettleTicks = 10;
+
+    private void AppendM6Steps()
+    {
+        // M6 的第一批取证都在共享模式下进行，而共享目标在切换图案时会 resize。为了让通道序取证有稳定的彩条来源，
+        // 先在直出模式下把场景恢复为 SMPTE，再进入共享模式，后续各行就不再切换图案。
+        _steps.Add(new TestStep("M6SceneRestore", M4CaptureWaitTicks, RestoreM6Scene, () => { }, ScenePresented));
+
+        _steps.Add(new TestStep("M6_SharedTextureSupportProbe", 0, () => { }, VerifyM6SharedTextureSupport));
+        _steps.Add(new TestStep("M6_SharedCompositionAttach", 6, SetupM6SharedCompositionAttach, VerifyM6SharedCompositionAttach,
+                                M6SharedFramesReady));
+        _steps.Add(new TestStep("M6_SharedZeroAllocSteady", 0, SetupM6SharedZeroAlloc, VerifyM6SharedZeroAlloc,
+                                () => !_m6SharedSupported || ReadSharedSteadySample().Ready));
+
+        // 不产生报告行的取基准步骤：叠层显示后先等一拍让布局落定，再记下控制栏屏幕矩形（隐藏后 Bounds 归零），
+        // 随后隐藏叠层并等若干拍，使基准图确实是不含叠层的视频内容。
+        _steps.Add(new TestStep("M6OverlayRect", 2, SetupM6OverlayRect, TakeM6OverlayRect, M6SharedFramesReady));
+        _steps.Add(new TestStep("M6OverlayBaseline", M6OverlayCaptureSettleTicks, () => _window.SetOverlayVisible(false), CaptureM6OverlayBaseline,
+                                M6SharedFramesReady));
+
+        _steps.Add(new TestStep("M6_SharedOverlayAlphaBlend", M6OverlayCaptureSettleTicks, SetupM6OverlayAlphaBlend, VerifyM6OverlayAlphaBlend,
+                                M6FramesAfterChange));
+        _steps.Add(new TestStep("M6_SharedRoundedClipCorners", M6OverlayCaptureSettleTicks, SetupM6RoundedClip, VerifyM6RoundedClipCorners,
+                                M6FramesAfterChange));
+        _steps.Add(new TestStep("M6_SharedTextureChannelOrder", M6ChannelCaptureSettleTicks, SetupM6ChannelOrder, VerifyM6ChannelOrder,
+                                M6FramesAfterChange));
+        _steps.Add(new TestStep(M6SharedResizeCheck, 0, SetupM6SharedResize, VerifyM6SharedResize, M6SharedResizeReady));
+        _steps.Add(new TestStep("M6_SharedValidationLayer", 0, () => { }, VerifyM6SharedValidationLayer, M6FramesAfterChange));
+        _steps.Add(new TestStep("M6_ReturnToDirectSwapchain", 6, SetupM6ReturnToDirect, VerifyM6ReturnToDirect, M6DirectFramesReady));
+    }
+
+    // 把场景恢复为 SMPTE 彩条：通道序取证依赖红条与蓝条的已知真值。
+    private void RestoreM6Scene()
+    {
+        _window.SetOverlayVisible(false);
+        _window.SetClipScenario(false);
+        _window.ApplyConfiguration(SandboxPattern.Smpte, PixelFormat.Yuv420P10Le, ColorMatrix.Bt709, ColorRange.Limited,
+                                   ScalingFilter.CatmullRom, false, SandboxHdrOptions.Default, null, SandboxQualityOptions.Default, null);
+        _presentedFramesAtSceneSwitch = _window.Engine.PresentedFrameCount;
+    }
+
+    private void SetupM6SharedCompositionAttach()
+    {
+        VulkanRenderEngine engine = _window.Engine;
+        _m6BeforeSwitch = (engine.PresentedFrameCount, engine.RenderOptions, engine.HookShaderGeneration);
+        _window.ApplyPresentationMode(VideoPresentationMode.SharedComposition);
+    }
+
+    private void VerifyM6SharedTextureSupport()
+    {
+        const string resultName = "M6_SharedTextureSupportProbe";
+        try
+        {
+            _m6SharedSupported = _window.Engine.IsSharedTextureSupported(SharedTextureHandleKind.D3D11NtHandle,
+                                                                         SharedTextureSyncKind.Win32KeyedMutex);
+        }
+        catch (Exception exception)
+        {
+            RecordResult(resultName, false, $"{exception.GetType().Name}: {exception.Message}");
+            RequestClose();
+            return;
+        }
+
+        if (!_m6SharedSupported)
+        {
+            RecordSkip(resultName, M6UnsupportedSkipReason);
+            return;
+        }
+
+        RecordResult(resultName, true,
+                     string.Format(CultureInfo.InvariantCulture,
+                                   "handle={0}, sync={1}, engineInitialized={2}",
+                                   SharedTextureHandleKind.D3D11NtHandle,
+                                   SharedTextureSyncKind.Win32KeyedMutex,
+                                   _window.Engine.IsInitialized));
+    }
+
+    private void VerifyM6SharedCompositionAttach()
+    {
+        const string resultName = "M6_SharedCompositionAttach";
+        if (!_m6SharedSupported)
+        {
+            RecordSkip(resultName, M6UnsupportedSkipReason);
+            return;
+        }
+
+        VulkanRenderEngine engine = _window.Engine;
+        long delivered = _window.SharedFramesDelivered;
+        bool attached = engine.IsSharedTargetAttached;
+        bool active   = _window.IsSharedCompositionActive;
+        int slotCount = active ? engine.GetSharedTextureSlots().Count : 0;
+        string? error = _window.CompositionError;
+        bool slotRangeOk = slotCount is >= 2 and <= 4;
+
+        bool passed = active && error is null && delivered >= M6MinSharedFrames && attached && slotRangeOk;
+        RecordResult(resultName, passed,
+                     string.Format(CultureInfo.InvariantCulture,
+                                   "attached={0}, active={1}, delivered={2} (need >= {3}), slots={4} (need in [2, 4]), submitted={5}, presentedBefore={6} presentedAfter={7} (shared mode never presents via swapchain), error={8}",
+                                   attached, active, delivered, M6MinSharedFrames, slotCount, engine.SharedFrameCount,
+                                   _m6BeforeSwitch.Presented, engine.PresentedFrameCount, error ?? "none"));
+    }
+
+    // 预热已完成，切换模式后统计已按 SwitchPresentationMode 清零；这里只恢复自动渲染并让引擎进入共享热路径。
+    private void SetupM6SharedZeroAlloc()
+    {
+        if (!_m6SharedSupported) return;
+
+        _m6DeliveredAtChange = _window.SharedFramesDelivered;
+        _window.SetRenderPaused(false);
+    }
+
+    /// <summary>
+    ///     <para>模式切换重置稳态统计，合成器完成交付的计数独立累加，两者都须覆盖共享采样窗口。</para>
+    ///     <para>Mode switches reset steady statistics. Independently counted compositor deliveries must also cover the shared sample window.</para>
+    /// </summary>
+    private readonly record struct SharedSteadySample(VideoPresentationMode Mode, bool Active, bool Attached, int Frames, long Delivered, string? Error)
+    {
+        /// <summary>
+        ///     <para>共享宿主与引擎仍附着，且有效稳态帧和新增交付均已达标。</para>
+        ///     <para>Both endpoints remain attached and enough steady samples and new deliveries have been observed.</para>
+        /// </summary>
+        internal bool Ready => Mode == VideoPresentationMode.SharedComposition &&
+                               Active &&
+                               Attached &&
+                               Error is null &&
+                               Frames >= M6MinSteadyFrames &&
+                               Delivered >= M6MinSteadyFrames;
+    }
+
+    /// <summary>
+    ///     <para>为等待门控和最终判定读取相同的共享取证项。</para>
+    ///     <para>Reads the same shared evidence for the readiness gate and final verdict.</para>
+    /// </summary>
+    private SharedSteadySample ReadSharedSteadySample() =>
+        new(_window.CurrentPresentationMode, _window.IsSharedCompositionActive, _window.Engine.IsSharedTargetAttached,
+            _window.SteadyStateFrames, _window.SharedFramesDelivered - _m6DeliveredAtChange, _window.CompositionError);
+
+    private void VerifyM6SharedZeroAlloc()
+    {
+        const string resultName = "M6_SharedZeroAllocSteady";
+        if (!_m6SharedSupported)
+        {
+            RecordSkip(resultName, M6UnsupportedSkipReason);
+            return;
+        }
+
+        SharedSteadySample sample = ReadSharedSteadySample();
+        long maxAlloc = _window.MaxAllocatedBytesSteadyState;
+        RecordResult(resultName, sample.Ready && maxAlloc == 0,
+                     string.Create(CultureInfo.InvariantCulture,
+                                   $"maxAlloc={maxAlloc} B (need 0), steadyFrames={sample.Frames} (need >= {M6MinSteadyFrames}), " +
+                                   $"lastAlloc={_window.AllocatedBytesLastFrame} B, deliveredSinceStart={sample.Delivered} (need >= {M6MinSteadyFrames}), " +
+                                   $"mode={sample.Mode}, active={sample.Active}, targetAttached={sample.Attached}, error={sample.Error ?? "none"}, " +
+                                   $"sharedUpdateAlloc={_window.SharedUpdateAllocations} B (diagnostics only, not gated)"));
+    }
 
     // 叠层混合取证第一步：叠层可见时记下控制栏屏幕矩形并打开 50% 进度，随后由下一步隐藏叠层并截取基准图。
     private void SetupM6OverlayRect()
@@ -359,6 +573,167 @@ internal sealed partial class SelfTestRunner
                                    blueActual.X, blueActual.Y, blueActual.Z, blueExpected.X, blueExpected.Y, blueExpected.Z, blueError,
                                    redDominant, blueDominant, _window.SharedFramesDelivered));
     }
+
+    // 共享路径的验证层断言：整个共享附着期间累积的 Error/Warning 必须仍然为零。
+    // 该行位于全部共享取证之后，因此覆盖了导入外部图像、提交共享帧与合成器消费的整条路径。
+    private void SetupM6SharedResize()
+    {
+        if (!_m6SharedSupported) return;
+
+        _m6ExtentBeforeResize = _window.VideoViewPixelExtent;
+        if (!M6SharedExtentMatches(_m6ExtentBeforeResize, out _))
+        {
+            _m6ExtentBeforeResize = default;
+            return;
+        }
+
+        SetWindowSizeSafe(_window.ClientSize.Width - 96, _window.ClientSize.Height);
+    }
+
+    private bool M6SharedResizeReady() =>
+        !_m6SharedSupported || ObserveM6SharedResize(out _, out _, out _);
+
+    private bool ObserveM6SharedResize(out PixelSize viewExtent, out PixelSize slotExtent, out long delivered)
+    {
+        viewExtent = _window.VideoViewPixelExtent;
+        bool slotsMatch = M6SharedExtentMatches(viewExtent, out slotExtent);
+        delivered = 0;
+        if (_m6ExtentBeforeResize == default || viewExtent == _m6ExtentBeforeResize || !slotsMatch)
+        {
+            _m6Resized = default;
+            return false;
+        }
+
+        long currentDelivered = _window.SharedFramesDelivered;
+        if (_m6Resized.Extent != viewExtent)
+        {
+            // 新纹理只能在旧附件排空后导入；从确认新尺寸起计数可排除旧附件交还的帧。
+            _m6Resized = (viewExtent, currentDelivered);
+        }
+
+        delivered = currentDelivered - _m6Resized.Delivered;
+        return delivered > 0 && _window.CompositionError is null;
+    }
+
+    private bool M6SharedExtentMatches(PixelSize viewExtent, out PixelSize slotExtent)
+    {
+        slotExtent = default;
+        if (_window.CurrentPresentationMode != VideoPresentationMode.SharedComposition ||
+            !_window.IsSharedCompositionActive)
+        {
+            return false;
+        }
+
+        IReadOnlyList<SharedTextureSlotExport> slots = _window.Engine.GetSharedTextureSlots();
+        if (slots.Count == 0) return false;
+
+        slotExtent = new PixelSize(slots[0].PixelWidth, slots[0].PixelHeight);
+        if (slotExtent != viewExtent || _window.SharedSlotCount != slots.Count) return false;
+
+        foreach (SharedTextureSlotExport slot in slots)
+        {
+            if (slot.PixelWidth != viewExtent.Width || slot.PixelHeight != viewExtent.Height) return false;
+        }
+
+        return true;
+    }
+
+    private void VerifyM6SharedResize()
+    {
+        if (!_m6SharedSupported)
+        {
+            RecordSkip(M6SharedResizeCheck, M6UnsupportedSkipReason);
+            return;
+        }
+
+        bool passed = ObserveM6SharedResize(out PixelSize viewExtent, out PixelSize slotExtent, out long delivered);
+        RecordResult(M6SharedResizeCheck, passed,
+                     $"scale={_window.RenderScaling}, beforePx={_m6ExtentBeforeResize}, viewPx={viewExtent}, slotsPx={slotExtent}, " +
+                     $"deliveredAtNewExtent={delivered}, compositionError={_window.CompositionError ?? "none"}");
+    }
+
+    private void VerifyM6SharedValidationLayer()
+    {
+        const string resultName = "M6_SharedValidationLayer";
+        if (!_m6SharedSupported)
+        {
+            RecordSkip(resultName, M6UnsupportedSkipReason);
+            return;
+        }
+
+        VulkanDiagnostics diagnostics = _window.Engine.Diagnostics;
+
+        if (!diagnostics.ValidationEnabled)
+        {
+#if DEBUG
+            RecordResult(resultName, false, "Vulkan Validation Layer was not enabled in the Debug build.");
+#else
+            RecordSkip(resultName, "Vulkan Validation Layer is disabled in this build (Debug-only feature)");
+#endif
+            return;
+        }
+
+        bool passed = diagnostics.ValidationErrorCount == 0 && diagnostics.ValidationWarningCount == 0;
+
+        RecordResult(resultName, passed,
+                     string.Format(CultureInfo.InvariantCulture,
+                                   "enabled={0}, errors={1}, warnings={2}, lastError=\"{3}\", delivered={4}",
+                                   diagnostics.ValidationEnabled, diagnostics.ValidationErrorCount, diagnostics.ValidationWarningCount,
+                                   string.IsNullOrEmpty(diagnostics.LastError) ? "none" : diagnostics.LastError,
+                                   _window.SharedFramesDelivered));
+    }
+
+    private void SetupM6ReturnToDirect()
+    {
+        _window.SetClipScenario(false);
+        _window.SetOverlayVisible(false);
+
+        if (!_m6SharedSupported) return;
+
+        _m6PresentedBeforeReturn = _window.Engine.PresentedFrameCount;
+        _window.ApplyPresentationMode(VideoPresentationMode.DirectSwapchain);
+    }
+
+    private void VerifyM6ReturnToDirect()
+    {
+        const string resultName = "M6_ReturnToDirectSwapchain";
+        if (!_m6SharedSupported)
+        {
+            RecordSkip(resultName, M6UnsupportedSkipReason);
+            return;
+        }
+
+        VulkanRenderEngine engine = _window.Engine;
+        bool active   = _window.IsSharedCompositionActive;
+        bool attached = engine.IsSharedTargetAttached;
+        bool optionsPreserved = engine.RenderOptions == _m6BeforeSwitch.Options;
+        bool generationPreserved = engine.HookShaderGeneration == _m6BeforeSwitch.HookGeneration;
+        long presentedDelta = engine.PresentedFrameCount - _m6PresentedBeforeReturn;
+
+        bool passed = !active && !attached && optionsPreserved && generationPreserved && presentedDelta >= M6MinSharedFrames;
+        RecordResult(resultName, passed,
+                     string.Format(CultureInfo.InvariantCulture,
+                                   "active={0}, attached={1}, renderOptionsPreserved={2}, hookGenerationBefore={3} after={4} preserved={5}, presentedBefore={6} after={7} delta={8} (need >= {9}), mode={10}, error={11}",
+                                   active, attached, optionsPreserved, _m6BeforeSwitch.HookGeneration, engine.HookShaderGeneration,
+                                   generationPreserved, _m6PresentedBeforeReturn, engine.PresentedFrameCount, presentedDelta,
+                                   M6MinSharedFrames, _window.CurrentPresentationMode, _window.CompositionError ?? "none"));
+    }
+
+    // 共享模式的门控：合成器已交付足够帧，且引擎确实附着了共享目标；能力不足时立即放行，由校验记录跳过原因。
+    private bool M6SharedFramesReady() =>
+        !_m6SharedSupported ||
+        (_window.IsSharedCompositionActive &&
+         _window.SharedFramesDelivered >= M6MinSharedFrames &&
+         _window.Engine.IsSharedTargetAttached);
+
+    private bool SharedCloseFramesReady() =>
+        M6SharedFramesReady() && _window.SharedFramesDelivered - _sharedFramesBeforeCloseSetup >= M6MinSharedFrames;
+
+    // 切回直出后的门控：Swapchain 呈现计数重新增长即证明直出路径恢复。
+    private bool M6DirectFramesReady() =>
+        !_m6SharedSupported ||
+        (!_window.IsSharedCompositionActive &&
+         _window.Engine.PresentedFrameCount - _m6PresentedBeforeReturn >= M6MinSharedFrames);
 
     // 叠层、圆角与通道序依次切换，各自至少再交付一帧；resize 另按新尺寸取证。
     private bool M6FramesAfterChange() => !_m6SharedSupported || _window.SharedFramesDelivered > _m6DeliveredAtChange;
