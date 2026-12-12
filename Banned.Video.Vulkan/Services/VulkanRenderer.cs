@@ -43,9 +43,6 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     private const VkFormat IntermediateFormat = VkFormat.R16G16B16A16Sfloat;
     private const VkFormat LumaInputFormat = VkFormat.R16Sfloat;
 
-    // 入口点名称只在管线创建路径使用；静态 UTF-8 缓冲区避免每次创建时重新编码。
-    private static readonly byte[] s_mainEntryPoint = "main\0"u8.ToArray();
-
     private readonly VulkanContext _context;
     private readonly VulkanSwapchain? _swapchain;
     private readonly VkDeviceApi _deviceApi;
@@ -158,14 +155,10 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
 
             _intermediateRenderPass = _renderPassCache.GetIntermediate(IntermediateFormat);
 
-            _yuvPipeline = CreatePipeline(
-                _intermediateRenderPass, _yuvPipelineLayout, _fullscreenVertexModule, _yuvToRgbFragmentModule, "yuv_to_rgb");
-            _debandPipeline = CreatePipeline(
-                _intermediateRenderPass, _debandPipelineLayout, _fullscreenVertexModule, _debandFragmentModule, "deband");
-            _hdrToneMapPipeline = CreatePipeline(
-                _intermediateRenderPass, _hdrToneMapPipelineLayout, _fullscreenVertexModule, _hdrToneMapFragmentModule, "hdr_tonemap");
-            _scalePipeline = CreatePipeline(
-                _intermediateRenderPass, _scalePipelineLayout, _fullscreenVertexModule, _scaleFragmentModule, "scale");
+            _yuvPipeline = CreatePipeline(_intermediateRenderPass, _yuvPipelineLayout, _yuvToRgbFragmentModule, "yuv_to_rgb");
+            _debandPipeline = CreatePipeline(_intermediateRenderPass, _debandPipelineLayout, _debandFragmentModule, "deband");
+            _hdrToneMapPipeline = CreatePipeline(_intermediateRenderPass, _hdrToneMapPipelineLayout, _hdrToneMapFragmentModule, "hdr_tonemap");
+            _scalePipeline = CreatePipeline(_intermediateRenderPass, _scalePipelineLayout, _scaleFragmentModule, "scale");
         }
         catch
         {
@@ -225,8 +218,8 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
             {
                 for (int index = 0; index < VulkanTexturePool.SourceImagesPerSlot; index++)
                 {
-                    _sourceFramebuffers[SourceFramebufferIndex(slot, index)] = CreateFramebuffer(
-                        _intermediateRenderPass, _texturePool.GetSourceView(slot, index), extent);
+                    _sourceFramebuffers[SourceFramebufferIndex(slot, index)] =
+                        CreateFramebuffer(_intermediateRenderPass, _texturePool.GetSourceView(slot, index), extent);
                 }
             }
         }
@@ -811,35 +804,24 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
         };
 
         _presentRenderPass = external ? _renderPassCache.GetPresentExternal(format) : _renderPassCache.GetPresent(format);
-        _presentPipeline = CreatePipeline(
-            _presentRenderPass, _presentPipelineLayout, _fullscreenVertexModule, _presentVideoFragmentModule, "present_video");
+        _presentPipeline = CreatePipeline(_presentRenderPass, _presentPipelineLayout, _presentVideoFragmentModule, "present_video");
         _presentFormat = format;
         _presentExternal = external;
     }
 
-    private VkFramebuffer CreateFramebuffer(VkRenderPass renderPass, VkImageView view, VkExtent2D extent)
-    {
-        VkFramebufferCreateInfo createInfo = new()
-        {
-            renderPass = renderPass,
-            attachmentCount = 1,
-            pAttachments = &view,
-            width = extent.width,
-            height = extent.height,
-            layers = 1,
-        };
-
-        VkResult result = _deviceApi.vkCreateFramebuffer(in createInfo, out VkFramebuffer framebuffer);
-        VulkanApi.CheckResult(result, "创建 Framebuffer 失败。");
-        return framebuffer;
-    }
+    /// <summary>
+    ///     <para>为渲染器的单个颜色附件创建帧缓冲。</para>
+    ///     <para>Creates a framebuffer for one renderer color attachment.</para>
+    /// </summary>
+    private VkFramebuffer CreateFramebuffer(VkRenderPass renderPass, VkImageView view, VkExtent2D extent) =>
+        VulkanPipelineOperations.CreateFramebuffer(_deviceApi, renderPass, view, extent, "创建 Framebuffer 失败。");
 
     private void TransitionSourceForColorAttachment(VkCommandBuffer cmd, int slot, int index)
     {
         VkImageLayout current = _texturePool.GetSourceLayout(slot, index);
         if (current == VkImageLayout.ColorAttachmentOptimal) return;
 
-        TransitionToColorAttachment(cmd, _texturePool.GetSourceImage(slot, index), current);
+        VulkanImageOperations.TransitionToColorAttachment(_deviceApi, cmd, _texturePool.GetSourceImage(slot, index), current);
         _texturePool.SetSourceLayout(slot, VkImageLayout.ColorAttachmentOptimal, index);
     }
 
@@ -848,7 +830,7 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
         VkImageLayout current = _texturePool.GetSourceLayout(slot, index);
         if (current == VkImageLayout.ShaderReadOnlyOptimal) return;
 
-        TransitionToShaderRead(cmd, _texturePool.GetSourceImage(slot, index), current);
+        VulkanImageOperations.TransitionToShaderRead(_deviceApi, cmd, _texturePool.GetSourceImage(slot, index), current);
         _texturePool.SetSourceLayout(slot, VkImageLayout.ShaderReadOnlyOptimal, index);
     }
 
@@ -857,7 +839,7 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
         VkImageLayout current = _texturePool.GetTargetLayout(slot);
         if (current == VkImageLayout.ColorAttachmentOptimal) return;
 
-        TransitionToColorAttachment(cmd, _texturePool.GetTargetImage(slot), current);
+        VulkanImageOperations.TransitionToColorAttachment(_deviceApi, cmd, _texturePool.GetTargetImage(slot), current);
         _texturePool.SetTargetLayout(slot, VkImageLayout.ColorAttachmentOptimal);
     }
 
@@ -866,58 +848,8 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
         VkImageLayout current = _texturePool.GetTargetLayout(slot);
         if (current == VkImageLayout.ShaderReadOnlyOptimal) return;
 
-        TransitionToShaderRead(cmd, _texturePool.GetTargetImage(slot), current);
+        VulkanImageOperations.TransitionToShaderRead(_deviceApi, cmd, _texturePool.GetTargetImage(slot), current);
         _texturePool.SetTargetLayout(slot, VkImageLayout.ShaderReadOnlyOptimal);
-    }
-
-    private void TransitionToColorAttachment(VkCommandBuffer cmd, VkImage image, VkImageLayout current)
-    {
-        VkPipelineStageFlags srcStage;
-        VkAccessFlags srcAccess;
-
-        if (current == VkImageLayout.ShaderReadOnlyOptimal)
-        {
-            srcStage = VkPipelineStageFlags.FragmentShader;
-            srcAccess = VkAccessFlags.ShaderRead;
-        }
-        else
-        {
-            srcStage = VkPipelineStageFlags.TopOfPipe;
-            srcAccess = VkAccessFlags.None;
-        }
-
-        RecordImageBarrier(cmd, image, srcStage, srcAccess,
-                           VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
-                           current, VkImageLayout.ColorAttachmentOptimal);
-    }
-
-    private void TransitionToShaderRead(VkCommandBuffer cmd, VkImage image, VkImageLayout current)
-    {
-        RecordImageBarrier(cmd, image,
-                           VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
-                           VkPipelineStageFlags.FragmentShader, VkAccessFlags.ShaderRead,
-                           current, VkImageLayout.ShaderReadOnlyOptimal);
-    }
-
-    private void RecordImageBarrier(
-        VkCommandBuffer cmd, VkImage image, VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
-        VkPipelineStageFlags dstStage, VkAccessFlags dstAccess, VkImageLayout oldLayout, VkImageLayout newLayout)
-    {
-        Span<VkImageMemoryBarrier> barriers = stackalloc VkImageMemoryBarrier[1];
-        barriers[0] = new VkImageMemoryBarrier
-        {
-            srcAccessMask = srcAccess,
-            dstAccessMask = dstAccess,
-            oldLayout = oldLayout,
-            newLayout = newLayout,
-            srcQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-            dstQueueFamilyIndex = VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-            image = image,
-            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
-        };
-
-        _deviceApi.vkCmdPipelineBarrier(cmd, srcStage, dstStage, VkDependencyFlags.None,
-                                        Span<VkMemoryBarrier>.Empty, Span<VkBufferMemoryBarrier>.Empty, barriers);
     }
 
     /// <summary>
@@ -994,34 +926,20 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
                                         Span<VkMemoryBarrier>.Empty, Span<VkBufferMemoryBarrier>.Empty, barriers);
     }
 
-    private void BeginPass(VkCommandBuffer cmd, VkFramebuffer framebuffer, VkRenderPass renderPass, VkExtent2D extent)
-    {
-        VkClearValue clearValue = new(0f, 0f, 0f, 1f);
+    /// <summary>
+    ///     <para>开始覆盖整个附件的渲染通道。</para>
+    ///     <para>Begins a render pass covering the full attachment.</para>
+    /// </summary>
+    private void BeginPass(VkCommandBuffer cmd, VkFramebuffer framebuffer, VkRenderPass renderPass, VkExtent2D extent) =>
+        VulkanPipelineOperations.BeginPass(_deviceApi, cmd, framebuffer, renderPass, extent);
 
-        VkRenderPassBeginInfo beginInfo = new()
-        {
-            renderPass = renderPass,
-            framebuffer = framebuffer,
-            renderArea = new VkRect2D(0, 0, extent.width, extent.height),
-            clearValueCount = 1,
-            pClearValues = &clearValue,
-        };
-
-        _deviceApi.vkCmdBeginRenderPass(cmd, &beginInfo, VkSubpassContents.Inline);
-        _deviceApi.vkCmdSetViewport(cmd, 0, new VkViewport(0f, 0f, extent.width, extent.height, 0f, 1f));
-        _deviceApi.vkCmdSetScissor(cmd, 0, new VkRect2D(0, 0, extent.width, extent.height));
-    }
-
+    /// <summary>
+    ///     <para>绑定使用单个描述符集的内置管线。</para>
+    ///     <para>Binds a built-in pipeline using one descriptor set.</para>
+    /// </summary>
     private void BindPipelineAndDescriptor(
-        VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout pipelineLayout, VkDescriptorSet descriptorSet)
-    {
-        _deviceApi.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Graphics, pipeline);
-
-        Span<VkDescriptorSet> descriptorSets = stackalloc VkDescriptorSet[1];
-        descriptorSets[0] = descriptorSet;
-
-        _deviceApi.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Graphics, pipelineLayout, 0, descriptorSets);
-    }
+        VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout pipelineLayout, VkDescriptorSet descriptorSet) =>
+        VulkanPipelineOperations.BindPipelineAndDescriptor(_deviceApi, cmd, pipeline, pipelineLayout, descriptorSet);
 
     // 呈现管线绑定两个描述符集：set 0 为当前帧槽的缩放输出，set 1 为常驻的蓝噪声抖动查找表。
     private void BindPresentDescriptors(VkCommandBuffer cmd, int frameSlot)
@@ -1143,107 +1061,14 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
         return pipelineLayout;
     }
 
+    /// <summary>
+    ///     <para>使用渲染器持有的全屏顶点模块创建内置管线。</para>
+    ///     <para>Creates a built-in pipeline with the renderer's fullscreen vertex module.</para>
+    /// </summary>
     private VkPipeline CreatePipeline(
-        VkRenderPass renderPass, VkPipelineLayout pipelineLayout,
-        VkShaderModule vertexShader, VkShaderModule fragmentShader, string description)
-    {
-        VkPipelineShaderStageCreateInfo* stages = stackalloc VkPipelineShaderStageCreateInfo[2];
-
-        fixed (byte* entryPoint = s_mainEntryPoint)
-        {
-            stages[0] = new VkPipelineShaderStageCreateInfo
-            {
-                stage = VkShaderStageFlags.Vertex,
-                module = vertexShader,
-                pName = entryPoint,
-            };
-
-            stages[1] = new VkPipelineShaderStageCreateInfo
-            {
-                stage = VkShaderStageFlags.Fragment,
-                module = fragmentShader,
-                pName = entryPoint,
-            };
-
-            VkPipelineVertexInputStateCreateInfo vertexInput = new();
-            VkPipelineInputAssemblyStateCreateInfo inputAssembly = new()
-            {
-                topology = VkPrimitiveTopology.TriangleList,
-                primitiveRestartEnable = false,
-            };
-            VkPipelineViewportStateCreateInfo viewportState = new()
-            {
-                viewportCount = 1,
-                scissorCount = 1,
-            };
-            VkPipelineRasterizationStateCreateInfo rasterization = new()
-            {
-                depthClampEnable = false,
-                rasterizerDiscardEnable = false,
-                polygonMode = VkPolygonMode.Fill,
-                cullMode = VkCullModeFlags.None,
-                frontFace = VkFrontFace.CounterClockwise,
-                depthBiasEnable = false,
-                lineWidth = 1f,
-            };
-            VkPipelineMultisampleStateCreateInfo multisample = new()
-            {
-                rasterizationSamples = VkSampleCountFlags.Count1,
-                sampleShadingEnable = false,
-            };
-            VkPipelineColorBlendAttachmentState blendAttachment = new()
-            {
-                blendEnable = false,
-                srcColorBlendFactor = VkBlendFactor.One,
-                dstColorBlendFactor = VkBlendFactor.Zero,
-                colorBlendOp = VkBlendOp.Add,
-                srcAlphaBlendFactor = VkBlendFactor.One,
-                dstAlphaBlendFactor = VkBlendFactor.Zero,
-                alphaBlendOp = VkBlendOp.Add,
-                colorWriteMask = VkColorComponentFlags.All,
-            };
-            VkPipelineColorBlendStateCreateInfo colorBlend = new()
-            {
-                logicOpEnable = false,
-                logicOp = VkLogicOp.Copy,
-                attachmentCount = 1,
-                pAttachments = &blendAttachment,
-            };
-
-            VkDynamicState* dynamicStates = stackalloc VkDynamicState[2];
-            dynamicStates[0] = VkDynamicState.Viewport;
-            dynamicStates[1] = VkDynamicState.Scissor;
-
-            VkPipelineDynamicStateCreateInfo dynamicState = new()
-            {
-                dynamicStateCount = 2,
-                pDynamicStates = dynamicStates,
-            };
-
-            VkGraphicsPipelineCreateInfo createInfo = new()
-            {
-                stageCount = 2,
-                pStages = stages,
-                pVertexInputState = &vertexInput,
-                pInputAssemblyState = &inputAssembly,
-                pViewportState = &viewportState,
-                pRasterizationState = &rasterization,
-                pMultisampleState = &multisample,
-                pColorBlendState = &colorBlend,
-                pDynamicState = &dynamicState,
-                layout = pipelineLayout,
-                renderPass = renderPass,
-                subpass = 0,
-                basePipelineHandle = VkPipeline.Null,
-                basePipelineIndex = -1,
-            };
-
-            VkPipeline pipeline = VkPipeline.Null;
-            VkResult result = _deviceApi.vkCreateGraphicsPipelines(VkPipelineCache.Null, 1, &createInfo, &pipeline);
-            VulkanApi.CheckResult(result, $"创建 {description} 图形管线失败。");
-            return pipeline;
-        }
-    }
+        VkRenderPass renderPass, VkPipelineLayout pipelineLayout, VkShaderModule fragmentShader, string description) =>
+        VulkanPipelineOperations.CreateFullscreenPipeline(_deviceApi, renderPass, pipelineLayout,
+                                                          _fullscreenVertexModule, fragmentShader, $"创建 {description} 图形管线失败。");
 
     // 源域帧缓冲按 (帧槽 × 每槽图像数 + Ping-Pong 索引) 平铺，与纹理池的源域索引规则一致。
     private static int SourceFramebufferIndex(int slot, int index) =>

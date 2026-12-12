@@ -327,7 +327,7 @@ internal sealed unsafe partial class VulkanRenderer
         try
         {
             // 采样器与描述符池同属本次建图，创建失败也走诊断通道而不向渲染循环抛出。
-            pending.Sampler = CreateHookSampler();
+            pending.Sampler = VulkanImageOperations.CreateSampler(_deviceApi, VkFilter.Linear, "创建外部着色器采样器失败。");
             CreateHookDescriptorPool(pending);
 
             _maxImageDimension = ResolveMaxImageDimension();
@@ -354,7 +354,7 @@ internal sealed unsafe partial class VulkanRenderer
                         ? new Vector2(-lumaOffset.X / lumaExtent.width, -lumaOffset.Y / lumaExtent.height)
                         : Vector2.Zero;
 
-                    AllocateStage1Sets(pending);
+                    AllocateStageOutputSets(pending, pending.LumaChains, _yuvDescriptorSetLayout, pending.Stage1Sets);
                 }
                 else
                 {
@@ -389,7 +389,7 @@ internal sealed unsafe partial class VulkanRenderer
                         ? new Vector2(-mainOffset.X / mainExtent.width, -mainOffset.Y / mainExtent.height)
                         : Vector2.Zero;
 
-                    AllocateMainOutputSets(pending);
+                    AllocateStageOutputSets(pending, pending.MainChains, _singleTextureDescriptorSetLayout, pending.MainOutputSets);
 
                     // MAIN 输出尺寸与源尺寸不同时，Stage 4 需要独立的中间纹理，否则仍复用源域 Ping-Pong。
                     if (mainExtent.width != _sourceExtent.width || mainExtent.height != _sourceExtent.height)
@@ -539,7 +539,7 @@ internal sealed unsafe partial class VulkanRenderer
         VkImageLayout current = _lumaInputLayouts[slot];
         if (current == VkImageLayout.ColorAttachmentOptimal) return;
 
-        TransitionToColorAttachment(cmd, _lumaInputImages[slot], current);
+        VulkanImageOperations.TransitionToColorAttachment(_deviceApi, cmd, _lumaInputImages[slot], current);
         _lumaInputLayouts[slot] = VkImageLayout.ColorAttachmentOptimal;
     }
 
@@ -548,7 +548,7 @@ internal sealed unsafe partial class VulkanRenderer
         VkImageLayout current = _lumaInputLayouts[slot];
         if (current == VkImageLayout.ShaderReadOnlyOptimal) return;
 
-        TransitionToShaderRead(cmd, _lumaInputImages[slot], current);
+        VulkanImageOperations.TransitionToShaderRead(_deviceApi, cmd, _lumaInputImages[slot], current);
         _lumaInputLayouts[slot] = VkImageLayout.ShaderReadOnlyOptimal;
     }
 
@@ -557,7 +557,7 @@ internal sealed unsafe partial class VulkanRenderer
         VkImageLayout current = _postMainLayouts[slot];
         if (current == VkImageLayout.ColorAttachmentOptimal) return;
 
-        TransitionToColorAttachment(cmd, _postMainImages[slot], current);
+        VulkanImageOperations.TransitionToColorAttachment(_deviceApi, cmd, _postMainImages[slot], current);
         _postMainLayouts[slot] = VkImageLayout.ColorAttachmentOptimal;
     }
 
@@ -566,7 +566,7 @@ internal sealed unsafe partial class VulkanRenderer
         VkImageLayout current = _postMainLayouts[slot];
         if (current == VkImageLayout.ShaderReadOnlyOptimal) return;
 
-        TransitionToShaderRead(cmd, _postMainImages[slot], current);
+        VulkanImageOperations.TransitionToShaderRead(_deviceApi, cmd, _postMainImages[slot], current);
         _postMainLayouts[slot] = VkImageLayout.ShaderReadOnlyOptimal;
     }
 
@@ -674,6 +674,7 @@ internal sealed unsafe partial class VulkanRenderer
         int declaredPasses = CountDeclaredStagePasses(stage);
         int whenPrunedPasses = 0;
 
+        // 每个帧槽独占一条链，直出等待本槽 Fence，共享呈现检查同奇偶槽的全部 Fence 后才重写节点 UBO。
         for (int slot = 0; slot < HookFrameSlotCount; slot++)
         {
             VulkanHookStageGraph[] chain = BuildSlotChain(
@@ -869,7 +870,6 @@ internal sealed unsafe partial class VulkanRenderer
 
     private void CreateLumaInputResources(HookGraphState graph, int width, int height)
     {
-        VkDeviceApi deviceApi = _deviceApi;
         VkRenderPass renderPass = _renderPassCache.GetIntermediate(LumaInputFormat);
         graph.LumaRenderPass = renderPass;
         VkExtent2D extent = new((uint)width, (uint)height);
@@ -879,19 +879,16 @@ internal sealed unsafe partial class VulkanRenderer
         // 归一化直接采样上传器的三平面描述符集（binding 0 为亮度平面）：上传器在本程序集内固定用
         // _yuvDescriptorSetLayout 分配该集合，因此管线布局必须采用同一布局，否则验证层报描述符集不兼容。
         graph.LumaNormalizePipelineLayout = CreatePipelineLayout(_yuvDescriptorSetLayout, LumaNormalizePushConstantSize);
-        graph.LumaNormalizePipeline = CreatePipeline(
-            renderPass, graph.LumaNormalizePipelineLayout, _fullscreenVertexModule,
-            graph.LumaNormalizeFragmentModule, "luma_normalize");
+        graph.LumaNormalizePipeline = CreatePipeline(renderPass, graph.LumaNormalizePipelineLayout,
+                                                     graph.LumaNormalizeFragmentModule, "luma_normalize");
 
         _context.InstanceApi.vkGetPhysicalDeviceMemoryProperties(
             _context.PhysicalDevice, out VkPhysicalDeviceMemoryProperties memoryProperties);
 
         for (int slot = 0; slot < HookFrameSlotCount; slot++)
         {
-            VkImage image = CreateColorImage(deviceApi, LumaInputFormat, width, height);
-            graph.LumaInputImages[slot] = image;
-            graph.LumaInputMemories[slot] = AllocateAndBindImageMemory(deviceApi, image, memoryProperties);
-            graph.LumaInputViews[slot] = CreateColorImageView(deviceApi, image, LumaInputFormat);
+            (graph.LumaInputImages[slot], graph.LumaInputMemories[slot], graph.LumaInputViews[slot]) =
+                CreateHookImage(memoryProperties, extent, LumaInputFormat);
             graph.LumaInputLayouts[slot] = VkImageLayout.Undefined;
             graph.LumaInputFramebuffers[slot] = CreateFramebuffer(renderPass, graph.LumaInputViews[slot], extent);
         }
@@ -899,7 +896,6 @@ internal sealed unsafe partial class VulkanRenderer
 
     private void CreatePostMainResources(HookGraphState graph, uint width, uint height)
     {
-        VkDeviceApi deviceApi = _deviceApi;
         VkRenderPass renderPass = _renderPassCache.GetIntermediate(IntermediateFormat);
         VkExtent2D extent = new(width, height);
 
@@ -908,39 +904,27 @@ internal sealed unsafe partial class VulkanRenderer
 
         for (int slot = 0; slot < HookFrameSlotCount; slot++)
         {
-            VkImage image = CreateColorImage(deviceApi, IntermediateFormat, (int)width, (int)height);
-            graph.PostMainImages[slot] = image;
-            graph.PostMainMemories[slot] = AllocateAndBindImageMemory(deviceApi, image, memoryProperties);
-            graph.PostMainViews[slot] = CreateColorImageView(deviceApi, image, IntermediateFormat);
+            (graph.PostMainImages[slot], graph.PostMainMemories[slot], graph.PostMainViews[slot]) =
+                CreateHookImage(memoryProperties, extent, IntermediateFormat);
             graph.PostMainLayouts[slot] = VkImageLayout.Undefined;
             graph.PostMainFramebuffers[slot] = CreateFramebuffer(renderPass, graph.PostMainViews[slot], extent);
 
-            graph.PostMainSets[slot] = AllocateDescriptorSet(deviceApi, graph.Pool, _singleTextureDescriptorSetLayout);
+            graph.PostMainSets[slot] = AllocateDescriptorSet(graph.Pool, _singleTextureDescriptorSetLayout);
             WriteSingleTextureDescriptor(graph.PostMainSets[slot], graph.PostMainViews[slot], graph.Sampler);
         }
     }
 
-    // Stage 1 专用三平面描述符集：binding 0 为 LUMA 输出，binding 1/2 每帧从上传器描述符集复制，
-    // 因此不需要改动上传器，也不改变无 hook 时 Stage 1 使用的单描述符集管线布局。
-    private void AllocateStage1Sets(HookGraphState graph)
+    /// <summary>
+    ///     <para>将每个槽的阶段输出写入下游描述符集的绑定 0。Stage 1 的色度绑定另从上传器复制。</para>
+    ///     <para>Writes each slot's output to binding 0. Stage 1 copies chroma bindings separately from the uploader.</para>
+    /// </summary>
+    private void AllocateStageOutputSets(
+        HookGraphState graph, VulkanHookStageGraph[][] chains, VkDescriptorSetLayout layout, VkDescriptorSet[] sets)
     {
         for (int slot = 0; slot < HookFrameSlotCount; slot++)
         {
-            VulkanHookStageGraph[] chain = graph.LumaChains[slot];
-            VkDescriptorSet descriptorSet = AllocateDescriptorSet(_deviceApi, graph.Pool, _yuvDescriptorSetLayout);
-            WriteSingleTextureDescriptor(descriptorSet, chain[chain.Length - 1].OutputView, graph.Sampler);
-            graph.Stage1Sets[slot] = descriptorSet;
-        }
-    }
-
-    private void AllocateMainOutputSets(HookGraphState graph)
-    {
-        for (int slot = 0; slot < HookFrameSlotCount; slot++)
-        {
-            VulkanHookStageGraph[] chain = graph.MainChains[slot];
-            VkDescriptorSet descriptorSet = AllocateDescriptorSet(_deviceApi, graph.Pool, _singleTextureDescriptorSetLayout);
-            WriteSingleTextureDescriptor(descriptorSet, chain[chain.Length - 1].OutputView, graph.Sampler);
-            graph.MainOutputSets[slot] = descriptorSet;
+            sets[slot] = AllocateDescriptorSet(graph.Pool, layout);
+            WriteSingleTextureDescriptor(sets[slot], chains[slot][^1].OutputView, graph.Sampler);
         }
     }
 
@@ -1065,32 +1049,6 @@ internal sealed unsafe partial class VulkanRenderer
         return layout;
     }
 
-    private VkSampler CreateHookSampler()
-    {
-        VkSamplerCreateInfo createInfo = new()
-        {
-            magFilter = VkFilter.Linear,
-            minFilter = VkFilter.Linear,
-            mipmapMode = VkSamplerMipmapMode.Linear,
-            addressModeU = VkSamplerAddressMode.ClampToEdge,
-            addressModeV = VkSamplerAddressMode.ClampToEdge,
-            addressModeW = VkSamplerAddressMode.ClampToEdge,
-            mipLodBias = 0f,
-            anisotropyEnable = false,
-            maxAnisotropy = 1f,
-            compareEnable = false,
-            compareOp = VkCompareOp.Always,
-            minLod = 0f,
-            maxLod = 0f,
-            borderColor = VkBorderColor.FloatOpaqueBlack,
-            unnormalizedCoordinates = false,
-        };
-
-        VkResult result = _deviceApi.vkCreateSampler(in createInfo, out VkSampler sampler);
-        VulkanApi.CheckResult(result, "创建外部着色器采样器失败。");
-        return sampler;
-    }
-
     private int ResolveMaxImageDimension()
     {
         if (_maxImageDimension > 0) return _maxImageDimension;
@@ -1100,98 +1058,24 @@ internal sealed unsafe partial class VulkanRenderer
         return _maxImageDimension;
     }
 
-    private static VkDescriptorSet AllocateDescriptorSet(
-        VkDeviceApi deviceApi, VkDescriptorPool pool, VkDescriptorSetLayout layout)
-    {
-        VkDescriptorSetLayout* layouts = stackalloc VkDescriptorSetLayout[1];
-        layouts[0] = layout;
+    /// <summary>
+    ///     <para>从图级池中分配连接内置通道的描述符集。</para>
+    ///     <para>Allocates a descriptor set from the graph pool for a built-in pass.</para>
+    /// </summary>
+    private VkDescriptorSet AllocateDescriptorSet(VkDescriptorPool pool, VkDescriptorSetLayout layout) =>
+        VulkanPipelineOperations.AllocateDescriptorSet(_deviceApi, pool, layout, "分配外部着色器描述符集失败。");
 
-        VkDescriptorSetAllocateInfo allocateInfo = new()
-        {
-            descriptorPool = pool,
-            descriptorSetCount = 1,
-            pSetLayouts = layouts,
-        };
-
-        VkResult result = deviceApi.vkAllocateDescriptorSets(in allocateInfo, out VkDescriptorSet descriptorSet);
-        VulkanApi.CheckResult(result, "分配外部着色器描述符集失败。");
-        return descriptorSet;
-    }
-
-    private static VkImage CreateColorImage(VkDeviceApi deviceApi, VkFormat format, int width, int height)
-    {
-        VkImageCreateInfo createInfo = new()
-        {
-            imageType = VkImageType.Image2D,
-            format = format,
-            extent = new VkExtent3D((uint)width, (uint)height, 1),
-            mipLevels = 1,
-            arrayLayers = 1,
-            samples = VkSampleCountFlags.Count1,
-            tiling = VkImageTiling.Optimal,
-            usage = VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled,
-            sharingMode = VkSharingMode.Exclusive,
-            initialLayout = VkImageLayout.Undefined,
-        };
-
-        VkResult result = deviceApi.vkCreateImage(in createInfo, out VkImage image);
-        VulkanApi.CheckResult(result, $"创建外部着色器中间图像（{format}）失败。");
-        return image;
-    }
-
-    private static VkDeviceMemory AllocateAndBindImageMemory(
-        VkDeviceApi deviceApi, VkImage image, VkPhysicalDeviceMemoryProperties memoryProperties)
-    {
-        deviceApi.vkGetImageMemoryRequirements(image, out VkMemoryRequirements requirements);
-
-        uint memoryTypeIndex = 0;
-        bool found = false;
-        for (int i = 0; i < memoryProperties.memoryTypeCount; i++)
-        {
-            if ((requirements.memoryTypeBits & (1u << i)) == 0) continue;
-            if ((memoryProperties.memoryTypes[i].propertyFlags & VkMemoryPropertyFlags.DeviceLocal) == 0) continue;
-
-            memoryTypeIndex = (uint)i;
-            found = true;
-            break;
-        }
-
-        if (!found) throw new NotSupportedException("未找到满足外部着色器中间图像要求的 DeviceLocal 内存类型。");
-
-        VkMemoryAllocateInfo allocateInfo = new()
-        {
-            allocationSize = requirements.size,
-            memoryTypeIndex = memoryTypeIndex,
-        };
-
-        VkResult result = deviceApi.vkAllocateMemory(&allocateInfo, out VkDeviceMemory memory);
-        VulkanApi.CheckResult(result, "为外部着色器中间图像分配内存失败。");
-
-        VkResult bindResult = deviceApi.vkBindImageMemory(image, memory, 0);
-        if (bindResult != VkResult.Success)
-        {
-            deviceApi.vkFreeMemory(memory);
-            VulkanApi.CheckResult(bindResult, "绑定外部着色器中间图像内存失败。");
-        }
-
-        return memory;
-    }
-
-    private static VkImageView CreateColorImageView(VkDeviceApi deviceApi, VkImage image, VkFormat format)
-    {
-        VkImageViewCreateInfo createInfo = new()
-        {
-            image = image,
-            viewType = VkImageViewType.Image2D,
-            format = format,
-            components = VkComponentMapping.Identity,
-            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
-        };
-
-        VkResult result = deviceApi.vkCreateImageView(in createInfo, out VkImageView view);
-        VulkanApi.CheckResult(result, $"创建外部着色器图像视图（{format}）失败。");
-        return view;
-    }
+    /// <summary>
+    ///     <para>创建 LUMA 输入或 MAIN 后处理所需的中间附件。</para>
+    ///     <para>Creates an intermediate attachment for LUMA input or post-MAIN processing.</para>
+    /// </summary>
+    private (VkImage Image, VkDeviceMemory Memory, VkImageView View) CreateHookImage(
+        in VkPhysicalDeviceMemoryProperties memoryProperties, VkExtent2D extent, VkFormat format) =>
+        VulkanImageOperations.CreateColorImage(_deviceApi, memoryProperties, extent, format,
+                                               VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled,
+                                               imageError: $"创建外部着色器中间图像（{format}）失败。", allocationError: "为外部着色器中间图像分配内存失败。",
+                                               bindError: "绑定外部着色器中间图像内存失败。", viewError: $"创建外部着色器图像视图（{format}）失败。",
+                                               memoryTypeError: "未找到满足外部着色器中间图像要求的 DeviceLocal 内存类型。");
 
     // 建图请求的完整指纹：任一输入变化都产生不同的指纹，从而允许重新尝试；相同时抑制重复编译。
     // 尺寸拆成 uint 原始字段，使每帧调用的相等比较落在基元类型上，不产生装箱。
@@ -1276,7 +1160,7 @@ internal sealed unsafe partial class VulkanRenderer
             ReleaseLumaInput();
             ReleasePostMain();
 
-            // 描述符池持有全部采样集，先于采样器销毁；采样集内的视图由各图像对象自己持有。
+            // 节点与图级描述符集借用同一采样器，全部描述符池释放后再销毁它。
             if (_context.HasDevice && Pool.IsNotNull) _deviceApi.vkDestroyDescriptorPool(Pool);
 
             Pool = VkDescriptorPool.Null;
