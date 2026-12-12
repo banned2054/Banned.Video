@@ -42,7 +42,6 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
     private const string UploadPathR8G8Fallback = "R8G8_UNORM fallback";
     private const string UploadPathR8G8FallbackForced = "R8G8_UNORM fallback (forced)";
 
-    private readonly int[] _submittedPlaneOffsets = new int[MaxPlaneCount];
     private readonly ulong[] _uploadedGeneration = new ulong[FrameSlotCount];
     private readonly VkBuffer[] _slotStagingBuffers = new VkBuffer[FrameSlotCount];
     private readonly VkDeviceMemory[] _slotStagingMemories = new VkDeviceMemory[FrameSlotCount];
@@ -63,12 +62,29 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
     private VkSampler _linearSampler = VkSampler.Null;
     private VkSampler _nearestSampler = VkSampler.Null;
 
-    private byte[] _cpuStagingBuffer = Array.Empty<byte>();
-    private VideoFrameDescriptor _submittedDescriptor;
-    private YuvToRgbTransform _submittedTransform;
-    private int _submittedTotalBytes;
+    // 待提交帧可被新输入覆盖。仅在提交成功时交换所有权，避免额外的整帧复制。
+    private StagedFrame _pending = new();
+    private StagedFrame _committed = new();
     private ulong _submittedGeneration;
-    private bool _hasSubmittedFrame;
+
+    /// <summary>
+    ///     <para>持有一帧的紧凑平面数据与配套元数据。有效字节数为零表示槽位为空。</para>
+    ///     <para>Owns packed planes and matching metadata for one frame. A zero byte count indicates an empty slot.</para>
+    /// </summary>
+    private sealed class StagedFrame
+    {
+        internal readonly int[] PlaneOffsets = new int[MaxPlaneCount];
+        internal byte[] Buffer = [];
+        internal VideoFrameDescriptor Descriptor;
+        internal YuvToRgbTransform Transform;
+        internal int TotalBytes;
+    }
+
+    /// <summary>
+    ///     <para>优先使用新输入，拒帧回滚后只使用最后成功提交的帧。</para>
+    ///     <para>Prefers new input and falls back to the last successfully submitted frame after rejection.</para>
+    /// </summary>
+    private StagedFrame Current => _pending.TotalBytes != 0 ? _pending : _committed;
 
     private int _gpuWidth;
     private int _gpuHeight;
@@ -103,13 +119,13 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
     ///     <para>获取是否已至少提交过一帧有效的视频数据。</para>
     ///     <para>Gets whether at least one valid video frame has been submitted.</para>
     /// </summary>
-    internal bool HasSubmittedFrame => _hasSubmittedFrame;
+    internal bool HasSubmittedFrame => Current.TotalBytes != 0;
 
     /// <summary>
-    ///     <para>获取最近一次提交的视频帧元数据描述。</para>
-    ///     <para>Gets the metadata descriptor of the most recently submitted video frame.</para>
+    ///     <para>获取当前可上传帧的元数据描述。</para>
+    ///     <para>Gets the metadata descriptor of the current upload candidate.</para>
     /// </summary>
-    internal VideoFrameDescriptor SubmittedDescriptor => _submittedDescriptor;
+    internal VideoFrameDescriptor SubmittedDescriptor => Current.Descriptor;
 
     /// <summary>
     ///     <para>获取当前生效的上传路径静态描述字符串（零分配）。</para>
@@ -148,7 +164,7 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
         }
 
         int totalBytes = runningOffset;
-        if (_cpuStagingBuffer.Length < totalBytes) _cpuStagingBuffer = new byte[totalBytes];
+        if (_pending.Buffer.Length < totalBytes) _pending.Buffer = new byte[totalBytes];
 
         for (int i = 0; i < planeCount; i++)
         {
@@ -159,19 +175,42 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
             ColorPipelineMath.CopyPlaneCompact(
                 plane.Data,
                 plane.Stride,
-                _cpuStagingBuffer.AsSpan(offsets[i], compactSizes[i]),
+                _pending.Buffer.AsSpan(offsets[i], compactSizes[i]),
                 rowBytes,
                 planeHeight);
         }
 
-        for (int i = 0; i < MaxPlaneCount; i++) _submittedPlaneOffsets[i] = i < planeCount ? offsets[i] : 0;
+        for (int i = 0; i < MaxPlaneCount; i++) _pending.PlaneOffsets[i] = i < planeCount ? offsets[i] : 0;
 
-        _submittedDescriptor = descriptor;
-        _submittedTransform = ColorPipelineMath.ComputeYuvToRgbMatrix(
+        _pending.Descriptor = descriptor;
+        _pending.Transform = ColorPipelineMath.ComputeYuvToRgbMatrix(
             descriptor.ColorMatrix, descriptor.ColorRange, descriptor.BitDepth);
-        _submittedTotalBytes = totalBytes;
-        _hasSubmittedFrame = true;
+        _pending.TotalBytes = totalBytes;
         _submittedGeneration++;
+    }
+
+    /// <summary>
+    ///     <para>成功呈现或提交后保留源帧。重复绘制已有画面时返回 false。</para>
+    ///     <para>Retains the source after a successful present or submission. Returns false when redrawing an existing frame.</para>
+    /// </summary>
+    internal bool CommitPendingFrame()
+    {
+        if (_pending.TotalBytes == 0) return false;
+        (_pending, _committed) = (_committed, _pending);
+        _pending.TotalBytes = 0;
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>丢弃被拒绝的新输入。仅在退回另一张已成功提交的帧时返回真。</para>
+    ///     <para>Discards rejected input. Returns true only when rolling back to a previously committed frame.</para>
+    /// </summary>
+    internal bool RejectPendingFrame()
+    {
+        if (_pending.TotalBytes == 0) return false;
+        _pending.TotalBytes = 0;
+        _submittedGeneration++;
+        return HasSubmittedFrame;
     }
 
     /// <summary>
@@ -220,13 +259,14 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
     /// </returns>
     internal bool NeedsGpuRebuild()
     {
-        if (!_hasSubmittedFrame || _context is null || !_context.HasDevice || _yuvDescriptorSetLayout.IsNull) return false;
+        if (!HasSubmittedFrame || _context is null || !_context.HasDevice || _yuvDescriptorSetLayout.IsNull) return false;
         if (!_gpuResourcesCreated) return true;
 
-        ResolvePathFlags(_submittedDescriptor, out bool usePackedFallback, out bool useManualChroma);
-        return _gpuWidth != _submittedDescriptor.Width ||
-               _gpuHeight != _submittedDescriptor.Height ||
-               _gpuFormat != _submittedDescriptor.PixelFormat ||
+        VideoFrameDescriptor descriptor = SubmittedDescriptor;
+        ResolvePathFlags(descriptor, out bool usePackedFallback, out bool useManualChroma);
+        return _gpuWidth != descriptor.Width ||
+               _gpuHeight != descriptor.Height ||
+               _gpuFormat != descriptor.PixelFormat ||
                _gpuPackedFallback != usePackedFallback ||
                _gpuManualChroma != useManualChroma;
     }
@@ -249,12 +289,12 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
         if (_yuvDescriptorSetLayout.IsNull)
             throw new InvalidOperationException("尚未绑定 YUV 描述符集布局，无法重建帧上传 GPU 资源。");
 
-        if (!_hasSubmittedFrame)
+        if (!HasSubmittedFrame)
             throw new InvalidOperationException("尚无已提交的视频帧，无法重建帧上传 GPU 资源。");
 
         ReleaseGpuResources();
 
-        VideoFrameDescriptor desc = _submittedDescriptor;
+        VideoFrameDescriptor desc = SubmittedDescriptor;
         int planeCount = desc.PlaneCount;
         ResolvePathFlags(desc, out bool usePackedFallback, out bool useManualChroma);
 
@@ -282,7 +322,7 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
             VkSampler lumaSampler = _nearestSampler;
             VkSampler chromaSampler = usePackedFallback || useManualChroma ? _nearestSampler : _linearSampler;
 
-            ulong stagingSize = (ulong)_submittedTotalBytes;
+            ulong stagingSize = (ulong)Current.TotalBytes;
 
             for (int slot = 0; slot < FrameSlotCount; slot++)
             {
@@ -340,12 +380,17 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
     ///     <para>帧槽索引（0 或 1）。</para>
     ///     <para>Frame slot index (0 or 1).</para>
     /// </param>
+    /// <param name="uploadCopies">
+    ///     <para>本次实际录制的平面复制命令数，复用同一世代时为零。</para>
+    ///     <para>Plane copy commands recorded by this call, zero when reusing the same generation.</para>
+    /// </param>
     /// <returns>
     ///     <para>供渲染器执行 YUV 到 RGB 转换所需的描述符集与转换参数快照。</para>
     ///     <para>Descriptor set and conversion parameter snapshot required by the renderer for YUV-to-RGB conversion.</para>
     /// </returns>
-    internal UploadFrameBinding RecordUploadIfNeeded(VkCommandBuffer cmd, int slot)
+    internal UploadFrameBinding RecordUploadIfNeeded(VkCommandBuffer cmd, int slot, out int uploadCopies)
     {
+        uploadCopies = 0;
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         if ((uint)slot >= FrameSlotCount)
@@ -354,13 +399,14 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
         if (!_gpuResourcesCreated || _context is null || !_context.HasDevice)
             throw new InvalidOperationException("帧上传 GPU 资源尚未建立，无法录制上传命令。");
 
+        StagedFrame frame = Current;
         if (_uploadedGeneration[slot] != _submittedGeneration)
         {
             VkDeviceApi deviceApi = _context.DeviceApi;
 
-            fixed (byte* src = _cpuStagingBuffer)
+            fixed (byte* src = frame.Buffer)
             {
-                Buffer.MemoryCopy(src, (void*)_slotMappedPtrs[slot], _slotStagingSizes[slot], (ulong)_submittedTotalBytes);
+                Buffer.MemoryCopy(src, (void*)_slotMappedPtrs[slot], _slotStagingSizes[slot], (ulong)frame.TotalBytes);
             }
 
             VkBuffer stagingBuffer = _slotStagingBuffers[slot];
@@ -390,7 +436,7 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
 
                 VkBufferImageCopy region = new()
                 {
-                    bufferOffset = (ulong)_submittedPlaneOffsets[p],
+                    bufferOffset = (ulong)frame.PlaneOffsets[p],
                     bufferRowLength = 0,
                     bufferImageHeight = 0,
                     imageSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, 0, 0, 1),
@@ -400,6 +446,7 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
 
                 deviceApi.vkCmdCopyBufferToImage(
                     cmd, stagingBuffer, image, VkImageLayout.TransferDstOptimal, 1, &region);
+                uploadCopies++;
 
                 VulkanImageOperations.RecordImageBarrier(deviceApi, cmd, image,
                                                          VkPipelineStageFlags.Transfer, VkAccessFlags.TransferWrite,
@@ -412,11 +459,11 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
             _uploadedGeneration[slot] = _submittedGeneration;
         }
 
-        float sampleScale = ComputeSampleScale(_submittedDescriptor.PixelFormat, _gpuPackedFallback);
+        float sampleScale = ComputeSampleScale(frame.Descriptor.PixelFormat, _gpuPackedFallback);
         return new UploadFrameBinding(
             _slotDescriptorSets[slot],
-            _submittedDescriptor,
-            _submittedTransform,
+            frame.Descriptor,
+            frame.Transform,
             _gpuPackedFallback,
             _gpuManualChroma,
             sampleScale);
@@ -509,19 +556,18 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
 
         DetachDevice();
 
-        _cpuStagingBuffer = Array.Empty<byte>();
-        _submittedTotalBytes = 0;
-        _hasSubmittedFrame = false;
+        _pending.Buffer = _committed.Buffer = [];
+        _pending.TotalBytes = _committed.TotalBytes = 0;
     }
 
     private string ResolveActiveUploadPath()
     {
-        if (!_hasSubmittedFrame) return UploadPathNone;
-        if (_submittedDescriptor.BitDepth == 8) return UploadPathR8;
+        if (!HasSubmittedFrame) return UploadPathNone;
+        if (SubmittedDescriptor.BitDepth == 8) return UploadPathR8;
         if (ForcePacked10BitFallback) return UploadPathR8G8FallbackForced;
 
         // 与实际建链共用同一判断，保证诊断字符串不会与真实上传路径背离。
-        ResolvePathFlags(_submittedDescriptor, out bool usePackedFallback, out bool useManualChroma);
+        ResolvePathFlags(SubmittedDescriptor, out bool usePackedFallback, out bool useManualChroma);
         if (usePackedFallback) return UploadPathR8G8Fallback;
         return useManualChroma ? UploadPathR16ManualChroma : UploadPathR16;
     }
@@ -634,8 +680,9 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
             VkImageUsageFlags.TransferDst | VkImageUsageFlags.Sampled, VkImageCreateFlags.None,
             out VkImageFormatProperties properties);
 
-        if (result != VkResult.Success)
+        if (result == VkResult.ErrorFormatNotSupported)
             throw new NotSupportedException($"物理设备不支持平面纹理格式 {format}（TransferDst|Sampled）：{result}。");
+        VulkanApi.CheckResult(result, "查询平面纹理格式能力失败。");
 
         if (width > properties.maxExtent.width || height > properties.maxExtent.height)
         {

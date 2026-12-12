@@ -55,6 +55,12 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
     internal VkSwapchainKHR Handle => _swapchain;
 
     /// <summary>
+    ///     <para>获取仍在等待新交换链首次呈现的退役交换链数量。</para>
+    ///     <para>Gets the number of retired swapchains awaiting the first present on the new swapchain.</para>
+    /// </summary>
+    internal int RetiredCount => _retired.Count;
+
+    /// <summary>
     ///     <para>获取实际选用的 Swapchain 图像范围。</para>
     ///     <para>Gets the image extent actually selected for the swapchain.</para>
     /// </summary>

@@ -31,9 +31,9 @@ namespace Banned.Video.Vulkan.Services;
 ///         preallocated objects or stack-only structures.
 ///     </para>
 /// </remarks>
-public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngine
+public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngine, IReadbackRenderEngine, IDirectFrameSubmission
 {
-    private const string Backend = "Vulkan 1.1 (Win32)";
+    private const string Backend = "Vulkan 1.1";
 
     // 直出设备必须启用了交换链扩展；共享兼容设备不启用它，因此模式切回时必须先重建逻辑设备。
     private const string SwapchainDeviceExtensionName = "VK_KHR_swapchain";
@@ -47,6 +47,8 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     private VulkanFrameSync? _frameSync;
     private VulkanRenderer? _renderer;
     private string? _lastError;
+    private string? _frameError;
+    private string? _rejectedFrameError;
     private uint _pendingWidth;
     private uint _pendingHeight;
     private int _frameIndex;
@@ -57,6 +59,8 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     private bool _recreateRequested;
     private bool _newSwapchainAwaitingFirstPresent;
     private bool _frameFailed;
+    private bool _targetHasVideoFrame;
+    private bool _waitingForNewFrame;
     private bool _disposed;
 
     /// <summary>
@@ -148,6 +152,12 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
         _renderer?.HookCompilerDiagnostics ?? default;
 
     internal VkExtent2D SwapchainExtent => _swapchain?.Extent ?? default;
+
+    /// <summary>
+    ///     <para>获取直出目标尚未回收的退役交换链数量。</para>
+    ///     <para>Gets the number of retired swapchains pending collection for the direct target.</para>
+    /// </summary>
+    internal int RetiredSwapchainCount => _swapchain?.RetiredCount ?? 0;
 
     /// <summary>
     ///     <para>获取 <c>LUMA</c> 阶段是否有可执行 Pass，即 Stage 1 当前是否在采样 hook 输出。</para>
@@ -262,7 +272,8 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
         _context.ValidationEnabled,
         _context.ValidationErrorCount,
         _context.ValidationWarningCount,
-        _lastError ?? _context.LastError ?? _context.FirstValidationError,
+        _lastError ?? _context.LastError ?? _context.FirstValidationError ??
+        (_sharedTarget is { HasConsumerFailure: true } ? ConsumerFrameFailedMessage : _frameError ?? _rejectedFrameError),
         _context.NativeR16UnormTextureSupported && _context.NativeR16G16UnormTextureSupported,
         _uploader.ActiveUploadPath)
     {
@@ -339,10 +350,10 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     public void AttachSurface(NativeSurfaceHandle surface, int pixelWidth, int pixelHeight)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ThrowIfSharedDetachPending();
+        ThrowIfOffscreenDetachPending();
 
-        if (IsSharedTargetAttached)
-            throw new InvalidOperationException("共享目标附着期间不能附着直出表面，请先 DetachSharedTarget。");
+        if (HasOffscreenTarget)
+            throw new InvalidOperationException("附着直出表面前须先分离离屏目标。");
 
         if (surface.Kind != NativeSurfaceKind.Win32)
         {
@@ -354,6 +365,8 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
         if (pixelHeight <= 0) throw new ArgumentOutOfRangeException(nameof(pixelHeight), "物理像素高度必须为正。");
 
         Initialize();
+        if (!_context.Win32SurfaceEnabled)
+            throw new NotSupportedException("直出需要 Windows 及 VK_KHR_surface、VK_KHR_win32_surface 实例扩展。");
 
         // 重新附着时先释放旧表面资源；设备在呈现能力兼容时保留复用。
         if (_surface.IsNotNull) DetachSurface();
@@ -365,7 +378,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
             EnsureDevice();
             CreatePresentationResources((uint)pixelWidth, (uint)pixelHeight);
 
-            _frameFailed = false;
+            ResetFrameStateForAttachment();
             _recreateRequested = false;
             _hasPendingResize = false;
             _newSwapchainAwaitingFirstPresent = true;
@@ -387,8 +400,8 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     {
         if (_disposed) return;
 
-        // 共享目标附着期间没有直出表面；分离入口保持幂等，不能顺带释放共享模式的渲染器与上传绑定。
-        if (IsSharedTargetAttached || _sharedDetachTask is { IsCompleted: false }) return;
+        // 离屏目标附着期间没有直出表面，不能顺带释放离屏模式的渲染器与上传绑定。
+        if (HasOffscreenTarget || _offscreenDetachTask is { IsCompleted: false }) return;
 
         _frameFailed = false;
         _recreateRequested = false;
@@ -417,6 +430,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _uploader.SubmitFrame(frame);
+        _waitingForNewFrame = false;
     }
 
     /// <summary>
@@ -450,9 +464,9 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     /// </remarks>
     public void RenderFrame()
     {
-        ThrowIfSharedDetachPending();
-        if (IsSharedTargetAttached)
-            throw new InvalidOperationException("共享目标附着期间不能调用 RenderFrame，请改用 RenderSharedFrame。");
+        ThrowIfOffscreenDetachPending();
+        if (HasOffscreenTarget)
+            throw new InvalidOperationException("离屏呈现目标附着期间不能调用 RenderFrame。");
 
         if (_disposed || _frameFailed) return;
 
@@ -469,13 +483,12 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
             return;
         }
 
-        if (_recreateRequested || _hasPendingResize)
-        {
-            if (!RecreateSwapchain(swapchain, renderer)) return;
+        bool rebuild = _recreateRequested || _hasPendingResize;
+        if (_waitingForNewFrame && (!rebuild || !_targetHasVideoFrame)) return;
 
-            swapchain = _swapchain;
-            if (swapchain is null) return;
-        }
+        // 每次新提交都可能再次被拒。先确认源帧可以绘制，再消耗最新尺寸请求，避免退役无法呈现的新链。
+        if (!TryEnsureSourceResources(renderer)) return;
+        if (rebuild && !RecreateSwapchain(swapchain, renderer)) return;
 
         int slot = _frameIndex & 1;
         _frameIndex = _frameIndex == int.MaxValue ? 0 : _frameIndex + 1;
@@ -499,8 +512,8 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
             throw;
         }
 
-        // 帧格式、分辨率或 10-bit 回退路径变化时，在获取图像与录制前同步等待 GPU 空闲并重建源资源。
-        EnsureFrameGpuResources(renderer);
+        // Hook 的 OUTPUT_size 必须取重建后实际生效的目标尺寸。
+        if (!TryEnsureHookGraph(renderer)) return;
 
         VkResult acquireResult = deviceApi.vkAcquireNextImageKHR(
             swapchainHandle, ulong.MaxValue, frameSync.ImageAvailableSemaphore(slot), VkFence.Null, out uint imageIndex);
@@ -535,9 +548,10 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
         }
 
         // 呈现边界布局由引擎负责：渲染器的 Swapchain Pass 首尾都停留在 COLOR_ATTACHMENT_OPTIMAL。
+        int uploadCopies = 0;
         if (_uploader.HasSubmittedFrame)
         {
-            UploadFrameBinding binding = _uploader.RecordUploadIfNeeded(commandBuffer, slot);
+            UploadFrameBinding binding = _uploader.RecordUploadIfNeeded(commandBuffer, slot, out uploadCopies);
             swapchain.RecordAcquireTransition(commandBuffer, imageIndex);
             renderer.Render(commandBuffer, slot, swapchain.Extent, imageIndex, in binding, _renderOptions);
             swapchain.RecordPresentTransition(commandBuffer, imageIndex);
@@ -586,12 +600,14 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
             return;
         }
 
+        RecordSubmittedCopies(uploadCopies, 0);
         VkResult presentResult = deviceApi.vkQueuePresentKHR(
             _context.PresentQueue, presentSemaphore, swapchainHandle, imageIndex);
 
         if (presentResult == VkResult.Success || presentResult == VkResult.SuboptimalKHR)
         {
             // 两种结果都表示图像已提交给呈现引擎，下一次获取该图像时源布局为 PRESENT_SRC_KHR。
+            RecordSuccessfulFrame(renderer.HookCompilerError);
             PresentedFrameCount++;
             swapchain.MarkImagePresented(imageIndex);
             if (presentResult == VkResult.SuboptimalKHR) _recreateRequested = true;
@@ -628,8 +644,9 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     public void Resize(int pixelWidth, int pixelHeight)
     {
         if (_disposed) return;
-        ThrowIfSharedDetachPending();
+        ThrowIfOffscreenDetachPending();
         if (pixelWidth <= 0 || pixelHeight <= 0) return;
+        if (_readbackTarget is not null) throw new InvalidOperationException("请先异步分离回读目标，再附着最新尺寸。");
 
         // 共享模式在录制前完成重建，宿主每次尺寸变化都会重新导入槽位，因此这里同步执行。
         if (IsSharedTargetAttached)
@@ -655,12 +672,12 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     public void Dispose()
     {
         if (_disposed) return;
-        ThrowIfSharedDetachPending();
+        ThrowIfOffscreenDetachPending();
 
-        if (_sharedTarget is not null)
+        if (HasOffscreenTarget)
         {
-            BeginSharedDetach();
-            FinishSharedDetach(WaitForSharedSubmissions(), disposing: true);
+            BeginOffscreenDetach();
+            FinishOffscreenDetach(WaitForOffscreenSubmissions(), disposing: true);
         }
         else if (_context.HasDevice) _context.DeviceApi.vkDeviceWaitIdle();
 
@@ -778,6 +795,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
         _hasPendingResize = false;
         _recreateRequested = false;
         _newSwapchainAwaitingFirstPresent = true;
+        ResetTargetFrameState();
         return true;
     }
 
@@ -789,6 +807,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
         // 渲染器持有尺寸相关的 Framebuffer 与纹理池，必须先于 Swapchain 释放。
         _renderer?.Dispose();
         _renderer = null;
+        _frameError = null;
 
         _swapchain?.Dispose();
         _swapchain = null;
@@ -812,19 +831,29 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
         _surface = VkSurfaceKHR.Null;
     }
 
-    // 直出与共享两条录制路径共用的帧资源维护段：上传器重建与 hook 建图都要求 GPU 空闲，失败语义也保持一致。
-    private void EnsureFrameGpuResources(VulkanRenderer renderer)
+    /// <summary>
+    ///     <para>在 GPU 空闲时重建上传资源和 Hook 图。离屏目标拒绝当前源帧时返回 false，禁止继续录制。</para>
+    ///     <para>Rebuilds upload resources and the hook graph while idle. Returns false to prevent recording a rejected offscreen frame.</para>
+    /// </summary>
+    private bool TryEnsureFrameGpuResources(VulkanRenderer renderer) =>
+        TryEnsureSourceResources(renderer) && TryEnsureHookGraph(renderer);
+
+    /// <summary>
+    ///     <para>在替换呈现目标之前准备上传和源尺寸资源，拒帧时保留当前目标。</para>
+    ///     <para>Prepares upload and source-size resources before replacing the presentation target, preserving it on rejection.</para>
+    /// </summary>
+    private bool TryEnsureSourceResources(VulkanRenderer renderer)
     {
         VkDeviceApi deviceApi = _context.DeviceApi;
 
         // 帧格式、分辨率或 10-bit 回退路径变化时，在录制前同步等待 GPU 空闲并重建源资源。
         if (_uploader.HasSubmittedFrame && _uploader.NeedsGpuRebuild())
         {
-            VkResult idleResult = IsSharedTargetAttached ? WaitForSharedSubmissions() : deviceApi.vkDeviceWaitIdle();
+            VkResult idleResult = HasOffscreenTarget ? WaitForOffscreenSubmissions() : deviceApi.vkDeviceWaitIdle();
             if (idleResult != VkResult.Success)
             {
                 FailFrameAndThrow(idleResult, "等待设备空闲以重建视频帧上传资源");
-                return;
+                return false;
             }
 
             try
@@ -838,8 +867,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
                 // 重建中途失败时上传器与渲染器都已自行回滚；这里再释放上传器侧可能已建成的资源，
                 // 让两侧簿记一致回到"源资源缺失"，下一次合法帧会重新进入本分支而不是拿旧簿记继续录制。
                 _uploader.ReleaseGpuResources();
-                _lastError = exception.Message;
-                if (!IsFrameScopedRebuildFailure(exception)) _frameFailed = true;
+                if (RecordFrameRebuildFailure(exception, HasOffscreenTarget)) return false;
                 throw;
             }
 
@@ -847,38 +875,99 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
             renderer.InvalidateHookGraph();
         }
 
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>在目标尺寸确定后按需重建着色器图。</para>
+    ///     <para>Rebuilds the shader graph as needed once the target extent is known.</para>
+    /// </summary>
+    private bool TryEnsureHookGraph(VulkanRenderer renderer)
+    {
         // 外部着色器渲染图在 GPU 空闲期重建：失败只记录诊断并回退直通，不中断帧调度。
         if (_uploader.HasSubmittedFrame && renderer.NeedsHookGraphRebuild(_renderOptions.DebandEnabled))
         {
-            VkResult hookIdleResult = IsSharedTargetAttached ? WaitForSharedSubmissions() : deviceApi.vkDeviceWaitIdle();
+            VkResult hookIdleResult = HasOffscreenTarget ? WaitForOffscreenSubmissions() : _context.DeviceApi.vkDeviceWaitIdle();
             if (hookIdleResult != VkResult.Success)
             {
                 FailFrameAndThrow(hookIdleResult, "等待设备空闲以重建外部着色器渲染图");
-                return;
+                return false;
             }
 
             renderer.RebuildHookGraph(_renderOptions.DebandEnabled);
         }
+
+        return true;
     }
 
-    // 仅把"当前帧参数或尺寸与设备能力不兼容"视为单帧失败：调用方换一帧合法数据即可恢复。
-    // 设备丢失、显存不足等其他异常仍按致命错误锁死，不扩大放行范围。
-    private static bool IsFrameScopedRebuildFailure(Exception exception) =>
-        exception is NotSupportedException or ArgumentException;
+    /// <summary>
+    ///     <para>附着成功后复位设备和目标状态，保留最后一次拒帧的诊断。</para>
+    ///     <para>Resets device and target state on attachment while preserving the last rejection diagnostic.</para>
+    /// </summary>
+    private void ResetFrameStateForAttachment()
+    {
+        _lastError = null;
+        _frameError = null;
+        _frameFailed = false;
+        ResetTargetFrameState();
+    }
+
+    /// <summary>
+    ///     <para>新目标优先尝试待提交帧，其次重绘已提交帧。没有有效帧可恢复时保持等待。</para>
+    ///     <para>A new target tries pending input first, then the committed frame. With no valid frame to restore it keeps waiting.</para>
+    /// </summary>
+    private void ResetTargetFrameState()
+    {
+        _targetHasVideoFrame = false;
+        _waitingForNewFrame = _rejectedFrameError is not null && !_uploader.HasSubmittedFrame;
+    }
+
+    /// <summary>
+    ///     <para>只有新输入成功提交后才解除拒帧诊断。重挂后重绘旧帧不算新输入。</para>
+    ///     <para>Clears rejection diagnostics only on successful new input, excluding redraws after reattachment.</para>
+    /// </summary>
+    private void RecordSuccessfulFrame(string? compilerError)
+    {
+        if (_uploader.CommitPendingFrame()) _rejectedFrameError = null;
+        _targetHasVideoFrame = _uploader.HasSubmittedFrame;
+        _frameError = _rejectedFrameError ?? compilerError;
+    }
+
+    /// <summary>
+    ///     <para>回滚不兼容的源帧并停止重试。离屏跳帧，直出向宿主报告可恢复的拒帧异常。</para>
+    ///     <para>Rolls back incompatible input and stops retries. Offscreen targets skip it and direct presentation signals a recoverable rejection.</para>
+    /// </summary>
+    internal bool RecordFrameRebuildFailure(Exception exception, bool offscreen)
+    {
+        if (exception is NotSupportedException or ArgumentException)
+        {
+            // 仅空白目标需要在下一拍重绘旧帧。旧帧本身也被拒绝时不能反复重建。
+            bool restored = _uploader.RejectPendingFrame();
+            _waitingForNewFrame = _targetHasVideoFrame || !restored;
+            _rejectedFrameError = exception.Message;
+            _frameError = null;
+            if (!offscreen) throw new FrameRejectedException(exception);
+            return true;
+        }
+
+        _lastError = exception.Message;
+        _frameFailed = true;
+        return false;
+    }
 
     // 错误路径允许分配；热路径正常执行时不会进入。
     private void FailFrame(VkResult result, string operation)
     {
         _frameFailed = true;
         _lastError = $"{operation}失败：{result}。";
-        if (_sharedTarget is not null && result == VkResult.ErrorDeviceLost) MarkSharedDeviceLost();
+        if (HasOffscreenTarget && result == VkResult.ErrorDeviceLost) MarkOffscreenDeviceLost();
     }
 
     // 需要宿主感知的致命错误：记录诊断后交由 CheckResult 抛出，使帧调度停止。
     private void FailFrameAndThrow(VkResult result, string operation)
     {
         FailFrame(result, operation);
-        if (_sharedTarget is not null) throw new VkException(result, _lastError!);
+        if (HasOffscreenTarget) throw new VkException(result, _lastError!);
         VulkanApi.CheckResult(result, _lastError!);
     }
 

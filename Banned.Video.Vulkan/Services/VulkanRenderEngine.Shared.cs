@@ -1,4 +1,5 @@
 using Banned.Video.Core.Models;
+using Banned.Video.Core.Services;
 using Banned.Video.Vulkan.Models;
 using Banned.Video.Vulkan.Utils;
 using Vortice.Vulkan;
@@ -6,25 +7,33 @@ using VulkanApi = Vortice.Vulkan.Vulkan;
 
 namespace Banned.Video.Vulkan.Services;
 
-public sealed unsafe partial class VulkanRenderEngine
+public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISharedFrameSubmission
 {
     private const string ConsumerFrameFailedMessage = "UI 合成器未能完成共享纹理帧的提交，该槽位已停止复用。";
     private const uint SharedMutexTimeoutMilliseconds = 100;
-    private const ulong SharedFenceTimeoutNanoseconds = 2_000_000_000;
+    private const ulong OffscreenFenceTimeoutNanoseconds = 2_000_000_000;
 
     private VulkanSharedTextureTarget? _sharedTarget;
-    private VkFence[] _sharedSlotFences = Array.Empty<VkFence>();
-    private VkCommandPool _sharedCommandPool = VkCommandPool.Null;
-    private VkCommandBuffer[] _sharedCommandBuffers = Array.Empty<VkCommandBuffer>();
+    private VkFence[] _offscreenSlotFences = Array.Empty<VkFence>();
+    private VkCommandPool _offscreenCommandPool = VkCommandPool.Null;
+    private VkCommandBuffer[] _offscreenCommandBuffers = Array.Empty<VkCommandBuffer>();
     private bool[] _sharedSlotSubmitted = Array.Empty<bool>();
-    private VkFence _sharedLastSubmittedFence;
-    private Task? _sharedDetachTask;
-    private bool _sharedDeviceLost;
+    private VkFence _offscreenLastSubmittedFence;
+    private Task? _offscreenDetachTask;
+    private bool _offscreenDeviceLost;
     private GpuAdapterIdentity _sharedAdapter;
     private long _sharedFrameCount;
 
     // 每附着一次共享目标就取一个新值作为新环的起始世代，使旧附着的在途令牌无法匹配到新环。
     private long _sharedGenerationSeed;
+
+    private readonly Func<bool>? _probeSharedExtensions;
+
+    /// <summary>
+    ///     <para>通过指定的共享扩展探测器构造引擎，允许独立验证驱动失败路径。</para>
+    ///     <para>Constructs the engine with a shared extension probe for isolated driver failure checks.</para>
+    /// </summary>
+    internal VulkanRenderEngine(Func<bool> probeSharedExtensions) : this() => _probeSharedExtensions = probeSharedExtensions;
 
     /// <summary>
     ///     <para>获取当前是否已附着共享纹理呈现目标。</para>
@@ -54,20 +63,32 @@ public sealed unsafe partial class VulkanRenderEngine
     ///     <para>存在同时具备图形队列与外部内存、Keyed Mutex 扩展的候选物理设备，且本平台可加载 D3D11/DXGI 时为 <see langword="true" />。</para>
     ///     <para><see langword="true" /> when a candidate physical device provides a graphics queue plus the external memory and keyed mutex extensions and D3D11/DXGI are loadable on this platform.</para>
     /// </returns>
-    public bool IsSharedTextureSupported(SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind)
+    public bool IsSharedTextureSupported(SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind) =>
+        ProbeSharedTexture(handleKind, syncKind, out _);
+
+    /// <inheritdoc />
+    bool ISharedTextureProbe.ProbeSharedTexture(SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind, out string? error) =>
+        ProbeSharedTexture(handleKind, syncKind, out error);
+
+    /// <summary>
+    ///     <para>共享公开查询和内部协商的判据，保留扩展枚举的非能力错误。</para>
+    ///     <para>Uses the same criteria for public queries and internal negotiation, preserving non-capability enumeration errors.</para>
+    /// </summary>
+    private bool ProbeSharedTexture(SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind, out string? error)
     {
+        error = null;
         if (_disposed) return false;
         if (handleKind is not (SharedTextureHandleKind.None or SharedTextureHandleKind.D3D11NtHandle)) return false;
         if (syncKind is not (SharedTextureSyncKind.None or SharedTextureSyncKind.Win32KeyedMutex)) return false;
-        if (!D3D11TextureSharing.IsAvailable) return false;
 
-        // 能力查询是宿主可随时调用的探测入口：扩展枚举失败按"不支持"回答，不把驱动的 VkResult 变成宿主侧异常。
         try
         {
-            return _context.CanUseSharedTextures;
+            return _probeSharedExtensions?.Invoke() ?? (D3D11TextureSharing.IsAvailable && _context.CanUseSharedTextures);
         }
-        catch (VkException)
+        catch (VkException exception)
         {
+            if (!VulkanContext.IsUnsupportedCapability(exception.Result))
+                error = $"共享纹理能力探测失败（{exception.Result}）：{exception.Message}";
             return false;
         }
     }
@@ -105,11 +126,11 @@ public sealed unsafe partial class VulkanRenderEngine
     public void AttachSharedTarget(SharedTextureTargetRequest request)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ThrowIfSharedDetachPending();
+        ThrowIfOffscreenDetachPending();
         request.Validate();
 
-        if (_sharedTarget is not null)
-            throw new InvalidOperationException("共享纹理目标已附着，请先调用 DetachSharedTarget。");
+        if (HasOffscreenTarget)
+            throw new InvalidOperationException("离屏呈现目标已附着，请先分离。");
 
         if (_surface.IsNotNull)
             throw new InvalidOperationException("直出表面仍处于附着状态，请先调用 DetachSurface 再附着共享纹理目标。");
@@ -146,22 +167,22 @@ public sealed unsafe partial class VulkanRenderEngine
             renderer.UploadStaticResources();
 
             _uploader.AttachDevice(_context, renderer.YuvDescriptorSetLayout);
-            CreateSharedSyncObjects(target.SlotCount);
+            CreateOffscreenSyncObjects(target.SlotCount);
 
             bool[] slotSubmitted = new bool[target.SlotCount];
             _renderer = renderer;
             _sharedTarget = target;
             _sharedAdapter = targetAdapter;
             _sharedSlotSubmitted = slotSubmitted;
-            _frameFailed = false;
+            ResetFrameStateForAttachment();
             _recreateRequested = false;
             _hasPendingResize = false;
             _newSwapchainAwaitingFirstPresent = false;
         }
-        catch
+        catch (Exception exception)
         {
             // 半成品按"同步对象 → 上传器绑定 → 渲染器 → 纹理环"的逆序释放，再复位字段供宿主重试。
-            DestroySharedSyncObjects();
+            DestroyOffscreenSyncObjects();
             _uploader.DetachDevice();
             renderer?.Dispose();
             target?.Dispose();
@@ -170,8 +191,25 @@ public sealed unsafe partial class VulkanRenderEngine
             _sharedTarget = null;
             _sharedSlotSubmitted = Array.Empty<bool>();
             _sharedAdapter = GpuAdapterIdentity.Any;
+            _lastError = exception.Message;
+            if (exception is VkException error)
+            {
+                if (error.Result == VkResult.ErrorDeviceLost) _context.MarkDeviceUnusable();
+                if (VulkanContext.IsUnsupportedCapability(error.Result))
+                    throw new NotSupportedException($"设备不支持共享纹理导入：{error.Result}。", error);
+            }
+
             throw;
         }
+    }
+
+    /// <inheritdoc />
+    void ISharedTextureRenderEngine.ResizeSharedTarget(int pixelWidth, int pixelHeight)
+    {
+        // 接口要求拒绝非正尺寸，具体类仍兼容宿主最小化时的零尺寸通知。
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pixelWidth);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pixelHeight);
+        ResizeSharedTarget(pixelWidth, pixelHeight);
     }
 
     /// <summary>
@@ -193,7 +231,7 @@ public sealed unsafe partial class VulkanRenderEngine
     public void ResizeSharedTarget(int pixelWidth, int pixelHeight)
     {
         if (_disposed) return;
-        ThrowIfSharedDetachPending();
+        ThrowIfOffscreenDetachPending();
         if (!IsSharedTargetAttached)
             throw new InvalidOperationException("尚未附着共享纹理目标，不能调整共享目标尺寸。");
 
@@ -206,7 +244,7 @@ public sealed unsafe partial class VulkanRenderEngine
         VulkanRenderer renderer = _renderer ?? throw new InvalidOperationException("共享渲染器尚未建立，不能调整共享目标尺寸。");
         RequireSharedConsumersReturned();
 
-        VkResult waitResult = WaitForSharedSubmissions();
+        VkResult waitResult = WaitForOffscreenSubmissions();
         if (waitResult != VkResult.Success) FailFrameAndThrow(waitResult, "等待共享呈现提交完成以调整尺寸");
         if (_context.IsDeviceUnusable) throw new InvalidOperationException("逻辑设备已不可用，须重新附着共享目标。");
 
@@ -226,13 +264,27 @@ public sealed unsafe partial class VulkanRenderEngine
         catch (Exception exception)
         {
             replacement?.Dispose();
-            _lastError = exception.Message;
-            if (exception is VkException { Result: VkResult.ErrorDeviceLost }) MarkSharedDeviceLost();
+            if (exception is VkException { Result: VkResult.ErrorDeviceLost })
+            {
+                _lastError = exception.Message;
+                MarkOffscreenDeviceLost();
+            }
+            else _frameError = exception.Message;
             throw;
         }
 
-        // 渲染器已切换帧缓冲，旧视图可释放。所有消费者已归还，回调只能忽略旧世代的令牌。
+        PublishResizedSharedTarget(target, replacement, renderer.HookCompilerError);
+    }
+
+    /// <summary>
+    ///     <para>帧缓冲切换成功后发布新纹理环。只重置目标相关的错误，源帧拒绝诊断保留。</para>
+    ///     <para>Publishes the replacement ring after switching framebuffers. Resets target errors while retaining source rejection diagnostics.</para>
+    /// </summary>
+    private void PublishResizedSharedTarget(VulkanSharedTextureTarget target, VulkanSharedTextureTarget replacement, string? compilerError)
+    {
         _sharedTarget = replacement;
+        ResetTargetFrameState();
+        _frameError = _rejectedFrameError ?? compilerError;
         Array.Clear(_sharedSlotSubmitted);
         target.Dispose();
     }
@@ -247,11 +299,11 @@ public sealed unsafe partial class VulkanRenderEngine
     /// </exception>
     public void DetachSharedTarget()
     {
-        ThrowIfSharedDetachPending();
+        ThrowIfOffscreenDetachPending();
         if (_sharedTarget is null) return;
 
-        BeginSharedDetach();
-        FinishSharedDetach(WaitForSharedSubmissions());
+        BeginOffscreenDetach();
+        FinishOffscreenDetach(WaitForOffscreenSubmissions());
     }
 
     /// <summary>
@@ -262,19 +314,25 @@ public sealed unsafe partial class VulkanRenderEngine
     ///     <para>在渲染与目标管理的串行调用路径上发起。若有同步上下文，则在该上下文释放资源。分离期间的重复调用共用同一任务。</para>
     ///     <para>Start on the serial rendering and target-management path. Cleanup runs on the calling synchronization context when available. Repeated calls during a detach share its task.</para>
     /// </remarks>
-    public Task DetachSharedTargetAsync()
-    {
-        if (_sharedDetachTask is { IsCompleted: false } pending) return pending;
-        if (_sharedTarget is null) return Task.CompletedTask;
+    public Task DetachSharedTargetAsync() => DetachOffscreenTargetAsync(readback: false);
 
-        BeginSharedDetach();
+    /// <summary>
+    ///     <para>串行停止离屏提交，在工作线程等待最后的 Fence，回到调用上下文释放资源。</para>
+    ///     <para>Stops offscreen submissions, waits for the last fence on a worker and releases resources on the calling context.</para>
+    /// </summary>
+    private Task DetachOffscreenTargetAsync(bool readback)
+    {
+        if (_offscreenDetachTask is { IsCompleted: false } pending) return pending;
+        if (readback ? _readbackTarget is null : _sharedTarget is null) return Task.CompletedTask;
+
+        BeginOffscreenDetach();
         TaskScheduler scheduler = SynchronizationContext.Current is null
             ? TaskScheduler.Default
             : TaskScheduler.FromCurrentSynchronizationContext();
 
-        _sharedDetachTask = Task.Run(WaitForSharedSubmissions).ContinueWith(
-            wait => FinishSharedDetach(wait.GetAwaiter().GetResult()), CancellationToken.None, TaskContinuationOptions.None, scheduler);
-        return _sharedDetachTask;
+        _offscreenDetachTask = Task.Run(WaitForOffscreenSubmissions).ContinueWith(
+            wait => FinishOffscreenDetach(wait.GetAwaiter().GetResult()), CancellationToken.None, TaskContinuationOptions.None, scheduler);
+        return _offscreenDetachTask;
     }
 
     /// <summary>
@@ -287,7 +345,7 @@ public sealed unsafe partial class VulkanRenderEngine
     /// </returns>
     public IReadOnlyList<SharedTextureSlotExport> GetSharedTextureSlots()
     {
-        ThrowIfSharedDetachPending();
+        ThrowIfOffscreenDetachPending();
         VulkanSharedTextureTarget? target = _sharedTarget;
         return target is { IsCreated: true } ? target.GetSlotExports() : Array.Empty<SharedTextureSlotExport>();
     }
@@ -311,10 +369,44 @@ public sealed unsafe partial class VulkanRenderEngine
     ///         needed and belongs to non-steady paths.
     ///     </para>
     /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    ///     <para>尚未附着共享目标。</para>
+    ///     <para>No shared target is attached.</para>
+    /// </exception>
     public SharedTextureFrameToken RenderSharedFrame()
     {
-        if (_sharedDetachTask is { IsCompleted: false }) return SharedTextureFrameToken.Invalid;
+        if (!IsSharedTargetAttached)
+            throw new InvalidOperationException("尚未附着共享纹理目标，不能提交共享帧。");
+
+        return RenderSharedFrameCore(out _);
+    }
+
+    /// <inheritdoc />
+    SharedTextureFrameToken ISharedFrameSubmission.RenderSharedFrame(out SharedFrameSkipReason skipReason) =>
+        RenderSharedFrameCore(out skipReason);
+
+    /// <summary>
+    ///     <para>共享两种提交入口，仅报告本次提交的跳帧原因。</para>
+    ///     <para>Serves both submission entry points and reports the skip reason for this call only.</para>
+    /// </summary>
+    private SharedTextureFrameToken RenderSharedFrameCore(out SharedFrameSkipReason skipReason)
+    {
+        skipReason = SharedFrameSkipReason.None;
+        if (_offscreenDetachTask is { IsCompleted: false }) return SharedTextureFrameToken.Invalid;
         if (_disposed || _frameFailed || !IsSharedTargetAttached) return SharedTextureFrameToken.Invalid;
+
+        if (_context.IsDeviceUnusable)
+        {
+            _frameFailed = true;
+            return SharedTextureFrameToken.Invalid;
+        }
+
+        // 同一坏帧只尝试重建一次，等待新提交期间不占用槽位。
+        if (_waitingForNewFrame)
+        {
+            skipReason = SharedFrameSkipReason.FrameRejected;
+            return SharedTextureFrameToken.Invalid;
+        }
 
         VulkanSharedTextureTarget target = _sharedTarget!;
         VulkanRenderer? renderer = _renderer;
@@ -323,21 +415,18 @@ public sealed unsafe partial class VulkanRenderEngine
         // 外部着色器快照在这里交给渲染器：只比较引用，世代未变时不触发任何重建。
         renderer.SetHookShaders(Volatile.Read(ref _hookSnapshot));
 
-        if (_context.IsDeviceUnusable)
-        {
-            _frameFailed = true;
-            return SharedTextureFrameToken.Invalid;
-        }
-
         SharedTextureFrameToken token = target.TryAcquireFreeSlot();
         if (!token.IsValid) return SharedTextureFrameToken.Invalid;
 
         int slot = token.SlotIndex;
 
         // 空闲槽位理论上对应已完成的 GPU 工作，仍做非阻塞复核：消费者归还早于驱动发信号时不得覆写在途图像。
-        if (!IsSharedSlotGpuIdle(slot))
+        VkResult status = GetSharedSlotGpuStatus(slot);
+        if (status != VkResult.Success)
         {
             target.AbandonAcquire(token);
+            if (status == VkResult.NotReady) skipReason = SharedFrameSkipReason.GpuBusy;
+            else FailFrame(status, "查询共享槽位 Fence 状态");
             return SharedTextureFrameToken.Invalid;
         }
 
@@ -345,17 +434,23 @@ public sealed unsafe partial class VulkanRenderEngine
 
         try
         {
-            EnsureFrameGpuResources(renderer);
+            if (!TryEnsureFrameGpuResources(renderer))
+            {
+                target.AbandonAcquire(token);
+                // 本拍拒帧与下一拍能否重绘旧画面无关。
+                if (!_frameFailed) skipReason = SharedFrameSkipReason.FrameRejected;
+                return SharedTextureFrameToken.Invalid;
+            }
         }
         catch (Exception exception)
         {
             // 维护段已回滚并写入诊断（非帧级失败同时置位 _frameFailed）；共享路径运行在 UI 节拍上，不向宿主抛异常。
-            if (exception is VkException { Result: VkResult.ErrorDeviceLost }) MarkSharedDeviceLost();
+            if (exception is VkException { Result: VkResult.ErrorDeviceLost }) MarkOffscreenDeviceLost();
             target.AbandonAcquire(token);
             return SharedTextureFrameToken.Invalid;
         }
 
-        VkCommandBuffer commandBuffer = _sharedCommandBuffers[slot];
+        VkCommandBuffer commandBuffer = _offscreenCommandBuffers[slot];
         VkDeviceApi deviceApi = _context.DeviceApi;
 
         VkResult recordResult = deviceApi.vkResetCommandBuffer(commandBuffer, VkCommandBufferResetFlags.None);
@@ -367,12 +462,13 @@ public sealed unsafe partial class VulkanRenderEngine
             // 尚未更新上传与布局状态，非设备丢失错误可在下一帧重试。
             target.AbandonAcquire(token);
             if (recordResult == VkResult.ErrorDeviceLost) FailFrame(recordResult, "重置共享呈现命令缓冲");
-            else _lastError = $"重置共享呈现命令缓冲失败：{recordResult}。";
+            else _frameError = $"重置共享呈现命令缓冲失败：{recordResult}。";
             return SharedTextureFrameToken.Invalid;
         }
 
         VkImage slotImage = target.GetSlotImage(slot);
         VkExtent2D extent = new(target.Width, target.Height);
+        int uploadCopies = 0;
 
         try
         {
@@ -382,7 +478,7 @@ public sealed unsafe partial class VulkanRenderEngine
             if (_uploader.HasSubmittedFrame)
             {
                 // 纹理池只有两个帧槽，环槽位以奇偶映射到帧槽；呈现 Framebuffer 仍按环槽位索引。
-                UploadFrameBinding binding = _uploader.RecordUploadIfNeeded(commandBuffer, slot & 1);
+                UploadFrameBinding binding = _uploader.RecordUploadIfNeeded(commandBuffer, slot & 1, out uploadCopies);
                 renderer.Render(commandBuffer, slot & 1, extent, (uint)slot, in binding, _renderOptions);
             }
             else
@@ -397,7 +493,7 @@ public sealed unsafe partial class VulkanRenderEngine
             // 录制时已更新上传世代和图像布局簿记。未提交的命令不能使 GPU 状态跟进，须重新附着重建这些资源。
             _frameFailed = true;
             _lastError = exception.Message;
-            if (exception is VkException { Result: VkResult.ErrorDeviceLost }) MarkSharedDeviceLost();
+            if (exception is VkException { Result: VkResult.ErrorDeviceLost }) MarkOffscreenDeviceLost();
             target.AbandonAcquire(token);
             return SharedTextureFrameToken.Invalid;
         }
@@ -411,9 +507,9 @@ public sealed unsafe partial class VulkanRenderEngine
         }
 
         // Fence 紧邻提交前重置：录制失败时该槽 Fence 保持已信号状态，槽位可安全重试。
-        VkFence fence = _sharedSlotFences[slot];
+        VkFence fence = _offscreenSlotFences[slot];
         // 若复用最后一次提交的 Fence，前面的状态检查已确认该提交及更早的队列工作完成。
-        if (_sharedLastSubmittedFence == fence) _sharedLastSubmittedFence = VkFence.Null;
+        if (_offscreenLastSubmittedFence == fence) _offscreenLastSubmittedFence = VkFence.Null;
         VkResult fenceResult = deviceApi.vkResetFences(fence);
         if (fenceResult != VkResult.Success)
         {
@@ -453,16 +549,18 @@ public sealed unsafe partial class VulkanRenderEngine
         {
             // 内存分配失败保证提交不改变资源状态。其他未知结果须保留 Fence 供分离确认。
             if (submitResult is not (VkResult.ErrorOutOfHostMemory or VkResult.ErrorOutOfDeviceMemory or VkResult.ErrorDeviceLost))
-                _sharedLastSubmittedFence = fence;
+                _offscreenLastSubmittedFence = fence;
 
             target.AbandonAcquire(token);
             FailFrame(submitResult, "提交共享呈现命令");
             return SharedTextureFrameToken.Invalid;
         }
 
-        _sharedLastSubmittedFence = fence;
+        RecordSubmittedCopies(uploadCopies, 0);
+        _offscreenLastSubmittedFence = fence;
         target.MarkSubmitted(token);
         _sharedSlotSubmitted[slot] = true;
+        RecordSuccessfulFrame(renderer.HookCompilerError);
         Interlocked.Increment(ref _sharedFrameCount);
         return token;
     }
@@ -484,8 +582,8 @@ public sealed unsafe partial class VulkanRenderEngine
         VulkanSharedTextureTarget? target = _sharedTarget;
         if (target is null || !token.IsValid) return;
 
-        // 世代已过期的令牌按契约忽略；只有当前世代的失败归还才需要记录诊断。
-        if (target.CompleteFrame(token, succeeded) && !succeeded) Volatile.Write(ref _lastError, ConsumerFrameFailedMessage);
+        // 消费失败只隔离所属纹理环的槽位，旧回调不得覆盖新目标或设备的诊断。
+        target.CompleteFrame(token, succeeded);
     }
 
     private void EnsureInitializedForShared(GpuAdapterIdentity preferredAdapter)
@@ -502,13 +600,27 @@ public sealed unsafe partial class VulkanRenderEngine
         if (!_context.HasDevice) _context.InitializeDeviceWithoutSurface(preferredAdapter, shared: true);
     }
 
-    private void ThrowIfSharedDetachPending()
+    /// <summary>
+    ///     <para>获取是否有共享或回读目标占用离屏提交资源。</para>
+    ///     <para>Gets whether a shared or readback target owns the offscreen submission resources.</para>
+    /// </summary>
+    private bool HasOffscreenTarget => _sharedTarget is not null || _readbackTarget is not null;
+
+    /// <summary>
+    ///     <para>排空完成前禁止修改目标或销毁设备。</para>
+    ///     <para>Prevents target mutation or device destruction during a drain.</para>
+    /// </summary>
+    private void ThrowIfOffscreenDetachPending()
     {
-        if (_sharedDetachTask is { IsCompleted: false })
-            throw new InvalidOperationException("共享纹理目标正在分离，请等待分离任务完成。");
+        if (_offscreenDetachTask is { IsCompleted: false })
+            throw new InvalidOperationException("离屏呈现目标正在分离，请等待分离任务完成。");
     }
 
-    private void BeginSharedDetach()
+    /// <summary>
+    ///     <para>停止新提交并确认共享消费者均已归还令牌。</para>
+    ///     <para>Stops new submissions and checks that all shared consumer tokens have been returned.</para>
+    /// </summary>
+    private void BeginOffscreenDetach()
     {
         _frameFailed = true;
         RequireSharedConsumersReturned();
@@ -518,35 +630,43 @@ public sealed unsafe partial class VulkanRenderEngine
     {
         if (_sharedTarget is not { HasOutstandingConsumers: true }) return;
 
-        _lastError = "仍有消费者持有共享纹理帧令牌。";
-        throw new InvalidOperationException(_lastError);
+        _frameError = "仍有消费者持有共享纹理帧令牌。";
+        throw new InvalidOperationException(_frameError);
     }
 
-    private VkResult WaitForSharedSubmissions()
+    /// <summary>
+    ///     <para>有界等待最后一次离屏提交。没有在途工作且设备正常时直接返回。</para>
+    ///     <para>Waits with a timeout for the last offscreen submission. Returns immediately on a healthy idle device.</para>
+    /// </summary>
+    private VkResult WaitForOffscreenSubmissions()
     {
-        if (_sharedDeviceLost) return VkResult.ErrorDeviceLost;
+        if (_offscreenDeviceLost) return VkResult.ErrorDeviceLost;
         if (!_context.HasDevice) return VkResult.ErrorInitializationFailed;
 
         VkDeviceApi deviceApi = _context.DeviceApi;
-        if (_sharedLastSubmittedFence.IsNotNull)
-            return deviceApi.vkWaitForFences(_sharedLastSubmittedFence, true, SharedFenceTimeoutNanoseconds);
+        if (_offscreenLastSubmittedFence.IsNotNull)
+            return deviceApi.vkWaitForFences(_offscreenLastSubmittedFence, true, OffscreenFenceTimeoutNanoseconds);
 
-        // 正常设备上没有未确认的共享提交。设备仅被标记不可用时，仍须取得明确的终态。
+        // 正常设备上没有未确认的离屏提交。设备仅被标记不可用时，仍须取得明确的终态。
         if (!_context.IsDeviceUnusable) return VkResult.Success;
-        return deviceApi.vkGetFenceStatus(_sharedSlotFences[0]) == VkResult.ErrorDeviceLost
+        return deviceApi.vkGetFenceStatus(_offscreenSlotFences[0]) == VkResult.ErrorDeviceLost
             ? VkResult.ErrorDeviceLost
             : VkResult.ErrorUnknown;
     }
 
-    private void FinishSharedDetach(VkResult waitResult, bool disposing = false)
+    /// <summary>
+    ///     <para>只在提交完成或确认设备丢失时释放资源，其他结果保留所有权以待重试。</para>
+    ///     <para>Releases resources only on completion or confirmed device loss, retaining ownership for retries otherwise.</para>
+    /// </summary>
+    private void FinishOffscreenDetach(VkResult waitResult, bool disposing = false)
     {
         if (waitResult != VkResult.Success)
         {
-            FailFrame(waitResult, "等待共享呈现提交完成以分离目标");
+            FailFrame(waitResult, "等待离屏提交完成以分离目标");
             if (waitResult != VkResult.ErrorDeviceLost) throw new InvalidOperationException(_lastError);
         }
 
-        ReleaseSharedTargetResources();
+        ReleaseOffscreenTargetResources();
         if (disposing || _context.IsDeviceUnusable) _context.DestroyDevice(completionConfirmed: true);
 
         _frameFailed = false;
@@ -555,45 +675,53 @@ public sealed unsafe partial class VulkanRenderEngine
         _newSwapchainAwaitingFirstPresent = false;
     }
 
-    private void ReleaseSharedTargetResources()
+    /// <summary>
+    ///     <para>逆序释放离屏呈现资源，保留主机暂存帧和着色器快照。</para>
+    ///     <para>Releases offscreen resources in reverse order while preserving the staged frame and shader snapshot.</para>
+    /// </summary>
+    private void ReleaseOffscreenTargetResources()
     {
         // 呈现 Framebuffer 引用槽位视图，必须先于纹理环释放；上传器只解除设备绑定，CPU 暂存帧保留。
-        DestroySharedSyncObjects();
+        DestroyOffscreenSyncObjects();
         _uploader.DetachDevice();
         _renderer?.Dispose();
         _renderer = null;
 
+        _readbackTarget?.Dispose();
+        _readbackTarget = null;
         _sharedTarget?.Dispose();
         _sharedTarget = null;
+        _frameError = null;
         _sharedSlotSubmitted = Array.Empty<bool>();
         _sharedAdapter = GpuAdapterIdentity.Any;
-        _sharedDeviceLost = false;
+        _offscreenDeviceLost = false;
     }
 
-    // 纹理池按两个帧槽（奇偶）组织上传资源，因此环槽位复用前必须确认同奇偶槽位的 GPU 工作都已完成，
-    // 否则新的 CPU 暂存写入会与旧提交仍在读取的 Staging 缓冲冲突。
-    private bool IsSharedSlotGpuIdle(int slot)
+    /// <summary>
+    ///     <para>查询同奇偶槽位的 Fence，避免覆写 GPU 仍在读取的上传缓冲。</para>
+    ///     <para>Checks fences of slots with matching parity to avoid overwriting upload data still in use by the GPU.</para>
+    /// </summary>
+    private VkResult GetSharedSlotGpuStatus(int slot)
     {
         VkDeviceApi deviceApi = _context.DeviceApi;
         int parity = slot & 1;
 
-        for (int i = 0; i < _sharedSlotFences.Length; i++)
+        for (int i = 0; i < _offscreenSlotFences.Length; i++)
         {
             if ((i & 1) != parity) continue;
 
-            VkResult fenceResult = deviceApi.vkGetFenceStatus(_sharedSlotFences[i]);
-            if (fenceResult == VkResult.Success) continue;
-
-            // 未完成只是本帧跳帧；其他结果（含设备丢失）说明完成态不可信，必须停止共享帧调度。
-            if (fenceResult != VkResult.NotReady) FailFrame(fenceResult, "查询共享槽位 Fence 状态");
-            return false;
+            VkResult fenceResult = deviceApi.vkGetFenceStatus(_offscreenSlotFences[i]);
+            if (fenceResult != VkResult.Success) return fenceResult;
         }
 
-        return true;
+        return VkResult.Success;
     }
 
-    // 逐槽 Fence 初始为已信号，使首次获取无需等待；命令池支持重置单条命令缓冲，避免每次录制重建池。
-    private void CreateSharedSyncObjects(int slotCount)
+    /// <summary>
+    ///     <para>按槽位分配可重置的命令缓冲和初始已发信号的 Fence。</para>
+    ///     <para>Allocates resettable command buffers and initially signaled fences per slot.</para>
+    /// </summary>
+    private void CreateOffscreenSyncObjects(int slotCount)
     {
         VkDeviceApi deviceApi = _context.DeviceApi;
 
@@ -603,14 +731,14 @@ public sealed unsafe partial class VulkanRenderEngine
             queueFamilyIndex = _context.GraphicsQueueFamily,
         };
 
-        VulkanApi.CheckResult(deviceApi.vkCreateCommandPool(in poolInfo, out VkCommandPool pool), "创建共享呈现命令池失败。");
-        _sharedCommandPool = pool;
+        VulkanApi.CheckResult(deviceApi.vkCreateCommandPool(in poolInfo, out VkCommandPool pool), "创建离屏呈现命令池失败。");
+        _offscreenCommandPool = pool;
 
         // 先登记容器再填充句柄：任一步失败时统一销毁路径都能按 IsNotNull 回收已建成的部分。
         VkCommandBuffer[] commandBuffers = new VkCommandBuffer[slotCount];
         VkFence[] fences = new VkFence[slotCount];
-        _sharedCommandBuffers = commandBuffers;
-        _sharedSlotFences = fences;
+        _offscreenCommandBuffers = commandBuffers;
+        _offscreenSlotFences = fences;
 
         try
         {
@@ -623,7 +751,7 @@ public sealed unsafe partial class VulkanRenderEngine
 
             fixed (VkCommandBuffer* buffers = commandBuffers)
             {
-                VulkanApi.CheckResult(deviceApi.vkAllocateCommandBuffers(&allocateInfo, buffers), "分配共享呈现命令缓冲失败。");
+                VulkanApi.CheckResult(deviceApi.vkAllocateCommandBuffers(&allocateInfo, buffers), "分配离屏呈现命令缓冲失败。");
             }
 
             VkFenceCreateInfo fenceInfo = new() { flags = VkFenceCreateFlags.Signaled };
@@ -631,42 +759,50 @@ public sealed unsafe partial class VulkanRenderEngine
             for (int i = 0; i < slotCount; i++)
             {
                 VkFence fence = VkFence.Null;
-                VulkanApi.CheckResult(deviceApi.vkCreateFence(in fenceInfo, out fence), "创建共享槽位 Fence 失败。");
+                VulkanApi.CheckResult(deviceApi.vkCreateFence(in fenceInfo, out fence), "创建离屏槽位 Fence 失败。");
                 fences[i] = fence;
             }
         }
         catch
         {
-            DestroySharedSyncObjects();
+            DestroyOffscreenSyncObjects();
             throw;
         }
     }
 
-    private void DestroySharedSyncObjects()
+    /// <summary>
+    ///     <para>回收离屏命令池与各槽位的 Fence，清除提交记录。</para>
+    ///     <para>Reclaims the offscreen command pool and slot fences and clears the submission record.</para>
+    /// </summary>
+    private void DestroyOffscreenSyncObjects()
     {
         if (_context.HasDevice)
         {
             VkDeviceApi deviceApi = _context.DeviceApi;
 
-            for (int i = 0; i < _sharedSlotFences.Length; i++)
+            for (int i = 0; i < _offscreenSlotFences.Length; i++)
             {
-                if (_sharedSlotFences[i].IsNotNull) deviceApi.vkDestroyFence(_sharedSlotFences[i]);
+                if (_offscreenSlotFences[i].IsNotNull) deviceApi.vkDestroyFence(_offscreenSlotFences[i]);
             }
 
             // 命令缓冲由命令池统一回收；此时没有待完成的 GPU 提交。
-            if (_sharedCommandPool.IsNotNull) deviceApi.vkDestroyCommandPool(_sharedCommandPool);
+            if (_offscreenCommandPool.IsNotNull) deviceApi.vkDestroyCommandPool(_offscreenCommandPool);
         }
 
-        _sharedSlotFences = Array.Empty<VkFence>();
-        _sharedCommandBuffers = Array.Empty<VkCommandBuffer>();
-        _sharedCommandPool = VkCommandPool.Null;
-        _sharedLastSubmittedFence = VkFence.Null;
+        _offscreenSlotFences = Array.Empty<VkFence>();
+        _offscreenCommandBuffers = Array.Empty<VkCommandBuffer>();
+        _offscreenCommandPool = VkCommandPool.Null;
+        _offscreenLastSubmittedFence = VkFence.Null;
     }
 
-    private void MarkSharedDeviceLost()
+    /// <summary>
+    ///     <para>记录已确认的设备丢失，停止提交并禁止复用设备。</para>
+    ///     <para>Records confirmed device loss, stopping submissions and preventing device reuse.</para>
+    /// </summary>
+    private void MarkOffscreenDeviceLost()
     {
         _frameFailed = true;
-        _sharedDeviceLost = true;
+        _offscreenDeviceLost = true;
         _context.MarkDeviceUnusable();
     }
 }
