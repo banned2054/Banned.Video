@@ -69,6 +69,36 @@ internal enum SharedCompositionFailureKind
     ///     <para>The engine produced no shared frame for several consecutive ticks, so rendering has stalled or the device is unusable.</para>
     /// </summary>
     EngineStalled = 8,
+
+    /// <summary>
+    ///     <para>正在等待控件视觉、互操作探测或槽位导入。</para>
+    ///     <para>Waiting for the control visual, interop negotiation, or slot imports.</para>
+    /// </summary>
+    NotReady,
+
+    /// <summary>
+    ///     <para>后端不能导出协商的图像和同步组合。</para>
+    ///     <para>The backend cannot export the negotiated image and synchronization pair.</para>
+    /// </summary>
+    ExportUnsupported,
+
+    /// <summary>
+    ///     <para>引擎探测共享能力时发生错误，不能据此降级。</para>
+    ///     <para>The engine failed to probe sharing support. This does not permit fallback.</para>
+    /// </summary>
+    ExportProbeFailed,
+
+    /// <summary>
+    ///     <para>合成器明确不支持导入协商的纹理。</para>
+    ///     <para>The compositor explicitly rejected the negotiated texture as unsupported.</para>
+    /// </summary>
+    ImportUnsupported,
+
+    /// <summary>
+    ///     <para>纹理导入已取消，排空后重新协商。</para>
+    ///     <para>Texture import was canceled. Renegotiate after draining.</para>
+    /// </summary>
+    ImportCanceled,
 }
 
 /// <summary>
@@ -102,7 +132,7 @@ internal sealed class SharedCompositionHost : IDisposable
 {
     private const int SlotBufferCount = 3;
 
-    // 连续无效帧的判定余量：正常播放时槽位被消费者短暂持有时会跳帧，只有远超环大小与重试窗口的连续无效才视为引擎停止。
+    // 只有引擎提供提交诊断且连续跳帧原因不明时，才应用停帧阈值。
     private const int StallFrameMargin = 8;
 
     private const int StallFrameThreshold = 3 * SlotBufferCount + StallFrameMargin;
@@ -122,6 +152,9 @@ internal sealed class SharedCompositionHost : IDisposable
     private long _framesDelivered;
     private long _updateAllocations;
     private long _lastRenderAllocationBytes;
+    private long _framesSkipped;
+    private int _framesHeld;
+    private TaskCompletionSource? _returnGate;
     private long _continuationFailures;
     private long _reportedContinuationFailures;
     private int _interopVersion;
@@ -149,10 +182,22 @@ internal sealed class SharedCompositionHost : IDisposable
     internal bool IsAttached => _attachment is { Ready: true, Drain: null };
 
     /// <summary>
+    ///     <para>获取当前共享目标的实际像素尺寸，包含尚在导入的目标。</para>
+    ///     <para>Gets the actual pixel size of the current shared target, including a pending import.</para>
+    /// </summary>
+    internal PixelSize? TargetSize => _attachment is { Drain: null } target ? new PixelSize(target.Width, target.Height) : null;
+
+    /// <summary>
     ///     <para>获取最近一次失败的原因；成功附着后复位为 <see cref="SharedCompositionFailureKind.None" />。</para>
     ///     <para>Gets the reason of the latest failure, reset to <see cref="SharedCompositionFailureKind.None" /> after a successful attach.</para>
     /// </summary>
     internal SharedCompositionFailureKind Failure => _failure;
+
+    /// <summary>
+    ///     <para>仅对指定物理尺寸有效的共享拒绝。宿主能力不足时为空。</para>
+    ///     <para>Gets the physical size of a request-specific rejection, or null for a host capability mismatch.</para>
+    /// </summary>
+    internal PixelSize? RejectedTargetSize { get; private set; }
 
     /// <summary>
     ///     <para>获取最近一次失败或排空异常的可读描述。</para>
@@ -185,6 +230,55 @@ internal sealed class SharedCompositionHost : IDisposable
     internal int SlotCount => IsAttached ? _attachment!.ImportedCount : 0;
 
     /// <summary>
+    ///     <para>已核实的共享设备标识。</para>
+    ///     <para>The verified shared adapter identity.</para>
+    /// </summary>
+    internal GpuAdapterIdentity Adapter => IsAttached ? _attachment!.Adapter : default;
+
+    /// <summary>
+    ///     <para>仅在已确认共享能力不足时允许兼容合成。</para>
+    ///     <para>Allows bitmap composition only for a confirmed lack of sharing support.</para>
+    /// </summary>
+    internal bool CanFallBack => _failure is SharedCompositionFailureKind.InteropUnavailable
+        or SharedCompositionFailureKind.HandleTypeUnsupported or SharedCompositionFailureKind.SyncUnsupported
+        or SharedCompositionFailureKind.AdapterMismatch or SharedCompositionFailureKind.ExportUnsupported
+        or SharedCompositionFailureKind.ImportUnsupported;
+
+    /// <summary>
+    ///     <para>仅在原合成器和已取得的互操作对象仍有效时复用降级结论。软件宿主无需重复请求互操作。</para>
+    ///     <para>Reuses fallback only for the original compositor and a still valid interop, without reprobes on software hosts.</para>
+    /// </summary>
+    internal bool IsFallbackCurrent =>
+        (_interopMissing || _interop is { IsLost: false }) &&
+        ReferenceEquals(_compositor, ElementComposition.GetElementVisual(_owner)?.Compositor);
+
+    /// <summary>
+    ///     <para>引擎没有给出有效令牌的累计次数。</para>
+    ///     <para>Counts calls that produced no valid token.</para>
+    /// </summary>
+    internal long FramesSkipped => _framesSkipped;
+
+    /// <summary>
+    ///     <para>合成器已消费但由测试暂缓归还的令牌数。</para>
+    ///     <para>Counts tokens consumed by the compositor but held for testing.</para>
+    /// </summary>
+    internal int FramesHeld => Volatile.Read(ref _framesHeld);
+
+    /// <summary>
+    ///     <para>暂缓归还本次附着的令牌，排空时自动解除。</para>
+    ///     <para>Defers returning tokens for this attachment until released or drained.</para>
+    /// </summary>
+    internal bool HoldFrames
+    {
+        get => _returnGate is not null;
+        set
+        {
+            if (value) _returnGate ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            else Interlocked.Exchange(ref _returnGate, null)?.TrySetResult();
+        }
+    }
+
+    /// <summary>
     ///     <para>附着共享目标并把每个槽位导入合成器；成功返回 <see langword="true" />，任何一步失败都回滚并返回 <see langword="false" />。</para>
     ///     <para>Attaches the shared target and imports every slot into the compositor; returns <see langword="true" /> on success and rolls back with <see langword="false" /> on any failure.</para>
     /// </summary>
@@ -207,40 +301,31 @@ internal sealed class SharedCompositionHost : IDisposable
     internal bool TryAttach(ISharedTextureRenderEngine engine, int pixelWidth, int pixelHeight)
     {
         if (_disposed || pixelWidth <= 0 || pixelHeight <= 0) return false;
-        if (MatchesAttachment(engine, pixelWidth, pixelHeight)) return true;
+        if (MatchesAttachment(engine, pixelWidth, pixelHeight)) return TryPublish(_attachment!);
         if (!Detach().IsCompletedSuccessfully) return false;
 
         try
         {
             Compositor? compositor = ElementComposition.GetElementVisual(_owner)?.Compositor;
-            if (compositor is null)
-                return _failure == SharedCompositionFailureKind.None
-                    ? Fail(SharedCompositionFailureKind.InteropUnavailable, "元素视觉尚未建立，稍后重试。")
-                    : false;
+            if (compositor is null) return WaitForHost();
 
             ICompositionGpuInterop? interop = EnsureInterop(compositor);
-            if (interop is null) return false;
+            if (interop is null) return _interopMissing ? false : WaitForHost();
 
-            if (!ContainsOrdinal(interop.SupportedImageHandleTypes, HandleType))
-                return Fail(SharedCompositionFailureKind.HandleTypeUnsupported, $"合成器不支持 {HandleType} 共享纹理句柄。");
-
-            CompositionGpuImportedImageSynchronizationCapabilities sync = interop.GetSynchronizationCapabilities(HandleType);
-            if ((sync & CompositionGpuImportedImageSynchronizationCapabilities.KeyedMutex) == 0)
-                return Fail(SharedCompositionFailureKind.SyncUnsupported, $"合成器不支持 {HandleType} 上的 KeyedMutex 同步（实际为 {sync}）。");
-
-            if (!TryReadCompositorLuid(interop, out ulong luid))
-                return Fail(SharedCompositionFailureKind.AdapterMismatch, "合成器未提供有效的设备 LUID，无法确认共享纹理使用同一适配器。");
+            bool supported = ContainsOrdinal(interop.SupportedImageHandleTypes, HandleType);
+            var sync = supported ? interop.GetSynchronizationCapabilities(HandleType) : default;
+            if (!TryNegotiate(engine, supported, sync, supported ? interop.DeviceLuid : null, out var adapter)) return false;
 
             var request = new SharedTextureTargetRequest(pixelWidth, pixelHeight,
                                                          SharedTexturePixelFormat.B8G8R8A8UNorm,
                                                          SharedTextureHandleKind.D3D11NtHandle,
                                                          SharedTextureSyncKind.Win32KeyedMutex,
-                                                         GpuAdapterIdentity.FromLuid(luid));
+                                                         adapter, SlotBufferCount);
             return TryAttachTarget(engine, request, export => ImportImage(interop, export), compositor);
         }
         catch (Exception exception)
         {
-            return Fail(SharedCompositionFailureKind.InteropUnavailable, Describe(exception));
+            return Fail(SharedCompositionFailureKind.ContextLost, Describe(exception));
         }
     }
 
@@ -250,17 +335,18 @@ internal sealed class SharedCompositionHost : IDisposable
     /// </summary>
     internal bool TryAttachTarget(
         ISharedTextureRenderEngine engine, SharedTextureTargetRequest request,
-        Func<SharedTextureSlotExport, ICompositionImportedGpuImage> importImage, Compositor? compositor = null)
+        Func<SharedTextureSlotExport, ICompositionImportedGpuImage> importImage, Compositor? compositor = null,
+        Func<ICompositionImportedGpuImage, uint, uint, Task>? updateImage = null)
     {
         if (_disposed) return false;
-        if (MatchesAttachment(engine, request.PixelWidth, request.PixelHeight)) return true;
+        if (MatchesAttachment(engine, request.PixelWidth, request.PixelHeight)) return TryPublish(_attachment!);
         if (!Detach().IsCompletedSuccessfully) return false;
 
         // 已存在但无宿主归属的目标不能接管，尤其不能复用尺寸、设备或消费者状态未知的槽位。
         if (engine.IsSharedTargetAttached)
             return Fail(SharedCompositionFailureKind.TargetAttachFailed, "引擎已持有其他共享目标，无法导入。");
 
-        var attachment = new Attachment(engine, request.PixelWidth, request.PixelHeight, compositor);
+        var attachment = new Attachment(engine, request, compositor) { UpdateImage = updateImage };
         _attachment = attachment;
         bool targetAttached = false;
         SharedCompositionFailureKind failure = SharedCompositionFailureKind.TargetAttachFailed;
@@ -270,13 +356,20 @@ internal sealed class SharedCompositionHost : IDisposable
             targetAttached = true;
 
             IReadOnlyList<SharedTextureSlotExport> exports = engine.GetSharedTextureSlots();
-            if (exports.Count == 0) throw new InvalidOperationException("引擎没有导出任何共享纹理槽位。");
-
             failure = SharedCompositionFailureKind.ImportFailed;
-            attachment.Slots = new SlotEntry?[GetSlotArrayLength(exports)];
+            if (exports.Count != request.BufferCount) throw new InvalidOperationException("共享纹理槽位数量与协商不符。");
+            attachment.Slots = new SlotEntry?[exports.Count];
+            attachment.ImportOrder = new int[exports.Count];
             for (int i = 0; i < exports.Count; i++)
             {
                 SharedTextureSlotExport export = exports[i];
+                if (!export.IsValid ||
+                    export.HandleKind != request.PreferredHandleKind ||
+                    export.Format != request.Format ||
+                    export.PixelWidth != request.PixelWidth ||
+                    export.PixelHeight != request.PixelHeight)
+                    throw new InvalidOperationException("共享纹理句柄、尺寸或格式与协商不符。");
+
                 if ((uint)export.SlotIndex >= (uint)attachment.Slots.Length || attachment.Slots[export.SlotIndex] is not null)
                     throw new InvalidOperationException($"引擎导出的槽位索引无效或重复：{export.SlotIndex}。");
 
@@ -288,30 +381,24 @@ internal sealed class SharedCompositionHost : IDisposable
                 };
                 attachment.Slots[export.SlotIndex] = entry;
                 entry.Image = importImage(export);
-                attachment.ImportedCount++;
+                attachment.ImportOrder[attachment.ImportedCount++] = export.SlotIndex;
             }
 
-            if (compositor is not null)
-            {
-                attachment.Surface = compositor.CreateDrawingSurface();
-                attachment.Visual = compositor.CreateSurfaceVisual();
-                attachment.Visual.Surface = attachment.Surface;
-                attachment.Visual.Size = GetLogicalSize(request.PixelWidth, request.PixelHeight);
-                ElementComposition.SetElementChildVisual(_owner, attachment.Visual);
-            }
-
-            attachment.Ready = true;
-            _faulted = false;
-            _stalled = false;
-            _consecutiveInvalidFrames = 0;
-            _reportedContinuationFailures = Interlocked.Read(ref _continuationFailures);
-            _failure = SharedCompositionFailureKind.None;
-            _lastError = null;
-            return true;
+            return TryPublish(attachment);
         }
         catch (Exception exception)
         {
-            Fail(failure, Describe(exception));
+            PixelSize? rejectedSize = null;
+            if (failure == SharedCompositionFailureKind.ImportFailed) failure = ClassifyImportFailure(exception);
+            else if (!targetAttached && exception is NotSupportedException)
+            {
+                failure = SharedCompositionFailureKind.ExportUnsupported;
+                // 外部引擎无法标记具体的尺寸错误，附着拒绝只能对当前请求生效。
+                if (exception is SharedTextureSizeUnsupportedException || engine is not ISharedTextureProbe)
+                    rejectedSize = new PixelSize(request.PixelWidth, request.PixelHeight);
+            }
+
+            Fail(failure, Describe(exception), rejectedSize);
             if (targetAttached || engine.IsSharedTargetAttached)
                 _ = Detach();
             else
@@ -322,14 +409,99 @@ internal sealed class SharedCompositionHost : IDisposable
     }
 
     private bool MatchesAttachment(ISharedTextureRenderEngine engine, int width, int height) =>
-        _attachment is { Ready: true, Drain: null } attachment &&
+        _attachment is { Drain: null } attachment &&
         ReferenceEquals(attachment.Engine, engine) && attachment.Width == width && attachment.Height == height;
 
-    private static bool TryReadCompositorLuid(ICompositionGpuInterop interop, out ulong luid)
+    /// <summary>
+    ///     <para>校验宿主能力，后端在附着时按同一 LUID 选取物理设备。</para>
+    ///     <para>Checks host capabilities. The backend selects a physical device by this LUID on attachment.</para>
+    /// </summary>
+    internal bool TryNegotiate(ISharedTextureRenderEngine engine, bool handleSupported,
+                               CompositionGpuImportedImageSynchronizationCapabilities sync,
+                               byte[]? bytes, out GpuAdapterIdentity adapter)
     {
-        byte[]? bytes = interop.DeviceLuid;
-        luid = bytes is { Length: sizeof(ulong) } ? BinaryPrimitives.ReadUInt64LittleEndian(bytes) : 0;
-        return luid != 0;
+        adapter = default;
+        if (!handleSupported)
+            return Fail(SharedCompositionFailureKind.HandleTypeUnsupported, $"合成器不支持 {HandleType} 共享纹理句柄。");
+        if ((sync & CompositionGpuImportedImageSynchronizationCapabilities.KeyedMutex) == 0)
+            return Fail(SharedCompositionFailureKind.SyncUnsupported, $"合成器不支持 KeyedMutex 同步（实际为 {sync}）。");
+
+        ulong luid = bytes is { Length: sizeof(ulong) } ? BinaryPrimitives.ReadUInt64LittleEndian(bytes) : 0;
+        if (luid == 0)
+            return Fail(SharedCompositionFailureKind.AdapterMismatch, "合成器未提供有效的设备 LUID。");
+
+        const SharedTextureHandleKind handleKind = SharedTextureHandleKind.D3D11NtHandle;
+        const SharedTextureSyncKind syncKind = SharedTextureSyncKind.Win32KeyedMutex;
+        string? error = null;
+        bool supported = engine is ISharedTextureProbe probe
+            ? probe.ProbeSharedTexture(handleKind, syncKind, out error)
+            : engine.IsSharedTextureSupported(handleKind, syncKind);
+        if (error is not null) return Fail(SharedCompositionFailureKind.ExportProbeFailed, error);
+        if (!supported)
+            return Fail(SharedCompositionFailureKind.ExportUnsupported, "引擎不支持共享纹理与 KeyedMutex 组合。");
+
+        adapter = GpuAdapterIdentity.FromLuid(luid);
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>区分异步准备与确定的能力缺失。</para>
+    ///     <para>Distinguishes asynchronous preparation from a known capability mismatch.</para>
+    /// </summary>
+    private bool WaitForHost()
+    {
+        _failure = SharedCompositionFailureKind.NotReady;
+        _lastError = null;
+        return false;
+    }
+
+    /// <summary>
+    ///     <para>全部导入任务成功后才把视觉层交给控件。</para>
+    ///     <para>Publishes the visual only after all imports have succeeded.</para>
+    /// </summary>
+    private bool TryPublish(Attachment attachment)
+    {
+        if (attachment.Ready) return true;
+        try
+        {
+            if (_interop is { IsLost: true })
+            {
+                _ = Detach();
+                return Fail(SharedCompositionFailureKind.ContextLost, "导入时合成器上下文已丢失。");
+            }
+
+            _faulted = false;
+            if (!ImportsReady(attachment.Slots))
+            {
+                if (!_faulted) return WaitForHost();
+                _ = Detach();
+                return false;
+            }
+
+            if (attachment.Compositor is { } compositor)
+            {
+                attachment.Surface = compositor.CreateDrawingSurface();
+                attachment.UpdateImage = attachment.Surface.UpdateWithKeyedMutexAsync;
+                attachment.Visual = compositor.CreateSurfaceVisual();
+                attachment.Visual.Surface = attachment.Surface;
+                attachment.Visual.Size = GetLogicalSize(attachment.Width, attachment.Height);
+                ElementComposition.SetElementChildVisual(_owner, attachment.Visual);
+            }
+
+            attachment.Ready = true;
+            _stalled = false;
+            _consecutiveInvalidFrames = 0;
+            _reportedContinuationFailures = Interlocked.Read(ref _continuationFailures);
+            RejectedTargetSize = null;
+            _failure = SharedCompositionFailureKind.None;
+            _lastError = null;
+            return true;
+        }
+        catch (Exception exception)
+        {
+            _ = Detach();
+            return Fail(ClassifyImportFailure(exception), Describe(exception));
+        }
     }
 
     private static ICompositionImportedGpuImage ImportImage(ICompositionGpuInterop interop, SharedTextureSlotExport export)
@@ -376,23 +548,31 @@ internal sealed class SharedCompositionHost : IDisposable
     /// </returns>
     internal bool RenderFrame()
     {
-        if (_disposed || _faulted || _stalled ||
-            _attachment is not { Ready: true, Drain: null, Surface: { } surface } attachment)
+        if (_disposed ||
+            _faulted ||
+            _stalled ||
+            _attachment is not { Ready: true, Drain: null, UpdateImage: { } updateImage } attachment)
         {
             return false;
         }
 
         ISharedTextureRenderEngine engine = attachment.Engine;
         ReportContinuationFailures(attachment.Slots);
+        if (_interop is { IsLost: true })
+            return Fail(SharedCompositionFailureKind.ContextLost, "合成器 GPU 上下文已丢失。");
         if (_faulted || !ImportsReady(attachment.Slots)) return false;
 
         SyncVisualSize(attachment.Visual);
 
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        var submission = engine as ISharedFrameSubmission;
         SharedTextureFrameToken token;
+        var skipReason = SharedFrameSkipReason.None;
         try
         {
-            token = engine.RenderSharedFrame();
+            token = submission is not null
+                ? submission.RenderSharedFrame(out skipReason)
+                : engine.RenderSharedFrame();
         }
         catch (Exception exception)
         {
@@ -406,8 +586,16 @@ internal sealed class SharedCompositionHost : IDisposable
         _lastRenderAllocationBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
         if (!token.IsValid)
         {
-            // 引擎返回无效令牌可能只是槽位被消费者短暂占满；连续超过环大小与重试窗口的余量后按停止态处置，
-            // 避免引擎永久停帧时宿主静默按 0 B/frame 继续计数。
+            _framesSkipped++;
+            // 公开契约允许 GPU 忙时返回无效令牌。没有提交诊断时，即使消费者已归还也不能据此判停。
+            if (submission is null ||
+                skipReason is SharedFrameSkipReason.GpuBusy or SharedFrameSkipReason.FrameRejected ||
+                AllSlotsPending(attachment.Slots))
+            {
+                _consecutiveInvalidFrames = 0;
+                return false;
+            }
+
             if (++_consecutiveInvalidFrames > StallFrameThreshold) MarkStalled();
             return false;
         }
@@ -417,46 +605,75 @@ internal sealed class SharedCompositionHost : IDisposable
         SlotEntry?[] slots = attachment.Slots;
         if ((uint)token.SlotIndex >= (uint)slots.Length)
         {
-            CompleteQuietly(engine, token);
-            return false;
+            return RejectFrame(attachment, token, "引擎返回的共享槽位索引越界。");
         }
 
         SlotEntry? entry = slots[token.SlotIndex];
         SlotCompletion? completion = entry?.Completion;
         if (entry?.Image is null || completion is null)
         {
-            CompleteQuietly(engine, token);
-            return false;
+            return RejectFrame(attachment, token, "引擎返回了尚未导入的共享槽位。");
         }
 
         long updateBefore = GC.GetAllocatedBytesForCurrentThread();
         try
         {
             // 消费者侧键值原样转发：访问前等待 AcquireKey 归还，访问后以 ReleaseKey 释放给下一方。
-            Task update = surface.UpdateWithKeyedMutexAsync(entry.Image, (uint)entry.AcquireKey, (uint)entry.ReleaseKey);
-
-            completion.Engine  = engine;
-            completion.Token   = token;
-            completion.Failure = null;
-            // 等待交还回调本身，避免合成任务先结束、旧槽位却仍未交还时拆除目标。
-            completion.Pending = update.ContinueWith(static (task, state) => OnUpdateCompleted(task, (SlotCompletion)state!),
-                                                     completion,
-                                                     CancellationToken.None,
-                                                     TaskContinuationOptions.ExecuteSynchronously,
-                                                     TaskScheduler.Default);
+            Task update = updateImage(entry.Image, (uint)entry.AcquireKey, (uint)entry.ReleaseKey);
+            TrackConsumption(token, update);
         }
         catch (Exception exception)
         {
-            CompleteQuietly(engine, token);
-            _faulted   = true;
-            _failure   = SharedCompositionFailureKind.ContextLost;
-            _lastError = Describe(exception);
-            Debug.WriteLine($"[SharedCompositionHost] 提交合成帧失败: {_lastError}");
-            return false;
+            return RejectFrame(attachment, token, Describe(exception));
         }
 
         _updateAllocations += GC.GetAllocatedBytesForCurrentThread() - updateBefore;
         return true;
+    }
+
+    /// <summary>
+    ///     <para>检查所有槽位是否仍在等待消费者归还。</para>
+    ///     <para>Checks whether all slots are still awaiting consumer return.</para>
+    /// </summary>
+    private static bool AllSlotsPending(SlotEntry?[] slots)
+    {
+        foreach (SlotEntry? slot in slots)
+        {
+            if (slot?.Completion?.Pending is not { IsCompleted: false }) return false;
+        }
+
+        return slots.Length > 0;
+    }
+
+    /// <summary>
+    ///     <para>绑定令牌与原附着。排空等待交还回调本身，而非仅等待合成器完成。</para>
+    ///     <para>Binds a token to its original attachment. Draining waits for the return callback itself.</para>
+    /// </summary>
+    internal void TrackConsumption(SharedTextureFrameToken token, Task update)
+    {
+        Attachment attachment = _attachment!;
+        SlotCompletion completion = attachment.Slots[token.SlotIndex]!.Completion!;
+        if (_returnGate is { } gate) update = DeferReturnAsync(update, gate.Task);
+        completion.Engine  = attachment.Engine;
+        completion.Token   = token;
+        completion.Failure = null;
+        completion.Pending = update.ContinueWith(static (task, state) => OnUpdateCompleted(task, (SlotCompletion)state!),
+                                                 completion,
+                                                 CancellationToken.None,
+                                                 TaskContinuationOptions.ExecuteSynchronously,
+                                                 TaskScheduler.Default);
+    }
+
+    /// <summary>
+    ///     <para>在消费者成功完成后暂停令牌交还，供沙盒验证槽位耗尽。</para>
+    ///     <para>Pauses token return after successful consumption for slot exhaustion tests.</para>
+    /// </summary>
+    private async Task DeferReturnAsync(Task update, Task gate)
+    {
+        await update.ConfigureAwait(false);
+        Interlocked.Increment(ref _framesHeld);
+        await gate.ConfigureAwait(false);
+        Interlocked.Decrement(ref _framesHeld);
     }
 
     /// <summary>
@@ -471,6 +688,7 @@ internal sealed class SharedCompositionHost : IDisposable
 
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         attachment.Drain = completion;
+        HoldFrames = false;
         _ = DrainAttachmentAsync(attachment, completion);
         return completion.Task;
     }
@@ -493,6 +711,9 @@ internal sealed class SharedCompositionHost : IDisposable
         _pendingCompositor = null;
         _interop = null;
         _compositor = null;
+        RejectedTargetSize = null;
+        _failure = SharedCompositionFailureKind.None;
+        _lastError = null;
     }
 
     /// <summary>
@@ -540,6 +761,7 @@ internal sealed class SharedCompositionHost : IDisposable
             }
 
             if (updates.Count > 0) await Task.WhenAll(updates).ConfigureAwait(false);
+            if (attachment.ReturnFailure is { } failure) throw failure;
 
             stage = "释放导入纹理";
             Task? release = Dispatcher.UIThread.CheckAccess()
@@ -584,8 +806,9 @@ internal sealed class SharedCompositionHost : IDisposable
         if (_processExitDrain is not null) return null;
 
         var releases = new List<Task>();
-        foreach (SlotEntry? slot in attachment.Slots)
+        for (int i = attachment.ImportedCount - 1; i >= 0; i--)
         {
+            SlotEntry? slot = attachment.Slots[attachment.ImportOrder[i]];
             if (slot?.Image is not { } image) continue;
 
             try
@@ -659,6 +882,7 @@ internal sealed class SharedCompositionHost : IDisposable
     private void BeginInteropAcquisition(Compositor compositor)
     {
         int version = ++_interopVersion;
+        _interopMissing    = false;
         _interopPending    = true;
         _pendingCompositor = compositor;
 
@@ -697,23 +921,22 @@ internal sealed class SharedCompositionHost : IDisposable
         _interopPending    = false;
         _pendingCompositor = null;
 
+        if (error is not null || interop is { IsLost: true })
+        {
+            _interop        = null;
+            _compositor     = null;
+            _interopMissing = false;
+            Fail(SharedCompositionFailureKind.ContextLost, error ?? "合成器 GPU 上下文已丢失。");
+            return;
+        }
+
         if (interop is null)
         {
             // 该 Compositor 明确不提供互操作：缓存结论，避免每帧重复探测。
             _compositor     = compositor;
             _interop        = null;
             _interopMissing = true;
-            Fail(SharedCompositionFailureKind.InteropUnavailable, error ?? "合成器未提供 GPU 互操作。");
-            return;
-        }
-
-        if (interop.IsLost)
-        {
-            // 上下文刚丢失属于瞬态：不缓存"缺失"结论，下次附着重新获取。
-            _interop        = null;
-            _compositor     = null;
-            _interopMissing = false;
-            Fail(SharedCompositionFailureKind.ContextLost, "合成器 GPU 上下文已丢失。");
+            Fail(SharedCompositionFailureKind.InteropUnavailable, "合成器未提供 GPU 互操作。");
             return;
         }
 
@@ -722,27 +945,48 @@ internal sealed class SharedCompositionHost : IDisposable
         _interopMissing = false;
     }
 
+    /// <summary>
+    ///     <para>仅将明确不支持的导入归为能力缺失，取消及资源错误均保留重试机会。</para>
+    ///     <para>Treats only explicitly unsupported imports as missing capabilities, allowing retries after cancellation or resource errors.</para>
+    /// </summary>
+    private static SharedCompositionFailureKind ClassifyImportFailure(Exception exception) => exception switch
+    {
+        NotSupportedException      => SharedCompositionFailureKind.ImportUnsupported,
+        OperationCanceledException => SharedCompositionFailureKind.ImportCanceled,
+        _                          => SharedCompositionFailureKind.ImportFailed,
+    };
+
     // 导入仍在渲染线程排队时不能提交：UpdateWithKeyedMutexAsync 会因导入未完成而抛异常。
     private bool ImportsReady(SlotEntry?[] slots)
     {
+        bool ready = true;
         for (int i = 0; i < slots.Length; i++)
         {
             ICompositionImportedGpuImage? image = slots[i]?.Image;
             if (image is null) continue;
 
             Task import = image.ImportCompleted;
-            if (!import.IsCompleted) return false;
+            if (!import.IsCompleted)
+            {
+                ready = false;
+                continue;
+            }
 
             if (!import.IsCompletedSuccessfully)
             {
-                _faulted   = true;
-                _failure   = SharedCompositionFailureKind.ImportFailed;
-                _lastError = import.Exception?.GetBaseException().Message ?? "共享纹理导入失败。";
-                return false;
+                _faulted = true;
+                Exception error = import.Exception?.GetBaseException() ?? new TaskCanceledException(import);
+                return Fail(image.IsLost ? SharedCompositionFailureKind.ContextLost : ClassifyImportFailure(error), Describe(error));
+            }
+
+            if (image.IsLost)
+            {
+                _faulted = true;
+                return Fail(SharedCompositionFailureKind.ContextLost, "合成器已丢失导入的共享纹理。");
             }
         }
 
-        return true;
+        return ready;
     }
 
     // 逻辑尺寸变化（例如 DPI 变化而物理像素不变）时只同步视觉层尺寸，不重建纹理。
@@ -780,7 +1024,16 @@ internal sealed class SharedCompositionHost : IDisposable
         bool succeeded = task.Status == TaskStatus.RanToCompletion;
         if (!succeeded) completion.Failure = task.Exception?.GetBaseException();
 
-        engine.CompleteSharedFrame(token, succeeded);
+        try
+        {
+            engine.CompleteSharedFrame(token, succeeded);
+        }
+        catch (Exception exception)
+        {
+            completion.Failure = exception;
+            Interlocked.Increment(ref completion.Host._continuationFailures);
+            throw;
+        }
 
         if (succeeded)
         {
@@ -814,20 +1067,29 @@ internal sealed class SharedCompositionHost : IDisposable
         _lastError = message ?? "合成提交未完成。";
     }
 
-    private static void CompleteQuietly(ISharedTextureRenderEngine engine, SharedTextureFrameToken token)
+    /// <summary>
+    ///     <para>退回未提交的帧。若令牌归还本身失败，保持该目标隔离。</para>
+    ///     <para>Returns an unsubmitted frame and quarantines the target if the return itself fails.</para>
+    /// </summary>
+    private bool RejectFrame(Attachment attachment, SharedTextureFrameToken token, string reason)
     {
+        _faulted = true;
         try
         {
-            engine.CompleteSharedFrame(token, false);
+            attachment.Engine.CompleteSharedFrame(token, false);
         }
         catch (Exception exception)
         {
-            Debug.WriteLine($"[SharedCompositionHost] 交还槽位失败: {Describe(exception)}");
+            attachment.ReturnFailure = exception;
+            reason += $" 交还槽位失败: {Describe(exception)}";
         }
+
+        return Fail(SharedCompositionFailureKind.ContextLost, reason);
     }
 
-    private bool Fail(SharedCompositionFailureKind kind, string message)
+    private bool Fail(SharedCompositionFailureKind kind, string message, PixelSize? rejectedSize = null)
     {
+        RejectedTargetSize = rejectedSize;
         _failure   = kind;
         _lastError = message;
         Debug.WriteLine($"[SharedCompositionHost] 合成呈现失败 ({kind}): {message}");
@@ -857,29 +1119,21 @@ internal sealed class SharedCompositionHost : IDisposable
         return false;
     }
 
-    private static int GetSlotArrayLength(IReadOnlyList<SharedTextureSlotExport> exports)
-    {
-        int length = 0;
-        for (int i = 0; i < exports.Count; i++)
-        {
-            int index = exports[i].SlotIndex;
-            if (index >= length) length = index + 1;
-        }
-
-        return length;
-    }
-
-    private sealed class Attachment(ISharedTextureRenderEngine engine, int width, int height, Compositor? compositor)
+    private sealed class Attachment(ISharedTextureRenderEngine engine, SharedTextureTargetRequest request, Compositor? compositor)
     {
         public readonly ISharedTextureRenderEngine Engine = engine;
-        public readonly int Width = width;
-        public readonly int Height = height;
+        public readonly int Width = request.PixelWidth;
+        public readonly int Height = request.PixelHeight;
+        public readonly GpuAdapterIdentity Adapter = request.PreferredAdapter;
         public readonly Compositor? Compositor = compositor;
         public CompositionDrawingSurface? Surface;
+        public Func<ICompositionImportedGpuImage, uint, uint, Task>? UpdateImage;
         public CompositionSurfaceVisual? Visual;
         public SlotEntry?[] Slots = [];
+        public int[] ImportOrder = [];
         public int ImportedCount;
         public bool Ready;
+        public Exception? ReturnFailure;
         public TaskCompletionSource? Drain;
     }
 
