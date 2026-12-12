@@ -323,6 +323,175 @@ internal sealed partial class SelfTestRunner
                 FormatPatches(patchReference)));
     }
 
+    private void VerifyHdrPqP010(HdrScene scene)
+    {
+        const string resultName = "HdrPq14Step_P010";
+        if (!TryCaptureHdrScene(scene, out _, out GrayCode[] measured)) return;
+
+        int[] reference = ComputePqReferenceCodes(scene.Frame, scene.Options);
+        (int maxDiff, int channelSpread) = MeasureGrayAccuracy(measured, reference, 0, measured.Length - 1);
+        bool monotonic              = IsMonotonicRamp(ToMeanCodes(measured), reference);
+        bool topPairDistinguishable = AreTopHighlightStepsDistinguishable(measured, reference);
+
+        RecordResult(
+            resultName,
+            maxDiff <= HdrGrayTolerance && channelSpread <= HdrGrayChannelSpreadTolerance && monotonic && topPairDistinguishable,
+            string.Format(
+                CultureInfo.InvariantCulture,
+                "uploadPath=\"{0}\", maxDiff={1} (tolerance {2}), maxChannelSpread={3} (tolerance {4}), monotonic={5}, topPairDistinguishable={6}, steps(nits=measured/ref)=[{7}]",
+                _window.Engine.Diagnostics.ActiveUploadPath,
+                maxDiff,
+                HdrGrayTolerance,
+                channelSpread,
+                HdrGrayChannelSpreadTolerance,
+                monotonic,
+                topPairDistinguishable,
+                FormatStepComparison(SyntheticTestBench.PqStepLuminances, measured, reference)));
+    }
+
+    private void VerifyHdrToneMappingOff(HdrScene scene)
+    {
+        const string clipName     = "HdrPq_ToneMappingOff_Clips";
+        const string contrastName = "HdrPq_ToneMappingContrast";
+        if (!TryCaptureHdrScene(scene, out CapturedImage capture, out GrayCode[] measured)) return;
+
+        int[] reference = ComputePqReferenceCodes(scene.Frame, scene.Options);
+        (int maxDiff, int channelSpread) = MeasureGrayAccuracy(measured, reference, 0, measured.Length - 1);
+        int[] means = ToMeanCodes(measured);
+
+        bool allClipped = measured[PqStep400Nits].Min >= 253 &&
+                          measured[PqStep1000Nits].Min >= 253 &&
+                          measured[PqStep4000Nits].Min >= 253 &&
+                          measured[PqStep10000Nits].Min >= 253;
+
+        RecordResult(
+            clipName,
+            allClipped && maxDiff <= HdrGrayTolerance && channelSpread <= HdrGrayChannelSpreadTolerance,
+            string.Format(
+                CultureInfo.InvariantCulture,
+                "toneMap=off, steps=[400:{0} 1000:{1} 4000:{2} 10000:{3}] (expected 255), maxDiffVsRef={4} (tolerance {5}), maxChannelSpread={6} (tolerance {7}), steps(nits=measured/ref)=[{8}]",
+                FormatGrayCode(measured[PqStep400Nits]),
+                FormatGrayCode(measured[PqStep1000Nits]),
+                FormatGrayCode(measured[PqStep4000Nits]),
+                FormatGrayCode(measured[PqStep10000Nits]),
+                maxDiff,
+                HdrGrayTolerance,
+                channelSpread,
+                HdrGrayChannelSpreadTolerance,
+                FormatStepComparison(SyntheticTestBench.PqStepLuminances, measured, reference)));
+
+        if (!TryGetHdrPqBaseline(capture, out int[] baseline))
+        {
+            RecordResult(contrastName, false, HdrBaselineUnavailableDetail);
+            return;
+        }
+
+        // 对照基准（BT.2390 开启）：关闭后高光被抬到纯白，说明开启时的高光层次来自滚降而非硬切；0 / 1 / 5 / 10 nits 暗部两态一致。
+        int  contrast400  = means[PqStep400Nits] - baseline[PqStep400Nits];
+        int  contrast1000 = means[PqStep1000Nits] - baseline[PqStep1000Nits];
+        int  darkMaxDelta = MaxAbsDiff(means, baseline, 0, PqStep10Nits);
+        bool contrastOk   = contrast400 >= 20 && contrast1000 >= 8 && darkMaxDelta <= 2;
+        RecordResult(
+            contrastName,
+            contrastOk,
+            string.Format(
+                CultureInfo.InvariantCulture,
+                "offMinusOn=[400nits:{0} (expected >= 20) 1000nits:{1} (expected >= 8)], darkMaxDelta(0..10nits)={2} (expected <= 2), toneMapped=[400:{3} 1000:{4} 2000:{5} 4000:{6} 10000:{7}]",
+                contrast400,
+                contrast1000,
+                darkMaxDelta,
+                baseline[PqStep400Nits],
+                baseline[PqStep1000Nits],
+                baseline[PqStep2000Nits],
+                baseline[PqStep4000Nits],
+                baseline[PqStep10000Nits]));
+    }
+
+    // 同色域裁切验收：先以独立的字面量期望逐色块断言实测值，之后才计算 CPU 参考并比较；字面量断言不依赖参考实现。
+    private void VerifyHdrSameGamutClip(HdrScene scene)
+    {
+        if (!TryCaptureHdrScene(scene, out CapturedImage capture, out _)) return;
+
+        Vector3[]            patches = MeasureHdrColorPatches(capture);
+        VideoFrameDescriptor live    = _window.LastSubmittedDescriptor;
+
+        // 保亮度去饱和会把亮度不足 1 的饱和色块拉向灰轴；字面量断言只在采样与量化的通道误差（HdrColorTolerance）内接受实测值。
+        int  literalMaxDiff = MaxChannelDiff(patches, SameGamutClipLiteralPatches);
+        bool literalOk      = literalMaxDiff <= HdrColorTolerance;
+        RecordResult(
+            scene.ResultNames[0],
+            literalOk,
+            string.Format(
+                CultureInfo.InvariantCulture,
+                "descriptorMatrix={0}, descriptorPrimaries={1}, toneMap={2}, target={3} nits, transfer={4}, literalMaxDiff={5} (tolerance {6}), patches=[{7}] (literal [{8}])",
+                live.ColorMatrix,
+                live.ColorPrimaries,
+                scene.Options.ToneMappingEnabled,
+                scene.Options.TargetNits,
+                scene.Options.TargetTransfer,
+                literalMaxDiff,
+                HdrColorTolerance,
+                FormatPatches(patches),
+                FormatPatches(SameGamutClipLiteralPatches)));
+
+        // 实测值须与 CPU 参考一致，参考本身也须与字面量一致；任一不成立都说明参考管线与独立推导的期望对不上。
+        Vector3[] reference        = ComputePqPatchReference(scene.Frame, scene.Options);
+        int       maxDiffVsRef     = MaxChannelDiff(patches, reference);
+        int       refDiffVsLiteral = MaxChannelDiff(reference, SameGamutClipLiteralPatches);
+        bool      referenceOk      = maxDiffVsRef <= HdrColorTolerance && refDiffVsLiteral <= HdrColorTolerance;
+        RecordResult(
+            scene.ResultNames[1],
+            referenceOk,
+            string.Format(
+                CultureInfo.InvariantCulture,
+                "maxDiffVsRef={0} (tolerance {1}), refDiffVsLiteral={2} (tolerance {3}), patches=[{4}] (ref [{5}])",
+                maxDiffVsRef,
+                HdrColorTolerance,
+                refDiffVsLiteral,
+                HdrColorTolerance,
+                FormatPatches(patches),
+                FormatPatches(reference)));
+    }
+
+    private void VerifyHdrTargetNits(HdrScene scene)
+    {
+        string resultName = scene.StepName;
+        if (!TryCaptureHdrScene(scene, out CapturedImage capture, out GrayCode[] measured)) return;
+
+        int[] reference = ComputePqReferenceCodes(scene.Frame, scene.Options);
+        (int maxDiff, int channelSpread) = MeasureGrayAccuracy(measured, reference, 0, measured.Length - 1);
+
+        if (!TryGetHdrPqBaseline(capture, out int[] baseline))
+        {
+            RecordResult(resultName, false, HdrBaselineUnavailableDetail);
+            return;
+        }
+
+        // 目标峰值是 SDR 参考白：调低则各阶同向变亮、调高则同向变暗，高光仍贴近纯白；方向性断言的松紧由 CPU 参考差决定。
+        int[] means             = ToMeanCodes(measured);
+        int[] baselineReference = ComputePqReferenceCodes(PqStepChartFrame, HdrBaselineOptions);
+        bool  brighter          = scene.Options.TargetNits < HdrBaselineOptions.TargetNits;
+        (bool trendOk, int violationIndex) = CheckDirectionalTrend(means, reference, baseline, baselineReference, brighter);
+        RecordResult(
+            resultName,
+            maxDiff <= HdrGrayTolerance && channelSpread <= HdrGrayChannelSpreadTolerance && trendOk,
+            string.Format(
+                CultureInfo.InvariantCulture,
+                "targetNits={0}, maxDiffVsRef={1} (tolerance {2}), maxChannelSpread={3} (tolerance {4}), trendVsTarget203={5}, firstTrendViolation={6}, mid=[100nits:{7}/ref{8} vs203:{9}], top=[10000nits:{10}], steps(nits=measured/ref)=[{11}]",
+                scene.Options.TargetNits,
+                maxDiff,
+                HdrGrayTolerance,
+                channelSpread,
+                HdrGrayChannelSpreadTolerance,
+                brighter ? "brighter" : "darker",
+                DescribeStepViolation(violationIndex),
+                FormatGrayCode(measured[PqStep100Nits]),
+                reference[PqStep100Nits],
+                baseline[PqStep100Nits],
+                FormatGrayCode(measured[PqStep10000Nits]),
+                FormatStepComparison(SyntheticTestBench.PqStepLuminances, measured, reference)));
+    }
+
     private void VerifyHdrPeakNits(HdrScene scene)
     {
         string resultName = scene.StepName;
@@ -405,6 +574,90 @@ internal sealed partial class SelfTestRunner
                 HdrGrayChannelSpreadTolerance,
                 forcedDelta,
                 FormatStepComparison(SyntheticTestBench.PqStepLuminances, means, baselineReference)));
+    }
+
+    private void VerifyHdrHlgChart(HdrScene scene)
+    {
+        string rampName = scene.ResultNames[0];
+        if (!TryCaptureHdrScene(scene, out CapturedImage capture, out GrayCode[] measured)) return;
+
+        int[] reference = ComputeHlgReferenceCodes(scene.Frame, scene.Options);
+        (int maxDiff, int channelSpread) = MeasureGrayAccuracy(measured, reference, 0, measured.Length - 1);
+        bool monotonic = IsMonotonicRamp(ToMeanCodes(measured), reference);
+
+        RecordResult(
+            rampName,
+            maxDiff <= HdrGrayTolerance && channelSpread <= HdrGrayChannelSpreadTolerance && monotonic,
+            string.Format(
+                CultureInfo.InvariantCulture,
+                "maxDiffVsRef={0} (tolerance {1}), maxChannelSpread={2} (tolerance {3}), monotonic={4}, steps(scene=measured/ref)=[{5}]",
+                maxDiff,
+                HdrGrayTolerance,
+                channelSpread,
+                HdrGrayChannelSpreadTolerance,
+                monotonic,
+                FormatStepComparison(SyntheticTestBench.HlgStepSceneLinear, measured, reference)));
+
+        Vector3[] bars         = MeasureHdrColorPatches(capture);
+        Vector3[] barReference = ComputeHlgPatchReference(scene.Frame, scene.Options);
+        int  barMaxDiff        = MaxChannelDiff(bars, barReference);
+        bool hueConsistent     = AreHdrPatchHuesConsistent(bars);
+        RecordResult(
+            "HdrHlg_ColorBars",
+            barMaxDiff <= HdrColorTolerance && hueConsistent,
+            string.Format(
+                CultureInfo.InvariantCulture,
+                "maxDiff={0} (tolerance {1}), hueConsistent={2}, bars=[{3}] (ref [{4}])",
+                barMaxDiff,
+                HdrColorTolerance,
+                hueConsistent,
+                FormatPatches(bars),
+                FormatPatches(barReference)));
+    }
+
+    private void VerifyHdrOutputBt1886(HdrScene scene)
+    {
+        string resultName = scene.ResultNames[0];
+        if (!TryCaptureHdrScene(scene, out CapturedImage capture, out GrayCode[] measured)) return;
+
+        int[] reference = ComputePqReferenceCodes(scene.Frame, scene.Options);
+        (int maxDiff, int channelSpread) = MeasureGrayAccuracy(measured, reference, 0, measured.Length - 1);
+
+        if (!TryGetHdrPqBaseline(capture, out int[] baseline))
+        {
+            RecordResult(resultName, false, HdrBaselineUnavailableDetail);
+            return;
+        }
+
+        // 同一线性亮度下 BT.1886（2.4 纯幂）OETF 的码值处处不低于 sRGB：sRGB 幂段带 -0.055 偏移、暗段为 12.92·L，
+        // 因而差距在暗部最大、向白点收敛到 0；黑点两者同为 0。
+        int[] means          = ToMeanCodes(measured);
+        bool  neverBelowSrgb = true;
+        int   minShadowGain  = int.MaxValue;
+        for (int i = 0; i < means.Length; i++)
+        {
+            neverBelowSrgb &= means[i] >= baseline[i] - 1;
+            if (i >= 1 && i <= PqStep100Nits) minShadowGain = Math.Min(minShadowGain, means[i] - baseline[i]);
+        }
+
+        int blackDelta = Math.Abs(means[0] - baseline[0]);
+        int whiteDelta = Math.Abs(means[PqStep10000Nits] - baseline[PqStep10000Nits]);
+        RecordResult(
+            resultName,
+            maxDiff <= HdrGrayTolerance && channelSpread <= HdrGrayChannelSpreadTolerance && neverBelowSrgb && minShadowGain >= 2 && blackDelta <= 2 && whiteDelta <= 1,
+            string.Format(
+                CultureInfo.InvariantCulture,
+                "maxDiffVsRef={0} (tolerance {1}), maxChannelSpread={2} (tolerance {3}), neverBelowSrgb={4}, minGainOverSrgb(1..100nits)={5} (expected >= 2), blackDelta={6}, whiteDelta={7}, steps(nits=measured/ref)=[{8}], srgbBaseline={9}",
+                maxDiff,
+                HdrGrayTolerance,
+                channelSpread,
+                HdrGrayChannelSpreadTolerance,
+                neverBelowSrgb,
+                minShadowGain,
+                blackDelta,
+                whiteDelta,
+                FormatStepComparison(SyntheticTestBench.PqStepLuminances, measured, reference),
+                FormatCodes(baseline)));
     }
 
     // HDR 稳态与验证层验收：先记录场景守卫（独立检查项），守卫未过即返回，不再对未处于该场景的渲染做稳态统计；
