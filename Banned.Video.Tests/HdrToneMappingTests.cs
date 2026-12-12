@@ -1114,7 +1114,7 @@ public sealed class HdrToneMappingTests
         for (int i = 0; i <= 1000; i++)
         {
             float nits = sourcePeakNits * 1.5f * i / 1000f;
-            double e2 = ReferenceBt2390NormalizedE2(nits, sourcePeakNits, targetPeakNits);
+            double e2 = ReferenceBt2390NormalizedE2(nits, sourcePqMin, span, maxLum);
 
             // 标准式：黑输入抬到目标黑位，抬升量随输出接近满量程按四次方衰减。
             double expected = ReferencePqEotf((e2 + minLum * Math.Pow(1.0 - e2, 4.0)) * span + sourcePqMin);
@@ -2596,15 +2596,14 @@ public sealed class HdrToneMappingTests
     // 双精度参考的允许误差：按相对误差计，近黑处以绝对下限兜底（被测实现以单精度返回）。
     private static double NitsTolerance(double expected) => Math.Max(Math.Abs(expected) * 2e-6, 1e-9);
 
-    // ITU-R BT.2390 PQ 域 EETF 在双黑电平为 0 时的归一化输出 E2：E1 不高于膝点时 1:1 透传，膝点与 1 之间为滚降段，不低于 1 时为目标峰值 maxLum。
-    // 膝点 KS = 1.5·maxLum − 0.5 取标准原式不钳制；滚降段写成与三次 Hermite 样条等价的三次式 maxLum + 0.5·(1 − maxLum)·(T − 1)³，形式上独立于被测实现。
-    // 归一化一律减去源黑位的 PQ 值：OETF 公式在 0 nits 处给出 c1^m2 ≈ 7.3e-7 而非 0，减去后 E1 在源黑位处精确为 0。
-    private static double ReferenceBt2390NormalizedE2(double nits, double sourcePeakNits, double targetPeakNits)
+    /// <summary>
+    ///     <para>用独立的双精度三次式计算 BT.2390 归一化输出 E2，膝点不钳制。</para>
+    ///     <para>Computes normalized BT.2390 E2 with an independent double-precision cubic and an unclamped knee.</para>
+    /// </summary>
+    private static double ReferenceBt2390NormalizedE2(double nits, double sourcePqMin, double span, double maxLum)
     {
-        double sourcePqMin = ReferencePqOetf(0.0);
-        double sourcePq    = ReferencePqOetf(sourcePeakNits);
-        double maxLum      = (ReferencePqOetf(targetPeakNits) - sourcePqMin) / (sourcePq - sourcePqMin);
-        double e1          = (ReferencePqOetf(Math.Max(nits, 0.0)) - sourcePqMin) / (sourcePq - sourcePqMin);
+        // PQ 在 0 nits 处仍约为 7.3e-7，归一化时也要减去源黑位。
+        double e1          = (ReferencePqOetf(Math.Max(nits, 0.0)) - sourcePqMin) / span;
         double kneeStart   = 1.5 * maxLum - 0.5;
 
         if (e1 <= kneeStart) return e1;
@@ -2614,42 +2613,19 @@ public sealed class HdrToneMappingTests
         return maxLum + 0.5 * (1.0 - maxLum) * Math.Pow(t - 1.0, 3.0);
     }
 
-    // ITU-R BT.2390 PQ 域 EETF 的双精度参考：把源范围 [L_B, L_W] 归一化到 [0, 1] 后滚降，再变回绝对亮度。
-    // 目标黑高于源黑时按标准抬升 E3 = E2 + minLum·(1 − E2)^4：先把 E2 钳到 [0, 1]，minLum > 1/4 的退化区间以 minLum 为下限保持单调。
-    private static double ReferenceBt2390(double nits, double sourcePeakNits, double targetPeakNits, double sourceMinNits = 0.0, double targetMinNits = 0.0)
+    /// <summary>
+    ///     <para>以零目标黑位计算 BT.2390 的双精度参考亮度，保留源黑位与直通判定。</para>
+    ///     <para>Computes reference BT.2390 luminance for a zero target black level, retaining source black and bypass handling.</para>
+    /// </summary>
+    private static double ReferenceBt2390(double nits, double sourcePeakNits, double targetPeakNits, double sourceMinNits = 0.0)
     {
         if (sourcePeakNits <= targetPeakNits) return Math.Max(nits, 0.0);
 
         double sourcePqMin = ReferencePqOetf(sourceMinNits);
         double span        = ReferencePqOetf(sourcePeakNits) - sourcePqMin;
         double maxLum      = (ReferencePqOetf(targetPeakNits) - sourcePqMin) / span;
-        double minLum      = (ReferencePqOetf(targetMinNits) - sourcePqMin) / span;
-        double e1          = (ReferencePqOetf(Math.Max(nits, 0.0)) - sourcePqMin) / span;
-        double kneeStart   = 1.5 * maxLum - 0.5;
-
-        double e2;
-        if (e1 <= kneeStart)
-        {
-            e2 = e1;
-        }
-        else if (e1 >= 1.0)
-        {
-            e2 = maxLum;
-        }
-        else
-        {
-            double t = (e1 - kneeStart) / (1.0 - kneeStart);
-            e2 = maxLum + 0.5 * (1.0 - maxLum) * Math.Pow(t - 1.0, 3.0);
-        }
-
-        double e3 = e2;
-        if (minLum > 0.0)
-        {
-            double capped = Math.Clamp(e2, 0.0, 1.0);
-            e3 = Math.Max(capped + minLum * Math.Pow(1.0 - capped, 4.0), minLum);
-        }
-
-        return ReferencePqEotf(e3 * span + sourcePqMin);
+        double e2          = ReferenceBt2390NormalizedE2(nits, sourcePqMin, span, maxLum);
+        return ReferencePqEotf(e2 * span + sourcePqMin);
     }
 
     // EETF 的允许域：源峰高于目标峰，源黑与目标黑非负且分别低于各自的峰值，目标峰不低于源黑。
