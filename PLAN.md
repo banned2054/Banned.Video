@@ -8,19 +8,44 @@
 
 ## 1. 项目愿景与定位
 
-**`Banned.Video`**（Apache-2.0 协议）——基于 **.NET 10 NativeAOT** 与 **Vulkan 1.1 核心集** 的原生高画质视频渲染引擎，兼容 mpv `.hook` 着色器、现代 HDR/去色带管线，并支持在 UI 上方无遮挡叠加界面。
+**`Banned.Video`** 的目标是面向 .NET 开发者的跨平台嵌入式媒体播放引擎。应用只需引用对应 GUI 框架的一个 NuGet 包（首个为 `Banned.Video.Avalonia`），即可通过普通控件播放视频，在同一窗口叠加半透明控制栏、字幕和弹幕。项目原创代码采用 Apache-2.0，第三方依赖保留各自许可。
+
+**当前进度**　M1～M6 已完成 Windows 渲染基线。M7 从 Windows 实机和 Android 打包开始，M10 交付本地音视频播放与 Avalonia 单包接入，M17 按已验证的支持范围准备稳定版 NuGet。
 
 核心定位：
 
 - **原生**：不托管在浏览器、不引入 WebGPU，直接对接 Vulkan 1.1 与各平台原生窗口/合成系统。
 - **高画质**：以 mpv/libplacebo 级别为目标，提供 YUV 矩阵转换、HDR 色调映射、去色带、Bicubic 缩放、蓝噪声抖动。
 - **可扩展**：mpv `.hook` 生态着色器（Anime4K、FSRCNNX、NNEDI3 等）可直接加载，用户运行时自行提供本地文件。
-- **UI 友好与解耦**：核心引擎零 UI 依赖；首版以 Avalonia 12+ 为主宿主，并规划直出 Swapchain 与无 Airspace 共享显存合成双呈现路径，支持在视频上叠加半透明控制栏、OSD 与弹幕，同时可轻松扩展 WPF / WinForms / Uno 适配包。
-- **五平台覆盖**：
-  - Windows / Linux：原生 Vulkan 1.1，启动时动态探测纹理格式、用法与 Swapchain 能力。
-  - Android：图形门槛参考 API 29+（Vulkan 1.1）；首版发布运行时可选 Mono AOT，同时保持共享库 100% NativeAOT & Trimming 兼容。
-  - macOS / iOS：过渡期共用 MoltenVK（经 `CAMetalLayer` 呈现）；iOS 合成帧上屏与打包为可选并行验证项，待环境就绪后执行，再决定原生 `Banned.Video.Metal` 后端优先级。
+- **UI 解耦**：以 Avalonia 12 为首个宿主。控件适配应用已有的图形后端，开发者无需切换整个应用的渲染模式或自行管理视频子窗口。
+- **五平台优先**：先用 Vulkan 1.1 建立共同的播放基线，再依次优化 Apple 和 Windows。共享库保持 .NET 10 NativeAOT 与 Trimming 兼容，Android 首版可用 Mono AOT。
 - **洁净室**：所有算法依据公开标准独立实现，不翻译 LGPL 源码。
+
+| 平台 | 五平台基线 | 原生优化目标 |
+| --- | --- | --- |
+| Windows | Vulkan | Direct3D（M19，届时评估 D3D11 / D3D12） |
+| Linux | Vulkan（X11 / Wayland） | 继续使用 Vulkan |
+| Android | Vulkan（参考 API 29+） | 继续使用 Vulkan |
+| macOS / iOS | Vulkan 经 MoltenVK | Metal（M18） |
+
+若 Apple 实机验证表明 MoltenVK 无法满足普通控件合成需求，可提前启动对应平台的 Metal 工作。自动模式优先使用已验证的平台原生后端，兼容时可回退 Vulkan。开发者也可显式选择后端。
+
+<a id="platform-acceptance"></a>
+
+### 1.1 平台验收与阶段完成（M7 起）
+
+五个平台共用接口与行为目标。Windows 和 Android 是当前主开发平台。每个里程碑分别记录**主线交付状态**和**各平台验证结果**。
+
+| 平台 | 当前验收范围 | 环境就绪后补验 |
+| --- | --- | --- |
+| Windows | 适用功能必须在实机运行，覆盖 Debug、发布产物及适用的 NativeAOT 回归 | 其他设备、驱动与显示环境 |
+| Android | 必须构建并打包 ARM64 应用，检查 ABI、原生依赖和包内容。有真机时优先安装运行 | 加载、合成、生命周期及对应阶段功能 |
+| Linux | 保持平台边界，条件允许时交叉构建或在 Linux 环境测试 | X11 / Wayland、GPU 互操作与实际播放 |
+| macOS / iOS | 分别保留宿主、MoltenVK 和原生依赖适配边界。有 Apple 工具链时补构建、签名或模拟器验证 | 两端分别实测合成、播放和资源恢复 |
+
+- **主线完成**：阶段交付、通用回归及适用的 Windows 实机、Android 打包必验项通过后，可标记 `[x]`、归档并进入下一阶段。缺少外部环境的工作按平台转入 §5。已知缺陷保留失败记录，不能以缺设备为由跳过必验项。
+- **平台支持**：分开记录尚未实现、已实现待验、编译、打包、模拟器与实机结果。归档时注明具体能力、证据和复测条件。M17 的支持清单只列有相应验证证据的能力，不能从里程碑勾选推断五端均已可用。
+- **平台专项目标**：M18 Metal 仍优先于 M19 Direct3D。缺少 Apple 环境时保留 M18 未完成，允许推进互不依赖的 Windows 工作。各专用后端都须在对应平台实测后才能完成。
 
 ---
 
@@ -60,7 +85,7 @@ Banned.Video.slnx
 | --- | --- |
 | `VulkanContext` | Instance / Device / Queue / 1.1 能力探测 / Validation Layer 启停；设备不可用标记（`IsDeviceUnusable` / `MarkDeviceUnusable`）与完成态未确认的在途资源托管队列（`RetainPendingResources` / `TryReleaseRetainedResources`），状态未确认期间禁止复用与销毁逻辑设备。 |
 | `VulkanSwapchain` / `VulkanFrameSync` | 基于 `NativeSurfaceHandle` 的平台表面创建、Swapchain 重建、2 Frames in Flight、呈现同步（直出模式）。 |
-| `VulkanSharedTextureTarget` | 外部可导出共享纹理呈现目标（Win32 DXGI / Linux DMA-BUF / Apple IOSurface / Android AHardwareBuffer），供 UI 合成器零拷贝叠加渲染（合成模式，M6）。 |
+| `VulkanSharedTextureTarget` | 供 UI 合成器导入的共享纹理呈现目标。M6 已验证 Windows DXGI，其他平台的共享路径从 M7 起分别验证。 |
 | `VulkanTexturePool` | 中间纹理与 Staging Buffer 生命周期、格式协商、按尺寸复用；源分辨率域 Ping-Pong 双缓冲 `RGBA16F`（`SourceA` / `SourceB`，按 `(帧槽, Ping-Pong 索引)` 平铺、各自独立跟踪布局；Deband 关闭时索引 1 存放色调映射输出，两者同时开启时 Deband 写索引 1、色调映射回写索引 0）与目标分辨率域 `RGBA16F` 中间纹理。 |
 | `VulkanBlueNoiseTexture` | 64×64 `VK_FORMAT_R32_SFLOAT` 蓝噪声纹理：构造期创建图像 / 内存 / 视图 / 采样器（`Nearest` + `Repeat`）与容量 1 的独立描述符池并预填 Staging，`Upload()` 用一次性 `Transient` 命令池与 Fence 提交上传，按 `vkQueueSubmit` / `vkWaitForFences` 结果分流清理；设备丢失或完成态无法确认时标记设备不可用并把在途句柄登记到 `VulkanContext` 的挂起资源队列，禁止复用与该设备销毁直到完成态确认。常驻 `ShaderReadOnlyOptimal`，热路径零更新、零分配。 |
 | `RenderPassCache` | `VkRenderPass` 按附件配置缓存与失效策略；`VkFramebuffer` 与实际附件视图、尺寸同生命周期。 |
@@ -79,16 +104,23 @@ Banned.Video.slnx
 - 提供两种承载模式：
   - **直出宿主（M1 起步）**：基于 `NativeControlHost` 获取原生句柄并封装为 `NativeSurfaceHandle`，零拷贝直连 Swapchain，用于核心画质验证与全屏低延迟播放。
   - **合成宿主（M6）**：使用 Avalonia 12 的 `CompositionSurfaceVisual`、`CompositionDrawingSurface` 和 `ICompositionImportedGpuImage` 导入共享显存纹理，使视频成为支持半透明控制栏、OSD、圆角裁剪与弹幕叠加的合成层。
+- **M7 控件契约**：将默认模式从直出改为合成。优先共享 GPU 纹理，无法共享时评估 CPU 回读合成，保持 UI 叠加、裁剪与输入行为。直出仅供显式选择和沙盒对照，禁止自动回退到遮挡 UI 的原生子窗口。
 
 ### 2.4 `Banned.Video.Sandbox`（Avalonia 验收沙盒）
 
 - 引用 `Core` + `Vulkan` + `Avalonia`（锁定具体 Avalonia 12.x 版本，确保构建可重复）。
 - 提供实时开关与参数调优面板：管线各阶段开关、`PeakNits` / `TargetNits`、Deband 强度、缩放滤镜、测试图切换；M6 起增加视频上方半透明 UI / OSD / 弹幕叠加验收场景。
-- 所有里程碑的验收入口：不依赖 FFmpeg，只用 `SyntheticTestBench` 合成帧；内置 `--selftest` 真窗口自检，可用 `--selftest-screen=<WxH>` 指定显示器。
+- 各阶段保留独立于 FFmpeg 的 `SyntheticTestBench` 合成帧回归和 `--selftest` 真窗口自检，可用 `--selftest-screen=<WxH>` 指定显示器。播放功能另用真实媒体和独立 NuGet 消费者应用验收。
 
 ### 2.5 `Banned.Video.Tests`（NUnit）
 
 覆盖色彩数学、10-bit 归一化与回退决策、RPN 求值器、`.hook` 解析器、GLSL 450 改写器、`NativeSurfaceHandle` 契约校验。核心算法必须有数值断言（容差明确），不得只测"不抛异常"。
+
+### 2.6 播放器与后续后端（规划）
+
+- `Banned.Video.FFmpeg` 负责原生库加载、解复用、解码和原生帧生命周期。默认配套使用同一 FFmpeg 版本系列的 `FFmpeg.AutoGen` 托管绑定和 `DevEnvy.FFmpeg.Binaries.LGPLv3.Runtime.*` 原生包，排除 GPL 和 nonfree 构建。依赖由框架入口包传递引入。
+- `Banned.Video.Playback` 统一管理播放状态、时钟、队列、音画同步和轨道。GUI 适配包只处理控件、绑定、输入和宿主生命周期。Core 与渲染后端保持独立于 FFmpeg。
+- 图形 API、硬件解码和控件呈现分别选择，按实际互操作能力组合。Vulkan、Metal、Direct3D 共用 `IVideoRenderEngine` 整帧契约、帧模型、色彩数学、画质配置与 Hook 解析。引入第二个后端时按实际重复提取共用逻辑，避免预建细粒度 RHI。
 
 ---
 
@@ -123,7 +155,9 @@ Banned.Video.slnx
 
 ---
 
-## 4. 6 个大里程碑
+<a id="4-6-个大里程碑"></a>
+
+## 4. 里程碑
 
 ### Milestone 1：Vulkan 1.1 底座、RenderPass 池与 Avalonia 直出宿主 `[x]`
 
@@ -194,24 +228,58 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
 
 ---
 
+### M7～M10　跨平台基础播放器
+
+以下各阶段均按 [§1.1](#platform-acceptance) 验收。设备可用后，按依赖顺序补测前置阶段。
+
+- [ ] **[M7　普通控件合成与原生依赖](Docs/M7-CrossPlatformComposition.md)**。Windows 验证 Avalonia 合成、UI 交互、资源释放、FFmpeg 加载和独立 NuGet 消费。Android 验证宿主及原生依赖打包，具备真机时补运行。完成跨平台适配设计与音频、字幕选型。
+- [ ] **M8　解复用与视频软解**。读取本地媒体和轨道，按时间戳调度有界帧队列，将真实 8/10-bit 视频帧、色彩及 HDR 元数据接入现有渲染管线，验证变帧率、宽高比和播放结束。
+- [ ] **M9　音频与音画同步**。完成音频解码、重采样、设备输出、音量与静音，以音频时钟同步视频，覆盖无音轨、设备切换、系统中断及恢复。
+- [ ] **M10　播放控制与 Avalonia 单包接入**。统一异步打开、取消、播放、暂停、停止、定位、变速、循环和状态通知。独立应用只引用 `Banned.Video.Avalonia` 即可通过可绑定的 `VideoView` 播放本地音视频，按平台记录接入结果。
+
+### M11～M14　媒体能力与硬件加速
+
+- [ ] **M11　网络与自定义输入**。支持 HTTPS 点播、HLS、DASH 和 .NET `Stream`，处理请求配置、证书与主机名校验、缓存、取消、弱网恢复及直播定位限制。
+- [ ] **M12　字幕与多轨道**。支持内封和外挂字幕、ASS 字体与样式、图形字幕、延迟调整、音视频及字幕轨切换和章节导航。
+- [ ] **M13　跨平台硬解**。实现能力探测、硬件帧回读、解码器重建与软解回退。优先 D3D11VA 和 MediaCodec，VAAPI 与 VideoToolbox 按平台环境推进。
+- [ ] **M14　硬件解码到渲染的零拷贝**。按平台验证 D3D11 纹理、DMA-BUF、AHardwareBuffer、CVPixelBuffer / IOSurface 导入与同步，测量实际复制次数并保留复制回退。渲染结果到 GUI 的控件合成由 M7 先行交付。
+
+### M15～M17　开发者稳定版
+
+- [ ] **M15　API 与可靠性**。稳定公共契约、错误诊断和多实例行为，验证长时间播放、频繁切源与定位、设备丢失、内存上限、渲染热路径零分配及首帧延迟。
+- [ ] **M16　多 GUI 框架**。先提供 WPF、WinForms，再按宿主能力扩展 MAUI、Uno、WinUI。每个框架提供独立的单包入口，共用播放逻辑与渲染后端。
+- [ ] **M17　稳定版 NuGet**。按已验证的支持范围完成包体积与平台依赖检查、原生库替换验证、LGPL 对应源码与许可材料交付、API 兼容性检查、AOT 消费者验收及多语言文档和示例。仅构建或打包通过的平台单独列明。
+
+### M18～M20+　平台原生优化与扩展
+
+- [ ] **M18　原生 Metal**。为 macOS / iOS 实现 `Banned.Video.Metal`，保持画质和控件契约，优化 VideoToolbox、IOSurface、原生 HDR 与移动端功耗。
+- [ ] **M19　原生 Direct3D**。为 Windows 实现 `Banned.Video.Direct3D`，根据硬解、DXGI 合成、HDR 和 GUI 互操作实测选择 D3D11 或 D3D12。
+- [ ] **M20+　高级画质与播放能力**。按实际需求从 §5 选择后续专题，分别设计和验收。
+
+---
+
+<a id="deferred"></a>
+
 ## 5. 延后项清单（Explicitly Deferred）
 
-以下内容**明确不做**在当前 6 个里程碑内，不得以"顺手实现"的方式塞进现有阶段：
+- 高级画质与播放：ICC 3D LUT、Lanczos / EWA、更多 mpv Hook 指令、插帧、音频滤镜、逐帧后退、缩略图与离屏输出。
+- OpenGL / GLES 自研后端仅在出现明确的设备或宿主兼容需求时评估，暂不排期。
+- 非默认 FFmpeg 构建（如 LGPLv2.1）按实际分发需求评估。
 
-- ICC 3D LUT 屏幕校色。
-- Lanczos / EWA 核采样。
-- 原生 `Banned.Video.Metal` 后端（macOS/iOS 过渡期仅 MoltenVK）。
-- 其他 UI 框架适配包（`Banned.Video.Wpf` / `Banned.Video.WinForms` / `Banned.Video.Uno`）。
-- 硬件解码器零拷贝互操作（D3D11VA / VAAPI / MediaCodec）。
-- 完整播放器上层编排：FFmpeg 解复用/解码集成、音频输出与音画同步（当前阶段引擎只接收已解码帧）。
-- Avalonia Vulkan 合成器的外部信号量路线、Linux DMA-BUF、Apple IOSurface 与 Android AHardwareBuffer 共享呈现留待各平台独立验证。
+**M7 起跨阶段的平台补验**（归档时更新对应阶段、实现情况和证据链接）
+
+| 平台 | 补验条件 | 优先次序 |
+| --- | --- | --- |
+| Android | 可安装测试包的 ARM64 真机 | M7 安装、加载、合成和旋转恢复 → M8～M10 本地音视频 → 后续对应功能 |
+| Linux | Linux 构建环境及可用图形会话 | 原生依赖与单包还原 → X11 / Wayland 实测 → 播放与 VAAPI |
+| macOS / iOS | Apple 工具链、对应设备及必要签名条件 | 分平台构建与安装 → MoltenVK 合成 → 播放与 VideoToolbox → Metal 专项 |
 
 以下 M1 取证项受当前环境限制尚未执行，待环境就绪后补做，不改变 M1 的 Windows 必验结论：
 
 - 跨显示器 DPI 切换验证（已完成 150% 缩放副屏上的静态运行自检；窗口在 100% / 150% 显示器之间移动时的运行中切换仍未验证）。
 - RenderDoc 等 GPU 帧捕获逐 Pass 像素取证（当前以屏幕实测四象限颜色与线性分量 0.5029 代替）。
 - 应用级 GPU 对象计数（当前以外部显存采样代替）。
-- iOS / MoltenVK 合成帧上屏、签名安装与前后台恢复（可选并行项）。
+- iOS / MoltenVK 合成帧上屏、签名安装与前后台恢复纳入 M7 平台补验，待具备 Apple 环境后执行。
 
 以下 M2/M3 受限与未测项待环境或工具就绪后补做，不改变 M2/M3 的 Windows 必验结论：
 
