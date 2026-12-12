@@ -1,7 +1,7 @@
+using Banned.Video.Core.Models;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
-using Banned.Video.Core.Models;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
@@ -13,16 +13,16 @@ namespace Banned.Video.Vulkan.Services;
 /// </summary>
 /// <remarks>
 ///     <para>
-///         初始化阶段只枚举并排序候选物理设备（离散 GPU 优先），不接触呈现表面；逻辑设备在附着表面后创建，选择时按实际表面
-///         逐个校验交换链扩展、图形/呈现队列族与表面格式/呈现模式。重新附着到呈现能力不兼容的表面时由调用方先释放设备相关资源，
+///         初始化阶段只枚举并排序候选物理设备（离散 GPU 优先）。直出按表面校验交换链扩展、队列族与表面格式/呈现模式。
+///         离屏回读只需要图形队列，共享模式另行校验适配器与外部资源。目标不兼容时由调用方先释放设备相关资源，
 ///         再调用 <see cref="DestroyDevice" /> 并重建。所有销毁入口都按句柄是否为空防重复。逻辑设备在设备丢失后可被标记为不可用，
 ///         此时必须先销毁才能重建；完成态无法确认的在途子对象由上下文登记托管，确认终结后才清理。
 ///     </para>
 ///     <para>
 ///         Initialization only enumerates and orders candidate physical devices (discrete GPUs first) without touching a surface.
-///         The logical device is created after a presentation surface is attached, validating the swapchain extension,
-///         graphics/present queue families and surface formats/present modes for that actual surface. When reattaching to a
-///         surface with incompatible presentation capabilities, the caller releases device-owned resources first, then calls
+///         Direct presentation validates the swapchain extension, queues, formats and modes against the actual surface.
+///         Readback only requires a graphics queue, while sharing also checks adapter identity and external resources.
+///         For incompatible targets the caller releases device-owned resources first, then calls
 ///         <see cref="DestroyDevice" /> and recreates it. Every destroy path is idempotent. A logical device can be marked
 ///         unusable after device loss and must then be destroyed before it can be recreated; in-flight child objects whose
 ///         completion is unconfirmed are retained by this context and cleaned up only after termination is confirmed.
@@ -38,12 +38,16 @@ internal sealed unsafe class VulkanContext : IDisposable
     private const string ExternalMemoryWin32ExtensionName = "VK_KHR_external_memory_win32";
     private const string KeyedMutexExtensionName = "VK_KHR_win32_keyed_mutex";
 
-    // 验证层回调可能来自驱动线程，计数使用 Interlocked 保证可见性与原子性。
-    private static int s_validationErrorCount;
-    private static int s_validationWarningCount;
+    private const string PortabilityEnumeration = "VK_KHR_portability_enumeration";
+    private const string PortabilitySubset = "VK_KHR_portability_subset";
 
-    // 回调是静态方法，首条 Error 原文通过静态字段带出，供诊断读取。
-    private static string? s_firstValidationError;
+    // Vortice 的加载器是进程共享的，最后一个上下文退出后才可卸载。
+    private static readonly Lock LoaderLock = new();
+    private static int s_loaderUsers;
+    private GCHandle _validationHandle;
+    private int _validationErrorCount;
+    private int _validationWarningCount;
+    private string? _firstValidationError;
 
     private VkInstance _instance = VkInstance.Null;
     private VkInstanceApi? _instanceApi;
@@ -62,8 +66,13 @@ internal sealed unsafe class VulkanContext : IDisposable
     // 仅在"设备丢失后完成态无法确认"的错误路径上首次登记时才分配，正常路径保持零分配。
     private List<Action>? _retainedPendingResources;
     private bool _deviceUnusable;
-    private bool _enableSharedDeviceExtensions;
-    private bool _keyedMutexEnabled;
+    private string[] _enabledDeviceExtensions = [];
+
+    /// <summary>
+    ///     <para>获取实例是否启用了直出所需的两个 Win32 表面扩展。</para>
+    ///     <para>Gets whether both surface extensions required for Win32 presentation were enabled.</para>
+    /// </summary>
+    internal bool Win32SurfaceEnabled { get; private set; }
 
     /// <summary>
     ///     <para>获取创建实例时请求的 Vulkan API 版本（Vulkan 编码格式）。</para>
@@ -129,13 +138,13 @@ internal sealed unsafe class VulkanContext : IDisposable
     ///     <para>获取验证层累计报告的 Error 级消息数量。</para>
     ///     <para>Gets the accumulated number of Error-severity messages reported by the validation layer.</para>
     /// </summary>
-    internal uint ValidationErrorCount => (uint)Volatile.Read(ref s_validationErrorCount);
+    internal uint ValidationErrorCount => (uint)Volatile.Read(ref _validationErrorCount);
 
     /// <summary>
     ///     <para>获取验证层累计报告的 Warning 级消息数量。</para>
     ///     <para>Gets the accumulated number of Warning-severity messages reported by the validation layer.</para>
     /// </summary>
-    internal uint ValidationWarningCount => (uint)Volatile.Read(ref s_validationWarningCount);
+    internal uint ValidationWarningCount => (uint)Volatile.Read(ref _validationWarningCount);
 
     /// <summary>
     ///     <para>获取实例级函数表；未初始化时抛出 <see cref="InvalidOperationException" />。</para>
@@ -196,15 +205,11 @@ internal sealed unsafe class VulkanContext : IDisposable
     {
         get
         {
-            if (_instance.IsNull) return false;
+            if (_instance.IsNull || !OperatingSystem.IsWindows()) return false;
 
-            VkInstanceApi api = InstanceApi;
-            for (int i = 0; i < _candidates.Length; i++)
+            foreach (DeviceCandidate candidate in _candidates)
             {
-                VkPhysicalDevice device = _candidates[i].Device;
-                if (!HasDeviceExtension(api, device, ExternalMemoryWin32ExtensionName)) continue;
-                if (!HasDeviceExtension(api, device, KeyedMutexExtensionName)) continue;
-                if (HasGraphicsQueue(api, device)) return true;
+                if (TrySelectSharedDevice(InstanceApi, candidate, out _)) return true;
             }
 
             return false;
@@ -266,8 +271,12 @@ internal sealed unsafe class VulkanContext : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_instance.IsNotNull) return;
 
-        VulkanApi.CheckResult(VulkanApi.vkInitialize(), "初始化 Vulkan Loader 失败。");
-        _vulkanInitialized = true;
+        lock (LoaderLock)
+        {
+            if (s_loaderUsers == 0) VulkanApi.CheckResult(VulkanApi.vkInitialize(), "初始化 Vulkan Loader 失败。");
+            s_loaderUsers++;
+            _vulkanInitialized = true;
+        }
 
         try
         {
@@ -278,26 +287,37 @@ internal sealed unsafe class VulkanContext : IDisposable
             }
 
             InstanceApiVersion = VulkanApi.VK_API_VERSION_1_1.Value;
-            Interlocked.Exchange(ref s_validationErrorCount, 0);
-            Interlocked.Exchange(ref s_validationWarningCount, 0);
-            Volatile.Write(ref s_firstValidationError, null);
+            _validationErrorCount = 0;
+            _validationWarningCount = 0;
+            _firstValidationError = null;
+            LastError = null;
 
-            RequireInstanceExtension(SurfaceExtensionName);
-            RequireInstanceExtension(Win32SurfaceExtensionName);
+            List<string> extensionNames = [];
+            Win32SurfaceEnabled = OperatingSystem.IsWindows() &&
+                                  HasInstanceExtension(SurfaceExtensionName) &&
+                                  HasInstanceExtension(Win32SurfaceExtensionName);
+            if (Win32SurfaceEnabled)
+            {
+                extensionNames.Add(SurfaceExtensionName);
+                extensionNames.Add(Win32SurfaceExtensionName);
+            }
+
+            bool portability = HasInstanceExtension(PortabilityEnumeration);
+            if (portability) extensionNames.Add(PortabilityEnumeration);
 
 #if DEBUG
             ValidationEnabled = true;
             RequireInstanceLayer(ValidationLayerName);
             RequireInstanceExtension(DebugUtilsExtensionName);
-            string[] extensionNames = { SurfaceExtensionName, Win32SurfaceExtensionName, DebugUtilsExtensionName };
+            extensionNames.Add(DebugUtilsExtensionName);
+            _validationHandle = GCHandle.Alloc(this);
             string[] layerNames = { ValidationLayerName };
 #else
             ValidationEnabled = false;
-            string[] extensionNames = { SurfaceExtensionName, Win32SurfaceExtensionName };
             string[] layerNames = Array.Empty<string>();
 #endif
 
-            using VkStringArray extensions = new(extensionNames);
+            using VkStringArray extensions = new(extensionNames.ToArray());
             using VkStringArray layers = new(layerNames);
 
             VkApplicationInfo applicationInfo = new()
@@ -309,6 +329,7 @@ internal sealed unsafe class VulkanContext : IDisposable
 
             VkInstanceCreateInfo createInfo = new()
             {
+                flags = portability ? VkInstanceCreateFlags.EnumeratePortabilityKHR : 0,
                 pApplicationInfo = &applicationInfo,
                 enabledLayerCount = layers.Length,
                 ppEnabledLayerNames = layers,
@@ -323,6 +344,7 @@ internal sealed unsafe class VulkanContext : IDisposable
                 messageType = VkDebugUtilsMessageTypeFlagsEXT.General | VkDebugUtilsMessageTypeFlagsEXT.Validation |
                               VkDebugUtilsMessageTypeFlagsEXT.Performance,
                 pfnUserCallback = &OnDebugMessage,
+                pUserData = (void*)GCHandle.ToIntPtr(_validationHandle),
             };
             createInfo.pNext = &instanceDebugInfo;
 #endif
@@ -405,7 +427,7 @@ internal sealed unsafe class VulkanContext : IDisposable
 
             try
             {
-                CreateDevice(api, candidate, selection);
+                CreateDevice(api, candidate, selection, [SwapchainExtensionName]);
                 return;
             }
             catch (Exception exception)
@@ -423,106 +445,72 @@ internal sealed unsafe class VulkanContext : IDisposable
     }
 
     /// <summary>
-    ///     <para>在没有呈现表面时创建逻辑设备，启用外部共享内存扩展（可含 Win32 Keyed Mutex），并按首选适配器标识匹配物理设备。</para>
-    ///     <para>Creates the logical device without a presentation surface, enabling the external shared memory extensions (optionally with Win32 keyed mutex) and matching the physical device by the preferred adapter identity.</para>
+    ///     <para>创建无表面的图形设备。仅共享目标要求 Win32 互操作扩展及适配器匹配。</para>
+    ///     <para>Creates a surfaceless graphics device. Only shared targets require Win32 interop extensions and an adapter match.</para>
     /// </summary>
-    /// <param name="preferredAdapter">
-    ///     <para>目标物理适配器标识；携带 LUID 时按 LUID 精确匹配，<see cref="GpuAdapterIdentity.Any" /> 表示取首个可用候选设备。</para>
-    ///     <para>Target physical adapter identity; a LUID triggers an exact match while <see cref="GpuAdapterIdentity.Any" /> takes the first usable candidate.</para>
-    /// </param>
-    /// <param name="requireKeyedMutex">
-    ///     <para>是否必须启用 <c>VK_KHR_win32_keyed_mutex</c>。</para>
-    ///     <para>Whether <c>VK_KHR_win32_keyed_mutex</c> must be enabled.</para>
-    /// </param>
-    /// <remarks>
-    ///     <para>
-    ///         候选设备必须满足 API 版本不低于 1.1、具备图形队列并支持 <c>VK_KHR_external_memory_win32</c>；要求 Keyed Mutex 时还需支持
-    ///         对应扩展。选中设备后创建的逻辑设备不启用 <c>VK_KHR_swapchain</c>，因为共享合成路径不呈现到原生表面。
-    ///         创建失败时释放已建立的设备与标志，不留下半初始化状态。
-    ///     </para>
-    ///     <para>
-    ///         A candidate must be Vulkan 1.1+, expose a graphics queue, and support <c>VK_KHR_external_memory_win32</c>, plus the keyed
-    ///         mutex extension when requested. The resulting logical device does not enable <c>VK_KHR_swapchain</c> because the shared
-    ///         composition path presents through no native surface. A failed creation destroys any device and resets the flags so no
-    ///         half-initialized state remains.
-    ///     </para>
-    /// </remarks>
-    /// <exception cref="InvalidOperationException">
-    ///     <para>Instance 尚未初始化；携带 LUID 的首选适配器没有对应候选设备（消息列出各候选 LUID）；或已有逻辑设备未启用共享扩展。</para>
-    ///     <para>The instance is not initialized, a LUID-carrying preferred adapter has no matching candidate (the message lists every candidate LUID), or an existing logical device lacks the shared extensions.</para>
-    /// </exception>
-    /// <exception cref="NotSupportedException">
-    ///     <para>没有任何候选设备同时满足图形队列与外部共享扩展要求。</para>
-    ///     <para>No candidate satisfies the graphics queue and external sharing extension requirements together.</para>
-    /// </exception>
-    internal void InitializeDeviceWithoutSurface(GpuAdapterIdentity preferredAdapter, bool requireKeyedMutex)
+    internal void InitializeDeviceWithoutSurface(GpuAdapterIdentity preferredAdapter, bool shared)
     {
-        if (_instance.IsNull) throw new InvalidOperationException("Vulkan Instance 尚未初始化。");
-        if (_device.IsNotNull)
-        {
-            if (_deviceUnusable)
-                throw new InvalidOperationException("当前逻辑设备已不可用，必须先调用 DestroyDevice() 才能重新创建逻辑设备。");
-
-            // 已存在的设备必须本身满足共享要求才能直接复用；否则沉默返回会让调用方在缺扩展的设备上建共享纹理。
-            if (IsDeviceCompatibleForShared(preferredAdapter)) return;
-
-            throw new InvalidOperationException("当前逻辑设备未启用共享纹理所需扩展或适配器不匹配，必须先调用 DestroyDevice() 再重建。");
-        }
+        if (_instance.IsNull || HasDevice) throw new InvalidOperationException("需要已初始化且尚未创建逻辑设备的实例。");
+        if (shared && !OperatingSystem.IsWindows()) throw new NotSupportedException("当前平台不支持 D3D11 共享纹理。");
 
         VkInstanceApi api = InstanceApi;
         StringBuilder failures = new();
 
-        int selectedIndex = -1;
-        for (int i = 0; i < _candidates.Length; i++)
+        foreach (DeviceCandidate candidate in _candidates)
         {
-            DeviceCandidate candidate = _candidates[i];
-            if (!TrySelectSharedDevice(api, candidate, requireKeyedMutex, out string reason))
+            if (shared && !TrySelectSharedDevice(api, candidate, out string reason))
             {
                 failures.AppendLine().Append("- ").Append(DescribeDevice(candidate)).Append('：').Append(reason);
                 continue;
             }
 
-            if (preferredAdapter.HasLuid && !(candidate.LuidValid && candidate.Luid == preferredAdapter.Luid))
+            if (shared && !MatchesSharedAdapter(new GpuAdapterIdentity(candidate.Luid, candidate.Uuid), preferredAdapter))
             {
-                failures.AppendLine().Append("- ").Append(DescribeDevice(candidate))
-                        .Append("：LUID 不匹配（候选 0x").Append(candidate.Luid.ToString("X16"))
-                        .Append("，要求 0x").Append(preferredAdapter.Luid.ToString("X16")).Append('）');
+                failures.AppendLine().Append("- ").Append(DescribeDevice(candidate)).Append("：适配器标识不匹配");
                 continue;
             }
 
-            selectedIndex = i;
-            break;
+            uint family = FindGraphicsQueueFamily(api, candidate.Device);
+            try
+            {
+                CreateDevice(api, candidate, new QueueSelection(family, family, true),
+                             shared ? [ExternalMemoryWin32ExtensionName, KeyedMutexExtensionName] : []);
+                return;
+            }
+            catch (VkException exception) when (IsUnsupportedCapability(exception.Result))
+            {
+                if (HasDevice) DestroyDevice();
+                failures.AppendLine().Append("- ").Append(DescribeDevice(candidate)).Append('：').Append(exception.Message);
+            }
+            catch
+            {
+                if (HasDevice) DestroyDevice();
+                throw;
+            }
         }
 
-        if (selectedIndex < 0)
-        {
-            string detail = preferredAdapter.HasLuid
-                ? $"未找到 LUID 0x{preferredAdapter.Luid:X16} 对应的共享兼容 Vulkan 物理设备。候选：" + DescribeAdapterLuids()
-                : "没有可创建共享纹理逻辑设备的 Vulkan 物理设备。";
+        string detail = shared ? "没有可创建共享纹理逻辑设备的 Vulkan 物理设备。" : "没有可建立离屏图形设备的 Vulkan 适配器。";
+        if (shared && preferredAdapter.HasLuid)
+            detail = $"未找到 LUID 0x{preferredAdapter.Luid:X16} 的共享兼容设备。候选：" + DescribeAdapterLuids();
 
-            LastError = detail + failures;
-            throw preferredAdapter.HasLuid ? new InvalidOperationException(LastError) : new NotSupportedException(LastError);
-        }
-
-        DeviceCandidate selected = _candidates[selectedIndex];
-        uint graphicsFamily = FindGraphicsQueueFamily(api, selected.Device);
-        QueueSelection selection = new(graphicsFamily, graphicsFamily, true);
-
-        _enableSharedDeviceExtensions = true;
-        _keyedMutexEnabled = requireKeyedMutex;
-
-        try
-        {
-            CreateDevice(api, selected, selection);
-        }
-        catch
-        {
-            if (_device.IsNotNull) DestroyDevice();
-            _enableSharedDeviceExtensions = false;
-            _keyedMutexEnabled = false;
-            throw;
-        }
+        LastError = detail + failures;
+        throw new NotSupportedException(LastError);
     }
+
+    /// <summary>
+    ///     <para>只有明确的能力缺失可触发兼容合成，设备丢失和内存不足必须独立上报。</para>
+    ///     <para>Only explicit capability failures allow fallback. Device loss and allocation failures must propagate separately.</para>
+    /// </summary>
+    internal static bool IsUnsupportedCapability(VkResult result) =>
+        result is VkResult.ErrorExtensionNotPresent or VkResult.ErrorFeatureNotPresent or
+                  VkResult.ErrorFormatNotSupported or VkResult.ErrorInvalidExternalHandle;
+
+    /// <summary>
+    ///     <para>D3D11 共享必须能定位实际 LUID。请求只带 UUID 时也须匹配。</para>
+    ///     <para>D3D11 sharing requires a usable LUID. Requests specifying only a UUID must match as well.</para>
+    /// </summary>
+    internal static bool MatchesSharedAdapter(GpuAdapterIdentity device, GpuAdapterIdentity preferred) =>
+        device.HasLuid && (preferred.IsAny || device.Matches(preferred));
 
     /// <summary>
     ///     <para>获取当前逻辑设备（尚未创建设备时为预选候选设备）的 LUID 与 UUID 标识。</para>
@@ -559,11 +547,7 @@ internal sealed unsafe class VulkanContext : IDisposable
     {
         if (!HasDevice || IsDeviceUnusable) return false;
 
-        if (preferredAdapter.HasLuid)
-        {
-            GpuAdapterIdentity identity = GetDeviceAdapterIdentity();
-            if (!identity.HasLuid || identity.Luid != preferredAdapter.Luid) return false;
-        }
+        if (!MatchesSharedAdapter(GetDeviceAdapterIdentity(), preferredAdapter)) return false;
 
         if (!HasEnabledDeviceExtension(ExternalMemoryWin32ExtensionName)) return false;
 
@@ -583,39 +567,18 @@ internal sealed unsafe class VulkanContext : IDisposable
     ///     <para>设备存在且创建时启用了该扩展时为 <see langword="true" />。</para>
     ///     <para><see langword="true" /> when a device exists and was created with that extension enabled.</para>
     /// </returns>
-    /// <remarks>
-    ///     <para>
-    ///         扩展清单在创建设备时确定，因此这里只按本上下文记录的启用开关回答，不回查物理设备支持列表。
-    ///     </para>
-    ///     <para>
-    ///         The extension list is fixed at device creation, so this answers from the enable switches recorded by this context instead
-    ///         of re-querying physical device support.
-    ///     </para>
-    /// </remarks>
-    internal bool HasEnabledDeviceExtension(string name)
+    internal bool HasEnabledDeviceExtension(string name) =>
+        HasDevice && Array.IndexOf(_enabledDeviceExtensions, name) >= 0;
+
+    /// <summary>
+    ///     <para>检查已通过基础图形筛选的候选设备能否与 D3D11 共享。</para>
+    ///     <para>Checks D3D11 sharing support for an eligible graphics device.</para>
+    /// </summary>
+    private static bool TrySelectSharedDevice(VkInstanceApi api, in DeviceCandidate candidate, out string reason)
     {
-        if (_device.IsNull) return false;
-
-        if (string.Equals(name, ExternalMemoryWin32ExtensionName, StringComparison.Ordinal)) return _enableSharedDeviceExtensions;
-        if (string.Equals(name, KeyedMutexExtensionName, StringComparison.Ordinal)) return _keyedMutexEnabled;
-        if (string.Equals(name, SwapchainExtensionName, StringComparison.Ordinal)) return !_enableSharedDeviceExtensions;
-
-        return false;
-    }
-
-    // 共享设备候选必须同时具备图形队列与外部共享扩展；Keyed Mutex 只在要求时作为硬性条件。
-    private static bool TrySelectSharedDevice(
-        VkInstanceApi api, in DeviceCandidate candidate, bool requireKeyedMutex, out string reason)
-    {
-        if (candidate.Properties.apiVersion.Value < VulkanApi.VK_API_VERSION_1_1.Value)
+        if (!candidate.LuidValid || candidate.Luid == 0)
         {
-            reason = "API 版本低于 1.1";
-            return false;
-        }
-
-        if (!HasGraphicsQueue(api, candidate.Device))
-        {
-            reason = "缺少图形队列";
+            reason = "缺少有效的 LUID";
             return false;
         }
 
@@ -625,7 +588,7 @@ internal sealed unsafe class VulkanContext : IDisposable
             return false;
         }
 
-        if (requireKeyedMutex && !HasDeviceExtension(api, candidate.Device, KeyedMutexExtensionName))
+        if (!HasDeviceExtension(api, candidate.Device, KeyedMutexExtensionName))
         {
             reason = $"缺少设备扩展 {KeyedMutexExtensionName}";
             return false;
@@ -672,7 +635,7 @@ internal sealed unsafe class VulkanContext : IDisposable
     ///     <para>获取验证层报告的第一条 Error 级消息原文；没有 Error 时为 <see langword="null" />。</para>
     ///     <para>Gets the raw text of the first Error-severity message reported by the validation layer, or <see langword="null" /> when none exists.</para>
     /// </summary>
-    internal string? FirstValidationError => Volatile.Read(ref s_firstValidationError);
+    internal string? FirstValidationError => Volatile.Read(ref _firstValidationError);
 
     /// <summary>
     ///     <para>判断现有逻辑设备及其物理设备能否呈现该表面，从而决定重附着时能否复用设备。</para>
@@ -738,8 +701,7 @@ internal sealed unsafe class VulkanContext : IDisposable
         NativeR16G16UnormTextureSupported = false;
         NativeR16G16UnormLinearFilterSupported = false;
         _deviceUnusable = false;
-        _enableSharedDeviceExtensions = false;
-        _keyedMutexEnabled = false;
+        _enabledDeviceExtensions = [];
     }
 
     /// <summary>
@@ -863,14 +825,18 @@ internal sealed unsafe class VulkanContext : IDisposable
             _instanceApi = null;
         }
 
+        if (_validationHandle.IsAllocated) _validationHandle.Free();
         if (_vulkanInitialized)
         {
-            VulkanApi.vkShutdown();
-            _vulkanInitialized = false;
+            lock (LoaderLock)
+            {
+                if (--s_loaderUsers == 0) VulkanApi.vkShutdown();
+                _vulkanInitialized = false;
+            }
         }
     }
 
-    // 回调来自驱动线程：Warning/Error 原文写入 stderr 便于运行时定位 VUID，同时首条 Error 存入静态字段供诊断读取。
+    // 每个实例独立记录诊断，避免第二个控件初始化时重置第一个控件的计数。
     // 任何异常都必须吞掉，不能让验证回调影响驱动状态。
     [UnmanagedCallersOnly]
     private static uint OnDebugMessage(
@@ -880,18 +846,18 @@ internal sealed unsafe class VulkanContext : IDisposable
         void* userData)
     {
         _ = type;
-        _ = userData;
 
         try
         {
+            if (userData is null || GCHandle.FromIntPtr((nint)userData).Target is not VulkanContext context) return 0;
             bool isError = (severity & VkDebugUtilsMessageSeverityFlagsEXT.Error) != 0;
             if (isError)
             {
-                Interlocked.Increment(ref s_validationErrorCount);
+                Interlocked.Increment(ref context._validationErrorCount);
             }
             else if ((severity & VkDebugUtilsMessageSeverityFlagsEXT.Warning) != 0)
             {
-                Interlocked.Increment(ref s_validationWarningCount);
+                Interlocked.Increment(ref context._validationWarningCount);
             }
             else
             {
@@ -902,10 +868,7 @@ internal sealed unsafe class VulkanContext : IDisposable
             if (message is null) return 0;
 
             // 只保留首条 Error，避免后续消息覆盖最早的根因。
-            if (isError && Volatile.Read(ref s_firstValidationError) is null)
-            {
-                Volatile.Write(ref s_firstValidationError, message);
-            }
+            if (isError) Interlocked.CompareExchange(ref context._firstValidationError, message, null);
 
             Console.Error.WriteLine($"[Vulkan] {message}");
         }
@@ -942,6 +905,7 @@ internal sealed unsafe class VulkanContext : IDisposable
             messageType = VkDebugUtilsMessageTypeFlagsEXT.General | VkDebugUtilsMessageTypeFlagsEXT.Validation |
                           VkDebugUtilsMessageTypeFlagsEXT.Performance,
             pfnUserCallback = &OnDebugMessage,
+            pUserData = (void*)GCHandle.ToIntPtr(_validationHandle),
         };
 
         VkDebugUtilsMessengerEXT messenger = VkDebugUtilsMessengerEXT.Null;
@@ -1010,7 +974,12 @@ internal sealed unsafe class VulkanContext : IDisposable
         Probe16BitTextureCapabilities(api, ordered[0].Device);
     }
 
-    private void CreateDevice(VkInstanceApi api, in DeviceCandidate candidate, QueueSelection selection)
+    /// <summary>
+    ///     <para>按目标所需的扩展和队列创建逻辑设备，记录实际启用的扩展。</para>
+    ///     <para>Creates a logical device with target-specific extensions and queues, recording the enabled extensions.</para>
+    /// </summary>
+    private void CreateDevice(
+        VkInstanceApi api, in DeviceCandidate candidate, QueueSelection selection, string[] extensions)
     {
         float* priorities = stackalloc float[1] { 1.0f };
         VkDeviceQueueCreateInfo* queueInfos = stackalloc VkDeviceQueueCreateInfo[selection.Shared ? 1 : 2];
@@ -1032,7 +1001,8 @@ internal sealed unsafe class VulkanContext : IDisposable
             };
         }
 
-        using VkStringArray deviceExtensions = CreateDeviceExtensionArray();
+        if (HasDeviceExtension(api, candidate.Device, PortabilitySubset)) extensions = [.. extensions, PortabilitySubset];
+        using VkStringArray deviceExtensions = new(extensions);
         VkDeviceCreateInfo createInfo = new()
         {
             queueCreateInfoCount = selection.Shared ? 1u : 2u,
@@ -1044,6 +1014,8 @@ internal sealed unsafe class VulkanContext : IDisposable
         VkDevice device = VkDevice.Null;
         VulkanApi.CheckResult(api.vkCreateDevice(candidate.Device, in createInfo, out device), "创建 Vulkan 逻辑设备失败。");
         _device = device;
+        _enabledDeviceExtensions = extensions;
+        LastError = null;
         _deviceApi = VulkanApi.GetApi(_instance, device);
         _physicalDevice = candidate.Device;
         ApplyDeviceProperties(candidate.Properties);
@@ -1065,16 +1037,6 @@ internal sealed unsafe class VulkanContext : IDisposable
             _deviceApi.vkGetDeviceQueue(_presentQueueFamily, 0, out presentQueue);
             _presentQueue = presentQueue;
         }
-    }
-
-    // 设备扩展清单由初始化模式决定：直出模式要交换链，共享模式要外部内存（可选 Keyed Mutex），两者不混用。
-    private VkStringArray CreateDeviceExtensionArray()
-    {
-        if (!_enableSharedDeviceExtensions) return new VkStringArray(new[] { SwapchainExtensionName });
-
-        return _keyedMutexEnabled
-            ? new VkStringArray(new[] { ExternalMemoryWin32ExtensionName, KeyedMutexExtensionName })
-            : new VkStringArray(new[] { ExternalMemoryWin32ExtensionName });
     }
 
     // 逐个校验候选设备对当前表面的呈现能力；失败原因用于汇总诊断，不抛异常。

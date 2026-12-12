@@ -256,6 +256,18 @@ internal sealed unsafe class VulkanBlueNoiseTexture : IDisposable
     }
 
     /// <summary>
+    ///     <para>仅将明确的格式不支持归为能力缺失，保留其他查询错误的 Vulkan 结果码。</para>
+    ///     <para>Classifies only unsupported formats as missing capabilities and preserves other Vulkan query errors.</para>
+    /// </summary>
+    internal static void CheckFormatResult(VkResult result)
+    {
+        if (result == VkResult.ErrorFormatNotSupported)
+            throw new NotSupportedException($"物理设备不支持蓝噪声纹理格式 {TextureFormat}（Sampled|TransferDst）：{result}。");
+
+        VulkanApi.CheckResult(result, "查询蓝噪声纹理格式能力失败。");
+    }
+
+    /// <summary>
     ///     <para>检查格式支持，创建蓝噪声纹理及其重复寻址采样器。</para>
     ///     <para>Checks format support and creates the blue-noise texture and its repeating sampler.</para>
     /// </summary>
@@ -265,8 +277,7 @@ internal sealed unsafe class VulkanBlueNoiseTexture : IDisposable
         VkResult formatResult = _context.InstanceApi.vkGetPhysicalDeviceImageFormatProperties(
             _context.PhysicalDevice, TextureFormat, VkImageType.Image2D, VkImageTiling.Optimal,
             VkImageUsageFlags.Sampled | VkImageUsageFlags.TransferDst, VkImageCreateFlags.None, out _);
-        if (formatResult != VkResult.Success)
-            throw new NotSupportedException($"物理设备不支持蓝噪声纹理格式 {TextureFormat}（Sampled|TransferDst）：{formatResult}。");
+        CheckFormatResult(formatResult);
 
         _context.InstanceApi.vkGetPhysicalDeviceMemoryProperties(_context.PhysicalDevice, out VkPhysicalDeviceMemoryProperties memoryProperties);
         (_image, _memory, _view) =

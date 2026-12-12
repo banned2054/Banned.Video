@@ -1,4 +1,5 @@
 using Banned.Video.Core.Models;
+using Banned.Video.Core.Services;
 using Banned.Video.Vulkan.Utils;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
@@ -63,6 +64,7 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     private SlotResources[] _slots = Array.Empty<SlotResources>();
     private SharedTextureTargetRequest _request;
     private ulong _targetLuid;
+    private bool _consumerFailed;
     private bool _created;
     private bool _disposed;
 
@@ -302,7 +304,18 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     ///     <para>当前世代槽位被成功归还时为 <see langword="true" />；过期世代或未知令牌为 <see langword="false" />。</para>
     ///     <para><see langword="true" /> when a current-generation slot was returned; <see langword="false" /> for expired or unknown tokens.</para>
     /// </returns>
-    internal bool CompleteFrame(SharedTextureFrameToken token, bool succeeded) => _ring.Complete(token, succeeded);
+    internal bool CompleteFrame(SharedTextureFrameToken token, bool succeeded)
+    {
+        if (!_ring.Complete(token, succeeded)) return false;
+        if (!succeeded) Volatile.Write(ref _consumerFailed, true);
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>当前纹理环是否仍有因消费失败而隔离的槽位。</para>
+    ///     <para>Indicates whether this ring still has a slot quarantined after a consumer failure.</para>
+    /// </summary>
+    internal bool HasConsumerFailure => Volatile.Read(ref _consumerFailed);
 
     /// <summary>
     ///     <para>把已获取但尚未提交给消费者的槽位退回空闲；录制或提交在交付前失败时使用。</para>
@@ -512,6 +525,21 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
         throw new NotSupportedException("未找到可导入共享纹理的设备内存类型。");
     }
 
+    /// <summary>
+    ///     <para>创建任何共享槽位前，按外部图像、二维纹理及帧缓冲的共同上限校验两轴。</para>
+    ///     <para>Checks both axes against the external image, 2D texture and framebuffer limits before creating any shared slot.</para>
+    /// </summary>
+    internal static void ValidateExtent(VkExtent2D extent, VkExtent3D externalLimit, in VkPhysicalDeviceLimits limits)
+    {
+        VkExtent2D limit = VulkanImageOperations.ColorAttachmentLimit(externalLimit, limits);
+        if (extent.width > limit.width || extent.height > limit.height)
+            throw new SharedTextureSizeUnsupportedException($"共享目标 {extent.width}x{extent.height} 超过外部图像或帧缓冲上限 {limit.width}x{limit.height}。");
+    }
+
+    /// <summary>
+    ///     <para>确认所请求的 D3D11 共享图像可按指定格式和尺寸导入。</para>
+    ///     <para>Requires import support for the requested D3D11 shared image format and dimensions.</para>
+    /// </summary>
     private void RequireImportableFormat(VkFormat format)
     {
         VkInstanceApi api = _context.InstanceApi;
@@ -548,6 +576,10 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
             throw new NotSupportedException(
                 $"当前物理设备的 {format} 外部内存特性缺少 Importable（实际为 {features}），不能导入 D3D11 共享纹理。");
         }
+
+        VkPhysicalDeviceProperties device = api.vkGetPhysicalDeviceProperties(physicalDevice);
+        ValidateExtent(new VkExtent2D((uint)_request.PixelWidth, (uint)_request.PixelHeight),
+                       properties.imageFormatProperties.maxExtent, device.limits);
     }
 
     private void RequireSharedDevice(GpuAdapterIdentity compositorAdapter, GpuAdapterIdentity preferredAdapter)

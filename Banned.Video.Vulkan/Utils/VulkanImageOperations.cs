@@ -10,6 +10,14 @@ namespace Banned.Video.Vulkan.Utils;
 internal static class VulkanImageOperations
 {
     /// <summary>
+    ///     <para>取指定格式、二维纹理与帧缓冲共同允许的颜色附件宽高上限。</para>
+    ///     <para>Intersects format, 2D image and framebuffer size limits for a color attachment.</para>
+    /// </summary>
+    internal static VkExtent2D ColorAttachmentLimit(VkExtent3D formatLimit, in VkPhysicalDeviceLimits limits) =>
+        new(Math.Min(formatLimit.width, Math.Min(limits.maxImageDimension2D, limits.maxFramebufferWidth)),
+            Math.Min(formatLimit.height, Math.Min(limits.maxImageDimension2D, limits.maxFramebufferHeight)));
+
+    /// <summary>
     ///     <para>选取允许的类型中首个满足全部内存属性的索引。</para>
     ///     <para>Selects the first allowed memory type matching all required flags.</para>
     /// </summary>

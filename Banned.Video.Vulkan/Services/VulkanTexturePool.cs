@@ -345,17 +345,26 @@ internal sealed unsafe class VulkanTexturePool : IDisposable
             VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled, VkImageCreateFlags.None,
             out VkImageFormatProperties properties);
 
-        if (result != VkResult.Success)
+        if (result == VkResult.ErrorFormatNotSupported)
         {
             throw new NotSupportedException(
                 $"物理设备不支持 RGBA16F 作为 ColorAttachment|Sampled 的 optimal tiling 图像：{result}。");
         }
 
-        if (width > properties.maxExtent.width || height > properties.maxExtent.height)
-        {
-            throw new NotSupportedException(
-                $"中间纹理尺寸 {width}x{height} 超过设备上限 {properties.maxExtent.width}x{properties.maxExtent.height}。");
-        }
+        VulkanApi.CheckResult(result, "查询中间纹理格式能力失败。");
+        VkPhysicalDeviceProperties device = _context.InstanceApi.vkGetPhysicalDeviceProperties(_context.PhysicalDevice);
+        ValidateExtent(width, height, properties.maxExtent, device.limits);
+    }
+
+    /// <summary>
+    ///     <para>中间纹理用作颜色附件，在创建图像前同时检查格式与帧缓冲尺寸。</para>
+    ///     <para>Checks both format and framebuffer limits before creating an intermediate color attachment.</para>
+    /// </summary>
+    internal static void ValidateExtent(uint width, uint height, VkExtent3D formatLimit, in VkPhysicalDeviceLimits limits)
+    {
+        VkExtent2D limit = VulkanImageOperations.ColorAttachmentLimit(formatLimit, limits);
+        if (width > limit.width || height > limit.height)
+            throw new NotSupportedException($"中间纹理尺寸 {width}x{height} 超过设备上限 {limit.width}x{limit.height}。");
     }
 
     private void CreateDomainResources(TextureDomain domain, uint width, uint height)

@@ -499,7 +499,7 @@ public sealed unsafe partial class VulkanRenderEngine
             _context.DestroyDevice();
         }
 
-        if (!_context.HasDevice) _context.InitializeDeviceWithoutSurface(preferredAdapter, requireKeyedMutex: true);
+        if (!_context.HasDevice) _context.InitializeDeviceWithoutSurface(preferredAdapter, shared: true);
     }
 
     private void ThrowIfSharedDetachPending()
