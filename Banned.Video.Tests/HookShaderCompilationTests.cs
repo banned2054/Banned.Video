@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using Banned.Video.Tests.Utils;
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Utils;
 using Banned.Video.Vulkan.Services;
@@ -93,7 +93,7 @@ public sealed class HookShaderCompilationTests
 
             Assert.That(spirv.Length, Is.GreaterThan(0), $"Pass {i} 编译结果为空。");
             Assert.That(BitConverter.ToUInt32(spirv.Span), Is.EqualTo(0x07230203u), $"Pass {i} 不是合法 SPIR-V。");
-            AssertSpirvValid(spirv, $"two_pass_main#pass{i}");
+            SpirvValidation.AssertValid(spirv, $"two_pass_main#pass{i}");
         }
     }
 
@@ -113,7 +113,7 @@ public sealed class HookShaderCompilationTests
         ReadOnlyMemory<byte> spirv = compiler.CompileFragment(glsl, "luma.hook#pass0");
 
         Assert.That(BitConverter.ToUInt32(spirv.Span), Is.EqualTo(0x07230203u));
-        AssertSpirvValid(spirv, "luma#pass0");
+        SpirvValidation.AssertValid(spirv, "luma#pass0");
     }
 
     /// <summary>
@@ -140,86 +140,5 @@ public sealed class HookShaderCompilationTests
             Assert.That(compiler.CompileCount, Is.EqualTo(1), "同一源码重复编译应命中缓存。");
             Assert.That(compiler.CacheHitCount, Is.EqualTo(1));
         });
-    }
-
-    // 把编译产物写入临时文件后交给 spirv-val；工具缺失时跳过校验部分而不让用例失败。
-    private static void AssertSpirvValid(ReadOnlyMemory<byte> spirv, string description)
-    {
-        string? spirvVal = LocateSpirvVal();
-        if (spirvVal is null) Assert.Ignore($"未找到 spirv-val，跳过 {description} 的 SPIR-V 校验（需要 Vulkan SDK）。");
-
-        string temporaryPath = Path.Combine(Path.GetTempPath(), $"banned-video-{Guid.NewGuid():N}.spv");
-        try
-        {
-            File.WriteAllBytes(temporaryPath, spirv.ToArray());
-
-            ProcessStartInfo startInfo = new(spirvVal)
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError  = true,
-                UseShellExecute        = false,
-            };
-            startInfo.ArgumentList.Add("--target-env");
-            startInfo.ArgumentList.Add("vulkan1.1");
-            startInfo.ArgumentList.Add(temporaryPath);
-
-            using Process process = Process.Start(startInfo)!;
-            string standardOutput = process.StandardOutput.ReadToEnd();
-            string standardError  = process.StandardError.ReadToEnd();
-            process.WaitForExit();
-
-            Assert.That(process.ExitCode, Is.Zero,
-                        $"{description} 的 SPIR-V 校验失败：{standardOutput}{standardError}");
-        }
-        finally
-        {
-            try
-            {
-                File.Delete(temporaryPath);
-            }
-            catch (IOException)
-            {
-                // 删除失败不影响校验结论。
-            }
-        }
-    }
-
-    // spirv-val 属 Vulkan SDK：优先环境变量，再回退 Windows 默认安装根目录的最高版本。
-    private static string? LocateSpirvVal()
-    {
-        string fileName = OperatingSystem.IsWindows() ? "spirv-val.exe" : "spirv-val";
-
-        foreach (string variable in new[] { "VULKAN_SDK", "VK_SDK_PATH" })
-        {
-            string? root = Environment.GetEnvironmentVariable(variable);
-            if (string.IsNullOrWhiteSpace(root)) continue;
-
-            string candidate = Path.Combine(root.TrimEnd(Path.DirectorySeparatorChar), "Bin", fileName);
-            if (File.Exists(candidate)) return candidate;
-        }
-
-        if (!OperatingSystem.IsWindows()) return null;
-
-        const string sdkRoot = @"C:\VulkanSDK";
-        if (!Directory.Exists(sdkRoot)) return null;
-
-        string? best = null;
-        Version? bestVersion = null;
-
-        foreach (string directory in Directory.EnumerateDirectories(sdkRoot))
-        {
-            if (!Version.TryParse(Path.GetFileName(directory), out Version? version)) continue;
-
-            string candidate = Path.Combine(directory, "Bin", fileName);
-            if (!File.Exists(candidate)) continue;
-
-            if (bestVersion is null || version.CompareTo(bestVersion) > 0)
-            {
-                best         = candidate;
-                bestVersion  = version;
-            }
-        }
-
-        return best;
     }
 }

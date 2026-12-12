@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using Banned.Video.Tests.Utils;
 using Banned.Video.Vulkan.Services;
 
 namespace Banned.Video.Tests;
@@ -141,85 +141,11 @@ public sealed class ShadercCompilerTests
     [Test]
     public void CompileFragment_ProducesSpirvAcceptedBySpirvVal()
     {
-        string? spirvVal = LocateSpirvVal();
-        if (spirvVal is null) Assert.Ignore("未找到 spirv-val，跳过 SPIR-V 校验用例（需要 Vulkan SDK）。");
+        string spirvVal = SpirvValidation.RequireValidator("validated.frag");
 
         using ShadercCompiler compiler = new();
         ReadOnlyMemory<byte> spirv = compiler.CompileFragment(MinimalFragment, "validated.frag");
 
-        string temporaryPath = Path.Combine(Path.GetTempPath(), $"banned-video-{Guid.NewGuid():N}.spv");
-        try
-        {
-            File.WriteAllBytes(temporaryPath, spirv.ToArray());
-
-            ProcessStartInfo startInfo = new(spirvVal)
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError  = true,
-                UseShellExecute        = false,
-            };
-            startInfo.ArgumentList.Add("--target-env");
-            startInfo.ArgumentList.Add("vulkan1.1");
-            startInfo.ArgumentList.Add(temporaryPath);
-
-            using Process process = Process.Start(startInfo)!;
-            string standardOutput = process.StandardOutput.ReadToEnd();
-            string standardError  = process.StandardError.ReadToEnd();
-            process.WaitForExit();
-
-            Assert.That(process.ExitCode, Is.Zero,
-                        $"spirv-val 校验失败：{standardOutput}{standardError}");
-        }
-        finally
-        {
-            // 不把验证用的临时文件留在仓库或系统临时目录。
-            try
-            {
-                File.Delete(temporaryPath);
-            }
-            catch (IOException)
-            {
-                // 删除失败不影响校验结论。
-            }
-        }
-    }
-
-    // spirv-val 与 shaderc 同属 Vulkan SDK：优先环境变量，再回退 Windows 默认安装根目录的最高版本。
-    private static string? LocateSpirvVal()
-    {
-        string fileName = OperatingSystem.IsWindows() ? "spirv-val.exe" : "spirv-val";
-
-        foreach (string variable in new[] { "VULKAN_SDK", "VK_SDK_PATH" })
-        {
-            string? root = Environment.GetEnvironmentVariable(variable);
-            if (string.IsNullOrWhiteSpace(root)) continue;
-
-            string candidate = Path.Combine(root.TrimEnd(Path.DirectorySeparatorChar), "Bin", fileName);
-            if (File.Exists(candidate)) return candidate;
-        }
-
-        if (!OperatingSystem.IsWindows()) return null;
-
-        const string sdkRoot = @"C:\VulkanSDK";
-        if (!Directory.Exists(sdkRoot)) return null;
-
-        string? best = null;
-        Version? bestVersion = null;
-
-        foreach (string directory in Directory.EnumerateDirectories(sdkRoot))
-        {
-            if (!Version.TryParse(Path.GetFileName(directory), out Version? version)) continue;
-
-            string candidate = Path.Combine(directory, "Bin", fileName);
-            if (!File.Exists(candidate)) continue;
-
-            if (bestVersion is null || version.CompareTo(bestVersion) > 0)
-            {
-                best        = candidate;
-                bestVersion = version;
-            }
-        }
-
-        return best;
+        SpirvValidation.AssertValid(spirv, "validated.frag", spirvVal);
     }
 }
