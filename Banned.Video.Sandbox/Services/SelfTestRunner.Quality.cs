@@ -12,6 +12,9 @@ namespace Banned.Video.Sandbox.Services;
 
 internal sealed partial class SelfTestRunner
 {
+    private CapturedImage? _m4DitherOffCapture;
+    private CapturedImage? _m4DebandOffCapture;
+    private CapturedImage? _m4HdrBandedOffCapture;
     // ===== 画质核心（Deband 与蓝噪声抖动）验收 =====
 
     // SDR 暗场图顶区最左侧精确黑的源列数：Y(x) = round(64 + 876·(32/255)·x/1279) 在 x ≤ 5 时恒为 64，x = 6 起为 65。
@@ -292,6 +295,307 @@ internal sealed partial class SelfTestRunner
             DebandRange      = quality.DebandRange,
             DitherEnabled    = quality.DitherEnabled,
         };
+
+    // ===== 画质验收：抖动对照 =====
+
+    // 关闭抖动的对照截图：守卫通过才截图，并留给开启抖动后的步骤比较。
+    private void VerifyM4DitherOff()
+    {
+        M4SceneGuardResult guard =
+            VerifyM4StateGuard("Dither_DarkGradient_OffVsOn_OffStateGuard", M4SdrDarkScene, M4DitherOffQuality,
+                               expectDebandPass: false, expectToneMapPass: false, requirePresentation: true, requireDarkChartRoi: true);
+        _m4DitherOffCapture = guard.MaySample ? CaptureM4VideoView() : null;
+    }
+
+    // 抖动开启后的同一活状态（Deband 关、抖动开）同时是 Deband 对照的关闭侧：三个守卫行都针对它记录，截图两用。
+    private void VerifyM4DitherOn()
+    {
+        const string ditherResultName = "Dither_DarkGradient_OffVsOn";
+        CapturedImage? saved = TakeCapture(ref _m4DitherOffCapture);
+        M4SceneGuardResult ditherGuard = VerifyM4StateGuard(ditherResultName + "_OnStateGuard", M4SdrDarkScene, M4DebandOffQuality, false, false, true, true);
+        VerifyM4StateGuard("Deband_BandedGradient_OffVsOn_OffStateGuard", M4SdrDarkScene, M4DebandOffQuality, false, false, true, true);
+        VerifyM4StateGuard("Deband_FineTextPreservation_OffStateGuard", M4SdrDarkScene, M4DebandOffQuality, false, false, true, true);
+
+        if (!ditherGuard.MaySample)
+        {
+            _m4DebandOffCapture = null;
+            RecordResult(ditherResultName, false, $"not evaluated: {ditherGuard.SkipReason}");
+            return;
+        }
+
+        CapturedImage onCapture = CaptureM4VideoView();
+        _m4DebandOffCapture = onCapture;
+
+        // 关闭抖动的对照截图由上一步保存；缺失或尺寸不同（窗口在两步之间被改动）时无法比较。
+        if (saved is not { } offCapture ||
+            offCapture.Width != onCapture.Width ||
+            offCapture.Height != onCapture.Height)
+        {
+            RecordResult(ditherResultName, false, "not evaluated: dither-off capture is unavailable or has a different size");
+            return;
+        }
+
+        DarkCaptureGeometry geometry = GetDarkCaptureGeometry(onCapture.Width, onCapture.Height);
+        if (!TryGetDarkTopRoi(geometry, onCapture.Width, out int columnStart, out int columnCount, out int rowStart, out int rowCount))
+        {
+            RecordResult(ditherResultName, false, "not evaluated: top-region ROI is empty");
+            return;
+        }
+
+        float[] topColumns = BuildDarkDecodedColumns(M4SdrDarkScene.Frame, x => SyntheticTestBench.GetDarkGradientTopValue(x, DarkChartWidth, TransferFunction.Srgb));
+        float[] reference  = new float[columnCount];
+        InterpolateDarkColumns(topColumns, geometry, columnStart, columnCount, reference);
+
+        DarkDitherMetrics off = MeasureDarkTopDither(offCapture, reference, columnStart, rowStart, columnCount, rowCount);
+        DarkDitherMetrics on  = MeasureDarkTopDither(onCapture, reference, columnStart, rowStart, columnCount, rowCount);
+        (int offMaxSpread, int offPixelsWithSpread) = MeasureChannelSpread(offCapture, columnStart, rowStart, columnCount, rowCount);
+        (int onMaxSpread, int onPixelsWithSpread)   = MeasureChannelSpread(onCapture, columnStart, rowStart, columnCount, rowCount);
+        int    blackOff            = CountLeadingBlackColumns(offCapture, columnStart, rowStart, rowCount);
+        int    blackOn             = CountLeadingBlackColumns(onCapture, columnStart, rowStart, rowCount);
+        int    exactBlackColumns   = CountExactBlackColumns(geometry, columnStart, CountLeadingZeroColumns(topColumns));
+        double varianceFraction     = (double)on.ColumnsWithVariance / on.ColumnCount;
+        int    pixelCount          = columnCount * rowCount;
+        int    maxPixelsWithSpread = (int)(pixelCount * M4GraySpreadPixelFraction);
+
+        // 挂载 MAIN hook 时，Stage 5 采样的是 hook 输出而不是 Catmull-Rom 直通源；
+        // 插值核的负瓣会在源图边界列留下远小于半个 LSB 的非零值，抖动会把它正确抬到 1 码，
+        // 于是"开启抖动后仍有全零列"不再成立。此时改用"关闭抖动侧仍保有精确黑列"作为黑电平未抬升的证据，
+        // 并要求两态的前导黑列关系不倒置（抖动只能减少全零列，不能把已黑的列点亮）。
+        bool mainHookActive = _window.Engine.IsMainHookActive;
+        bool blackEdgeOk = mainHookActive
+            ? blackOff >= 1 && blackOn <= blackOff
+            : blackOn >= 1 && blackOn >= exactBlackColumns;
+
+        // 关闭抖动：输出是硬阶梯（列内无起伏），列均值相对参考值留有量化误差；误差落在未抖动量化误差的理论量级，证明输入含分数电平。
+        bool offOk = off.MaxColumnStd < M4DitherOffMaxColumnStd &&
+                     off.ColumnRmse >= M4DitherOffColumnRmseMin &&
+                     off.ColumnRmse <= M4DitherOffColumnRmseMax;
+
+        // 开启抖动：多数列出现垂直起伏；列均值与块均值残差显著下降；最左侧精确黑不被抬亮；中性灰通道平衡。
+        // 精确黑：源图最左 6 列为精确黑，其后紧跟 0.29 LSB 的分数电平列。关闭抖动时这些分数电平列被就近舍入为 0，
+        // 因此关闭状态的全零前导列数（含精确黑与舍入后的分数电平列）不小于开启状态（抖动把分数电平列为 1，只剩精确黑的列）；
+        // 开启后仍全零的列必须至少覆盖全部抽头都落在精确黑源列内的那些列，保证最左端没有黑电平抬升。
+        bool onOk = varianceFraction >= M4DitheredColumnFraction &&
+                    on.ColumnRmse < off.ColumnRmse * M4DitherColumnRmseRatio &&
+                    on.PatchRmse < M4DitherPatchRmseMax &&
+                    on.PatchRmse < off.PatchRmse * M4DitherPatchRmseRatio &&
+                    blackEdgeOk &&
+                    blackOff >= blackOn &&
+                    onMaxSpread <= M4GrayMaxChannelSpread &&
+                    onPixelsWithSpread <= maxPixelsWithSpread;
+
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "ditherOff: maxColumnStd={0:F4} (expected < {1}), colRmse={2:F4} (expected {3}..{4}), patchRmse={5:F4}, leadingBlackColumns={6}, maxChannelSpread={7}, pixelsWithSpread={8}; " +
+                          "ditherOn: columnsWithStdOver{9}={10}/{11} ({12:P1}, expected >= {13:P0}), colRmse={14:F4} (ratio {15:F3} expected < {16}), " +
+                          "patchRmse={17:F4} (expected < {18} and ratio < {19}, ratio {20:F3}, patchMeanMaxAbs={21:F4}), leadingBlackColumns={22} (expected {40}), " +
+                          "maxChannelSpread={24} (expected <= {25}), pixelsWithSpread={26}/{27} (expected <= {28}); roi=columns[{29}..{30}) rows[{31}..{32}), " +
+                          "view={33}x{34}, content={37:F2}x{38:F2} at ({35:F2},{36:F2}), scaleX={39:F5}",
+                          off.MaxColumnStd,
+                          M4DitherOffMaxColumnStd,
+                          off.ColumnRmse,
+                          M4DitherOffColumnRmseMin,
+                          M4DitherOffColumnRmseMax,
+                          off.PatchRmse,
+                          blackOff,
+                          offMaxSpread,
+                          offPixelsWithSpread,
+                          M4DitheredColumnStd,
+                          on.ColumnsWithVariance,
+                          on.ColumnCount,
+                          varianceFraction,
+                          M4DitheredColumnFraction,
+                          on.ColumnRmse,
+                          on.ColumnRmse / off.ColumnRmse,
+                          M4DitherColumnRmseRatio,
+                          on.PatchRmse,
+                          M4DitherPatchRmseMax,
+                          M4DitherPatchRmseRatio,
+                          on.PatchRmse / off.PatchRmse,
+                          on.PatchMeanMaxAbs,
+                          blackOn,
+                          exactBlackColumns,
+                          onMaxSpread,
+                          M4GrayMaxChannelSpread,
+                          onPixelsWithSpread,
+                          pixelCount,
+                          maxPixelsWithSpread,
+                          columnStart,
+                          columnStart + columnCount,
+                          rowStart,
+                          rowStart + rowCount,
+                          onCapture.Width,
+                          onCapture.Height,
+                          geometry.ContentX,
+                          geometry.ContentY,
+                          geometry.ContentWidth,
+                          geometry.ContentHeight,
+                          geometry.ScaleX,
+                          mainHookActive
+                              ? $">= 1 on the dither-off side and <= dither-off (main hook active: interpolation lobe leaves sub-LSB values that dither correctly lifts)"
+                              : $">= 1 and >= {exactBlackColumns} exact-black columns");
+
+        RecordResult(ditherResultName, offOk && onOk, detail);
+    }
+
+    // 逐源列参考值中从头起连续为精确 0 的列数（顶区最左侧的精确黑源列）。
+    private static int CountLeadingZeroColumns(ReadOnlySpan<float> columns)
+    {
+        int count = 0;
+        while (count < columns.Length && columns[count] == 0f)
+            count++;
+
+        return count;
+    }
+
+    // ===== 画质验收：HDR 全管线与稳态 =====
+
+    // PQ 暗场图、Deband 关闭的对照截图：守卫通过才截图，并留给开启 Deband 后的步骤比较。
+    private void VerifyM4PqDarkDebandOff()
+    {
+        M4SceneGuardResult guard =
+            VerifyM4StateGuard("M4_HdrPq_DebandBanded_OffVsOn_OffStateGuard", M4PqDarkScene, M4DebandOffQuality,
+                               expectDebandPass: false, expectToneMapPass: true, requirePresentation: true, requireDarkChartRoi: true);
+        _m4HdrBandedOffCapture = guard.MaySample ? CaptureM4VideoView() : null;
+    }
+
+    // PQ 暗场图中区理想斜坡经色调映射后的逐源列参考值（输出端 LSB）：PQ 码值 → 色调映射 → 目标 OETF。
+    private static float[] BuildDarkToneMappedBandedIdealColumns(M4Scene scene, SandboxQualityOptions quality)
+    {
+        HdrToneMapParameters parameters = ColorPipelineMath.ComputeHdrToneMapParameters(scene.Frame, BuildM4RenderOptions(scene, quality));
+        float[] columns = new float[DarkChartWidth];
+        for (int x = 0; x < columns.Length; x++)
+        {
+            float pqCode = SyntheticTestBench.GetDarkBandedIdealValue(x, DarkChartWidth, TransferFunction.Pq);
+            columns[x]   = ColorPipelineMath.TransformHdrToSdr(new Vector3(pqCode), in parameters).X * 255f;
+        }
+
+        return columns;
+    }
+
+    // HDR 全管线中的 Deband：中区阶梯在输出端的相邻列最大跃变，开启 Deband 后必须显著下降。
+    private void VerifyM4PqDarkDebandOn()
+    {
+        const string resultName = "M4_HdrPq_DebandBanded_OffVsOn";
+        CapturedImage? saved = TakeCapture(ref _m4HdrBandedOffCapture);
+        M4SceneGuardResult guard = VerifyM4StateGuard(resultName + "_OnStateGuard", M4PqDarkScene, M4DebandOnQuality, true, true, true, true);
+        if (!guard.MaySample)
+        {
+            RecordResult(resultName, false, $"not evaluated: {guard.SkipReason}");
+            return;
+        }
+
+        if (saved is not { } offCapture)
+        {
+            RecordResult(resultName, false, "not evaluated: hdr deband-off capture is unavailable");
+            return;
+        }
+
+        CapturedImage onCapture = CaptureM4VideoView();
+        if (offCapture.Width != onCapture.Width || offCapture.Height != onCapture.Height)
+        {
+            RecordResult(resultName, false, "not evaluated: captures differ in size");
+            return;
+        }
+
+        DarkCaptureGeometry geometry = GetDarkCaptureGeometry(onCapture.Width, onCapture.Height);
+        if (!TryGetDarkBandedRoi(geometry, onCapture.Width, out int columnStart, out int columnCount, out int rowStart, out int rowCount))
+        {
+            RecordResult(resultName, false, "not evaluated: middle-region ROI is empty");
+            return;
+        }
+
+        // 参考值取理想斜坡经色调映射后的输出：Deband 位于色调映射之前，输出端的跃变是阶梯经色调映射拉伸后的幅度。
+        float[] idealColumns = BuildDarkToneMappedBandedIdealColumns(M4PqDarkScene, M4DebandOnQuality);
+        float[] reference    = new float[columnCount];
+        InterpolateDarkColumns(idealColumns, geometry, columnStart, columnCount, reference);
+
+        DarkBandedMetrics off = MeasureDarkBanded(offCapture, reference, columnStart, rowStart, columnCount, rowCount);
+        DarkBandedMetrics on = MeasureDarkBanded(onCapture, reference, columnStart, rowStart, columnCount, rowCount);
+
+        bool offOk = off.MaxJump >= M4HdrBandedJumpOffMin &&
+                     off.Rmse >= M4HdrBandedRmseOffMin &&
+                     off.Rmse <= M4HdrBandedRmseOffMax;
+        bool onOk = on.MaxJump < off.MaxJump * M4HdrBandedJumpOnRatio &&
+                    on.Rmse < off.Rmse * M4HdrBandedRmseOnRatio &&
+                    on.Rmse <= M4HdrBandedRmseOnMax;
+
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "debandOff: jump={0:F4} LSB (expected >= {1}), rmse={2:F4} LSB (expected {21}..{23}); debandOn({3}/{4}/{5}): jump={6:F4} LSB (ratio {7:F3} expected < {8}), rmse={9:F4} LSB (ratio {10:F3} expected < {22}, abs <= {24}); " +
+                          "peak={11} -> target={12} nits, toneMap={13}, roi=screenColumns[{14}..{15}) rows[{16}..{17}), view={18}x{19}, scaleX={20:F5}",
+                          off.MaxJump,
+                          M4HdrBandedJumpOffMin,
+                          off.Rmse,
+                          M4DebandIterations,
+                          M4DebandThreshold,
+                          M4DebandRange,
+                          on.MaxJump,
+                          on.MaxJump / off.MaxJump,
+                          M4HdrBandedJumpOnRatio,
+                          on.Rmse,
+                          on.Rmse / off.Rmse,
+                          M4PqDarkScene.Hdr.PeakNits,
+                          M4PqDarkScene.Hdr.TargetNits,
+                          M4PqDarkScene.Hdr.ToneMappingEnabled,
+                          columnStart,
+                          columnStart + columnCount,
+                          rowStart,
+                          rowStart + rowCount,
+                          onCapture.Width,
+                          onCapture.Height,
+                          geometry.ScaleX,
+                          M4HdrBandedRmseOffMin,
+                          M4HdrBandedRmseOnRatio,
+                          M4HdrBandedRmseOffMax,
+                          M4HdrBandedRmseOnMax);
+
+        RecordResult(resultName, offOk && onOk, detail);
+    }
+
+    // 全管线精度：Deband、色调映射与抖动全开时，PQ 阶梯图 14 阶灰阶仍与既有 CPU 参考一致。
+    private void VerifyM4PqStepFullPipeline()
+    {
+        const string resultName = "M4_FullPipeline_PqStepAccuracy";
+        M4SceneGuardResult guard = VerifyM4StateGuard(resultName + "_StateGuard", M4PqStepScene, M4DebandOnQuality, true, true, true, false);
+        if (!guard.MaySample)
+        {
+            RecordResult(resultName, false, $"not evaluated: {guard.SkipReason}");
+            return;
+        }
+
+        CapturedImage capture  = CaptureM4VideoView();
+        GrayCode[]    measured  = MeasureHdrStepGrays(capture, SyntheticTestBench.PqStepCount);
+        int[]         reference = ComputePqReferenceCodes(PqStepChartFrame, HdrBaselineOptions);
+        (int maxDiff, int channelSpread) = MeasureGrayAccuracy(measured, reference, 0, measured.Length - 1);
+        bool monotonic              = IsMonotonicRamp(ToMeanCodes(measured), reference);
+        bool topPairDistinguishable = AreTopHighlightStepsDistinguishable(measured, reference);
+
+        bool passed = maxDiff <= HdrGrayTolerance &&
+                      channelSpread <= HdrGrayChannelSpreadTolerance &&
+                      monotonic &&
+                      topPairDistinguishable;
+
+        string detail =
+            string.Format(CultureInfo.InvariantCulture,
+                          "deband=on/{0}/{1}/{2}, dither=on, uploadPath=\"{3}\", maxDiff={4} (tolerance {5}), maxChannelSpread={6} (tolerance {7}), monotonic={8}, topPairDistinguishable={9}, " +
+                          "view={10}x{11}, steps(nits=measured/ref)=[{12}]",
+                          M4DebandIterations,
+                          M4DebandThreshold,
+                          M4DebandRange,
+                          _window.Engine.Diagnostics.ActiveUploadPath,
+                          maxDiff,
+                          HdrGrayTolerance,
+                          channelSpread,
+                          HdrGrayChannelSpreadTolerance,
+                          monotonic,
+                          topPairDistinguishable,
+                          capture.Width,
+                          capture.Height,
+                          FormatStepComparison(SyntheticTestBench.PqStepLuminances, measured, reference));
+
+        RecordResult(resultName, passed, detail);
+    }
 
     // 全管线的验证层与稳态零分配：守卫通过（不要求呈现证据）后按既有判据给出两项结论。
     private void VerifyM4FullPipelineSteadyStateAndValidation(bool statsReset)
