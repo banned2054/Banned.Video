@@ -1,0 +1,50 @@
+Banned.Video uses shared libraries from FFmpeg (https://ffmpeg.org/).
+FFmpeg 9.0.2 is supplied under the GNU LGPL version 3 or later by
+DevEnvy.FFmpeg.Binaries.LGPLv3.Runtime.{win-x64,android-arm64} 9.0.2.1800.
+See FFmpeg-THIRD-PARTY-NOTICES.txt beside each runtime's libraries on
+desktop or in Android assets/Notices for the full LGPLv3 and GPLv3 texts, individual
+component notices, build configuration, patches and source references.
+
+Corresponding source and build materials identified by the supplier
+https://github.com/devenvy/ffmpeg/releases/download/9.0.2.18/ffmpeg-9.0.2-sources.tar.gz
+https://github.com/devenvy/ffmpeg/tree/80f33ee5a69dbd58ef998b9c7adbeadd7759604d
+
+The shared libraries may be replaced with modified ABI-compatible versions.
+Reverse engineering to debug modifications to these libraries is permitted.
+On Windows replace the DLLs together in their original application directory.
+On Android changes to packaged libraries require repackaging and signing.
+
+Local evaluation build. Before distribution, verify the source archive
+against the shipped binaries, provide continued access to the matching
+source and build instructions alongside the binaries, and verify relinking,
+installation information and signing requirements for the target device.
+See https://ffmpeg.org/legal.html, https://spdx.org/licenses/LGPL-3.0-only.html
+(section 4) and https://spdx.org/licenses/GPL-3.0-only.html (section 6).
+
+FFmpeg.AutoGen.Abstractions and FFmpeg.AutoGen.Bindings.DynamicallyLinked 9.0.1.1
+https://github.com/Ruslan-B/FFmpeg.AutoGen/tree/7ec3390be7216bd1f8482b824f90c27cb601cd89
+Copyright (c) 2025 Ruslan Balanukhin (Rationale One)
+
+DevEnvy.FFmpeg.Binaries 9.0.2.1800
+https://github.com/devenvy/ffmpeg-dotnet/tree/69d1db043c194a29881c1d2fbb3ebf905c887e41
+Copyright (c) DevEnvy
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

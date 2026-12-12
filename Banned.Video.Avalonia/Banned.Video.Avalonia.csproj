@@ -11,11 +11,15 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="Avalonia" Version="12.2.1" />
+		<PackageReference Include="Avalonia" Version="[12.2.1,13.0.0)" />
+		<InternalsVisibleTo Include="Banned.Video.Consumer" />
 	</ItemGroup>
 
 	<ItemGroup>
 		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
+		<!-- 入口包传递后端与解码依赖，控件代码仅使用 Core 契约。 -->
+		<ProjectReference Include="..\Banned.Video.FFmpeg\Banned.Video.FFmpeg.csproj" />
+		<ProjectReference Include="..\Banned.Video.Vulkan\Banned.Video.Vulkan.csproj" />
 	</ItemGroup>
 
 </Project>

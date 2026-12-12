@@ -1,0 +1,17 @@
+<Project>
+	<!-- Windows 运行时包已将本平台原生声明放入 native/；Android 只在包根目录附带声明。 -->
+	<ItemGroup Condition="'$(TargetPlatformIdentifier)' == 'android'">
+		<AndroidAsset Include="$(MSBuildThisFileDirectory)../notices/FFmpeg.txt" LogicalName="Notices/FFmpeg.txt" />
+		<AndroidAsset Include="$(MSBuildThisFileDirectory)../notices/android-arm64/THIRD-PARTY-NOTICES.txt"
+		              LogicalName="Notices/FFmpeg-THIRD-PARTY-NOTICES.txt" />
+	</ItemGroup>
+	<ItemGroup Condition="'$(TargetPlatformIdentifier)' != 'android'">
+		<None Include="$(MSBuildThisFileDirectory)../notices/FFmpeg.txt" Link="Notices/FFmpeg.txt"
+		      CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+		<!-- 未指定 RID 时 NuGet 同时复制 Android 和 Windows 原生库，需分别携带对应声明。 -->
+		<None Include="$(MSBuildThisFileDirectory)../notices/android-arm64/THIRD-PARTY-NOTICES.txt"
+		      Condition="'$(RuntimeIdentifier)' == ''"
+		      Link="runtimes/android-arm64/native/FFmpeg-THIRD-PARTY-NOTICES.txt"
+		      CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+	</ItemGroup>
+</Project>

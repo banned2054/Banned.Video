@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="Banned.Video.Consumer" />
+		<InternalsVisibleTo Include="Banned.Video.Tests" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<PackageReference Include="FFmpeg.AutoGen.Abstractions" Version="[9.0.1.1]" />
+		<PackageReference Include="FFmpeg.AutoGen.Bindings.DynamicallyLinked" Version="[9.0.1.1]" />
+		<PackageReference Include="DevEnvy.FFmpeg.Binaries" Version="[9.0.2.1800]" />
+		<PackageReference Include="DevEnvy.FFmpeg.Binaries.LGPLv3.Runtime.win-x64" Version="[9.0.2.1800]" />
+		<PackageReference Include="DevEnvy.FFmpeg.Binaries.LGPLv3.Runtime.android-arm64" Version="[9.0.2.1800]" GeneratePathProperty="true" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<None Update="Notices/FFmpeg.txt" Pack="true" PackagePath="notices/FFmpeg.txt" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="$(PkgDevEnvy_FFmpeg_Binaries_LGPLv3_Runtime_android-arm64)/THIRD-PARTY-NOTICES.txt"
+		      Pack="true" PackagePath="notices/android-arm64/THIRD-PARTY-NOTICES.txt" />
+		<None Update="buildTransitive/Banned.Video.FFmpeg.targets" Pack="true" PackagePath="buildTransitive/Banned.Video.FFmpeg.targets" />
+	</ItemGroup>
+
+</Project>
