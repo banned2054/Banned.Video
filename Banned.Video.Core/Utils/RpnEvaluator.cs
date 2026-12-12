@@ -116,7 +116,9 @@ public static partial class RpnEvaluator
             RpnToken token = ParseToken(text);
 
             tokens.Add(token);
-            depth = ValidateStackEffect(token, depth, text);
+            depth = token.Kind == RpnTokenKind.Operator
+                ? ValidateStackEffect(token.Operator, depth, text).NextDepth
+                : CheckedDepth(depth + 1, text);
         }
 
         if (depth != 1)
@@ -295,29 +297,31 @@ public static partial class RpnEvaluator
         text.Equals("pos", StringComparison.OrdinalIgnoreCase) ||
         text.Equals("time", StringComparison.OrdinalIgnoreCase);
 
-    private static int ValidateStackEffect(RpnToken token, int depth, ReadOnlySpan<char> text)
+    /// <summary>
+    ///     <para>编译与求值共用的操作数和容量检查，编译错误保留原始记号。</para>
+    ///     <para>Checks operands and capacity for both compilation and evaluation, retaining the original token in compile errors.</para>
+    /// </summary>
+    private static (int Required, int NextDepth) ValidateStackEffect(RpnOperator op, int depth, ReadOnlySpan<char> text = default)
     {
-        if (token.Kind != RpnTokenKind.Operator) return CheckedDepth(depth + 1, text);
-
-        (int required, int net) = StackEffect(token.Operator);
+        (int required, int net) = StackEffect(op);
         if (depth < required)
         {
-            throw new FormatException(
-                $"逆波兰表达式运算符 \"{text.ToString()}\" 需要 {required} 个操作数，当前栈深度仅为 {depth}。");
+            string name = text.IsEmpty ? op.ToString() : $"\"{text.ToString()}\"";
+            throw new FormatException($"逆波兰表达式运算符 {name} 需要 {required} 个操作数，当前栈深度仅为 {depth}。");
         }
 
-        return CheckedDepth(depth + net, text);
+        return (required, CheckedDepth(depth + net, text));
     }
 
-    private static int CheckedDepth(int depth, ReadOnlySpan<char> text)
+    /// <summary>
+    ///     <para>在入栈前检查栈容量。</para>
+    ///     <para>Checks stack capacity before a push.</para>
+    /// </summary>
+    private static int CheckedDepth(int depth, ReadOnlySpan<char> text = default)
     {
-        if (depth > MaxStackDepth)
-        {
-            throw new FormatException(
-                $"逆波兰表达式 \"{text.ToString()}\" 附近的栈深度超过上限 {MaxStackDepth}。");
-        }
-
-        return depth;
+        if (depth <= MaxStackDepth) return depth;
+        if (text.IsEmpty) throw new FormatException($"逆波兰表达式求值栈深度超过上限 {MaxStackDepth}。");
+        throw new FormatException($"逆波兰表达式 \"{text.ToString()}\" 附近的栈深度超过上限 {MaxStackDepth}。");
     }
 
     private static (int Required, int Net) StackEffect(RpnOperator op) => op switch
@@ -352,164 +356,96 @@ public static partial class RpnEvaluator
         return isHeight ? height : width;
     }
 
+    /// <summary>
+    ///     <para>检查容量后压入数字或变量值。</para>
+    ///     <para>Pushes a number or variable value after checking capacity.</para>
+    /// </summary>
     private static void Push(Span<double> stack, ref int depth, double value)
     {
-        if (depth >= MaxStackDepth) throw new FormatException($"逆波兰表达式求值栈深度超过上限 {MaxStackDepth}。");
-
-        stack[depth++] = value;
+        depth = CheckedDepth(depth + 1);
+        stack[depth - 1] = value;
     }
 
+    /// <summary>
+    ///     <para>按元数访问栈顶操作数，普通运算的结果覆盖第一个操作数。</para>
+    ///     <para>Reads the top operands by arity and stores ordinary operation results in the first operand slot.</para>
+    /// </summary>
     private static void ApplyOperator(RpnOperator op, Span<double> stack, ref int depth)
     {
+        (int required, int nextDepth) = ValidateStackEffect(op, depth);
+        int first = depth - required;
+        depth = nextDepth;
+
         switch (op)
         {
             case RpnOperator.Duplicate:
-                RequireOperands(depth, 1, op);
-                Push(stack, ref depth, stack[depth - 1]);
+                stack[first + 1] = stack[first];
                 return;
-
             case RpnOperator.Exchange:
-            {
-                RequireOperands(depth, 2, op);
-                (stack[depth - 1], stack[depth - 2]) = (stack[depth - 2], stack[depth - 1]);
+                (stack[first], stack[first + 1]) = (stack[first + 1], stack[first]);
                 return;
-            }
-
             case RpnOperator.Pop:
-                RequireOperands(depth, 1, op);
-                depth--;
-                return;
-
-            case RpnOperator.Sqrt:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Sqrt(stack[depth - 1]);
-                return;
-
-            case RpnOperator.Exp:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Exp(stack[depth - 1]);
-                return;
-
-            case RpnOperator.Log:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Log(stack[depth - 1]);
-                return;
-
-            case RpnOperator.Abs:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Abs(stack[depth - 1]);
-                return;
-
-            case RpnOperator.Floor:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Floor(stack[depth - 1]);
-                return;
-
-            case RpnOperator.Ceil:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Ceiling(stack[depth - 1]);
-                return;
-
-            case RpnOperator.Round:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Round(stack[depth - 1], MidpointRounding.ToEven);
-                return;
-
-            case RpnOperator.Sin:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Sin(stack[depth - 1]);
-                return;
-
-            case RpnOperator.Cos:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Cos(stack[depth - 1]);
-                return;
-
-            case RpnOperator.Tan:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = Math.Tan(stack[depth - 1]);
-                return;
-
-            case RpnOperator.Not:
-                RequireOperands(depth, 1, op);
-                stack[depth - 1] = IsTrue(stack[depth - 1]) ? 0.0 : 1.0;
-                return;
-            case RpnOperator.Clamp:
-            {
-                RequireOperands(depth, 3, op);
-                double maxValue = stack[depth - 1];
-                double minValue = stack[depth - 2];
-                double value    = stack[depth - 3];
-
-                // GLSL clamp 语义为 min(max(x, minVal), maxVal)，参数顺序相反时也不抛异常。
-                depth -= 2;
-                stack[depth - 1] = Math.Min(Math.Max(value, minValue), maxValue);
-                return;
-            }
-
-            case RpnOperator.Mix:
-            {
-                RequireOperands(depth, 3, op);
-                double ratio = stack[depth - 1];
-                double upper = stack[depth - 2];
-                double lower = stack[depth - 3];
-
-                depth -= 2;
-                stack[depth - 1] = lower * (1.0 - ratio) + upper * ratio;
-                return;
-            }
-
-            case RpnOperator.SmoothStep:
-            {
-                RequireOperands(depth, 3, op);
-                double value = stack[depth - 1];
-                double edge1 = stack[depth - 2];
-                double edge0 = stack[depth - 3];
-
-                depth -= 2;
-                stack[depth - 1] = SmoothStepValue(edge0, edge1, value);
-                return;
-            }
-
-            case RpnOperator.Step:
-                RequireOperands(depth, 2, op);
-                depth--;
-                stack[depth - 1] = stack[depth] < stack[depth - 1] ? 0.0 : 1.0;
                 return;
         }
 
-        // 其余均为二元运算：弹出两个操作数，把结果写回较低的那个槽位。
-        RequireOperands(depth, 2, op);
-        depth--;
-        double right = stack[depth];
-
-        stack[depth - 1] = op switch
+        double a = stack[first];
+        if (required == 1)
         {
-            RpnOperator.Add            => stack[depth - 1] + right,
-            RpnOperator.Subtract       => stack[depth - 1] - right,
-            RpnOperator.Multiply       => stack[depth - 1] * right,
-            RpnOperator.Divide         => stack[depth - 1] / right,
-            RpnOperator.Modulo         => stack[depth - 1] % right,
-            RpnOperator.Pow            => Math.Pow(stack[depth - 1], right),
-            RpnOperator.Min            => Math.Min(stack[depth - 1], right),
-            RpnOperator.Max            => Math.Max(stack[depth - 1], right),
-            RpnOperator.Greater        => stack[depth - 1] > right ? 1.0 : 0.0,
-            RpnOperator.Less           => stack[depth - 1] < right ? 1.0 : 0.0,
-            RpnOperator.GreaterOrEqual => stack[depth - 1] >= right ? 1.0 : 0.0,
-            RpnOperator.LessOrEqual    => stack[depth - 1] <= right ? 1.0 : 0.0,
-            RpnOperator.Equal          => stack[depth - 1] == right ? 1.0 : 0.0,
-            RpnOperator.NotEqual       => stack[depth - 1] != right ? 1.0 : 0.0,
-            RpnOperator.And            => IsTrue(stack[depth - 1]) && IsTrue(right) ? 1.0 : 0.0,
-            RpnOperator.Or             => IsTrue(stack[depth - 1]) || IsTrue(right) ? 1.0 : 0.0,
-            RpnOperator.Xor            => IsTrue(stack[depth - 1]) != IsTrue(right) ? 1.0 : 0.0,
+            stack[first] = op switch
+            {
+                RpnOperator.Sqrt  => Math.Sqrt(a),
+                RpnOperator.Exp   => Math.Exp(a),
+                RpnOperator.Log   => Math.Log(a),
+                RpnOperator.Abs   => Math.Abs(a),
+                RpnOperator.Floor => Math.Floor(a),
+                RpnOperator.Ceil  => Math.Ceiling(a),
+                RpnOperator.Round => Math.Round(a, MidpointRounding.ToEven),
+                RpnOperator.Sin   => Math.Sin(a),
+                RpnOperator.Cos   => Math.Cos(a),
+                RpnOperator.Tan   => Math.Tan(a),
+                RpnOperator.Not   => IsTrue(a) ? 0.0 : 1.0,
+                _                 => throw new FormatException($"逆波兰表达式运算符 {op} 未实现。"),
+            };
+            return;
+        }
+
+        double b = stack[first + 1];
+        if (required == 3)
+        {
+            double c = stack[first + 2];
+            stack[first] = op switch
+            {
+                // GLSL clamp 在上下界反向时也不抛异常。
+                RpnOperator.Clamp      => Math.Min(Math.Max(a, b), c),
+                RpnOperator.Mix        => a * (1.0 - c) + b * c,
+                RpnOperator.SmoothStep => SmoothStepValue(a, b, c),
+                _                      => throw new FormatException($"逆波兰表达式运算符 {op} 未实现。"),
+            };
+            return;
+        }
+
+        stack[first] = op switch
+        {
+            RpnOperator.Add            => a + b,
+            RpnOperator.Subtract       => a - b,
+            RpnOperator.Multiply       => a * b,
+            RpnOperator.Divide         => a / b,
+            RpnOperator.Modulo         => a % b,
+            RpnOperator.Pow            => Math.Pow(a, b),
+            RpnOperator.Min            => Math.Min(a, b),
+            RpnOperator.Max            => Math.Max(a, b),
+            RpnOperator.Step           => b < a ? 0.0 : 1.0,
+            RpnOperator.Greater        => a > b ? 1.0 : 0.0,
+            RpnOperator.Less           => a < b ? 1.0 : 0.0,
+            RpnOperator.GreaterOrEqual => a >= b ? 1.0 : 0.0,
+            RpnOperator.LessOrEqual    => a <= b ? 1.0 : 0.0,
+            RpnOperator.Equal          => a == b ? 1.0 : 0.0,
+            RpnOperator.NotEqual       => a != b ? 1.0 : 0.0,
+            RpnOperator.And            => IsTrue(a) && IsTrue(b) ? 1.0 : 0.0,
+            RpnOperator.Or             => IsTrue(a) || IsTrue(b) ? 1.0 : 0.0,
+            RpnOperator.Xor            => IsTrue(a) != IsTrue(b) ? 1.0 : 0.0,
             _                          => throw new FormatException($"逆波兰表达式运算符 {op} 未实现。"),
         };
-    }
-
-    private static void RequireOperands(int depth, int required, RpnOperator op)
-    {
-        if (depth < required)
-            throw new FormatException($"逆波兰表达式运算符 {op} 需要 {required} 个操作数，当前栈深度仅为 {depth}。");
     }
 
     private static double SmoothStepValue(double edge0, double edge1, double value)

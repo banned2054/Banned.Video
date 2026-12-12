@@ -88,21 +88,26 @@ public sealed class RpnEvaluatorTests
     }
 
     /// <summary>
-    ///     <para>验证三元函数 <c>clamp</c>、<c>mix</c>、<c>step</c>、<c>smoothstep</c> 按 GLSL 参数顺序求值。</para>
-    ///     <para>Verifies the ternary functions <c>clamp</c>, <c>mix</c>, <c>step</c>, and <c>smoothstep</c> evaluate in GLSL argument order.</para>
+    ///     <para>验证 <c>clamp</c>、<c>mix</c>、<c>step</c>、<c>smoothstep</c> 按 GLSL 参数顺序求值。</para>
+    ///     <para>Verifies that <c>clamp</c>, <c>mix</c>, <c>step</c>, and <c>smoothstep</c> evaluate in GLSL argument order.</para>
     /// </summary>
     /// <param name="expression"><para>待求值表达式。</para><para>Expression to evaluate.</para></param>
     /// <param name="expected"><para>期望结果。</para><para>Expected result.</para></param>
     [TestCase("5 0 3 clamp", 3.0)]
     [TestCase("-2 0 3 clamp", 0.0)]
     [TestCase("1 0 3 clamp", 1.0)]
+    [TestCase("2 3 1 clamp", 1.0)]
     [TestCase("10 20 0.25 mix", 12.5)]
     [TestCase("3 5 step", 1.0)]
     [TestCase("7 5 step", 0.0)]
     [TestCase("0 1 0.5 smoothstep", 0.5)]
     [TestCase("0 1 2 smoothstep", 1.0)]
+    [TestCase("3 3 3 smoothstep", 1.0)]
+    [TestCase("3 3 2 smoothstep", 0.0)]
+    [TestCase("100 4 sqrt 10 0.25 mix -", 96.0)]
     public void GlslFunctions_ReturnExpectedValue(string expression, double expected) =>
         Assert.That(Evaluate(expression), Is.EqualTo(expected).Within(1e-9), expression);
+
     /// <summary>
     ///     <para>验证比较运算：真为 <c>1</c>、假为 <c>0</c>，且 <c>=</c> 与 <c>==</c> 等价。</para>
     ///     <para>Verifies comparisons yield <c>1</c> for true and <c>0</c> for false, with <c>=</c> equivalent to <c>==</c>.</para>
@@ -287,13 +292,53 @@ public sealed class RpnEvaluatorTests
     }
 
     /// <summary>
+    ///     <para>手工记号绕过编译时，求值器仍须在读取操作数前拒绝栈下溢。</para>
+    ///     <para>Evaluation must reject stack underflow before reading operands even when tokens bypass compilation.</para>
+    /// </summary>
+    [TestCase(RpnOperator.Sqrt, 0)]
+    [TestCase(RpnOperator.Step, 1)]
+    [TestCase(RpnOperator.Mix, 2)]
+    [TestCase(RpnOperator.Duplicate, 0)]
+    [TestCase(RpnOperator.Exchange, 1)]
+    [TestCase(RpnOperator.Pop, 0)]
+    public void Evaluate_RejectsMissingOperands(RpnOperator op, int depth)
+    {
+        RpnToken[] tokens = new RpnToken[depth + 1];
+        Array.Fill(tokens, RpnToken.CreateNumber(1));
+        tokens[^1] = RpnToken.CreateOperator(op);
+
+        FormatException error = Assert.Throws<FormatException>(() => RpnEvaluator.Evaluate(tokens, default))!;
+        Assert.That(error.Message, Does.Contain(op.ToString()));
+    }
+
+    /// <summary>
+    ///     <para>验证满栈时可原位计算，但手工追加的数字或复制操作必须被拒绝。</para>
+    ///     <para>A full stack allows in-place evaluation but must reject a manually appended number or duplicate.</para>
+    /// </summary>
+    [Test]
+    public void Evaluate_EnforcesStackCapacityForManualTokens()
+    {
+        int limit = RpnEvaluator.MaxStackDepth;
+        RpnToken[] tokens = new RpnToken[limit * 2 + 1];
+        Array.Fill(tokens, RpnToken.CreateNumber(4), 0, limit);
+        tokens[limit] = RpnToken.CreateOperator(RpnOperator.Sqrt);
+        Array.Fill(tokens, RpnToken.CreateOperator(RpnOperator.Add), limit + 1, limit);
+        Assert.That(RpnEvaluator.Evaluate(tokens.AsSpan(0, limit * 2), default), Is.EqualTo((limit - 1) * 4 + 2));
+
+        tokens[limit] = RpnToken.CreateOperator(RpnOperator.Duplicate);
+        Assert.Throws<FormatException>(() => RpnEvaluator.Evaluate(tokens, default));
+        tokens[limit] = RpnToken.CreateNumber(1);
+        Assert.Throws<FormatException>(() => RpnEvaluator.Evaluate(tokens, default));
+    }
+
+    /// <summary>
     ///     <para>验证求值热路径在 1000 次调用中零托管堆分配。</para>
     ///     <para>Verifies the evaluation hot path allocates zero managed heap bytes across 1000 calls.</para>
     /// </summary>
     [Test]
     public void Evaluate_PerformsNoManagedHeapAllocation()
     {
-        RpnToken[] tokens = RpnEvaluator.Compile("HOOKED.w 2 * OUTPUT.h + NATIVE.w min 3 /");
+        RpnToken[] tokens = RpnEvaluator.Compile("HOOKED.w 2 * OUTPUT.h + NATIVE.w min 3 / 4 sqrt dup 10 0.25 mix exch pop *");
         HookEvaluationContext context = CreateContext();
 
         // 预热以排除首次调用的 JIT 与静态初始化开销。
