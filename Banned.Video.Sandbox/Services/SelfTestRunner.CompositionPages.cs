@@ -23,6 +23,471 @@ internal sealed partial class SelfTestRunner
     private static readonly TimeSpan CompositionTimeout = TimeSpan.FromSeconds(15);
 
     /// <summary>
+    ///     <para>在同一窗口内比较默认路径和禁用共享的兼容路径。</para>
+    ///     <para>Compares default and forced compatibility paths in a single window.</para>
+    /// </summary>
+    private async Task VerifyCompositionPagesAsync()
+    {
+        SetWindowSizeSafe(1200, 680);
+        var host = new Grid();
+        _window.Content = host;
+        var scene = new CompositionScene
+        {
+            Width = 640, Height = 360,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top
+        };
+        var peer = new CompositionScene
+        {
+            Width = 480, Height = 270,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top
+        };
+        var engine = new VulkanRenderEngine();
+        var second = new VulkanRenderEngine();
+        try
+        {
+            engine.Initialize();
+            second.Initialize();
+            if (OperatingSystem.IsWindows()) await VerifyRejectedFirstFrameResizeAsync(host);
+            bool expectShared = Program.SelfTestBackend is null or Win32RenderingMode.AngleEgl;
+            if (expectShared)
+                await VerifyFallbackInvalidationAsync(host, peer);
+            else
+                RecordSkip("M7_AutomaticFallbackRecovery", $"No GPU sharing on {Program.SelfTestBackend}.");
+
+            scene.Advance(engine);
+            peer.Advance(second);
+            scene.Player.Engine = engine;
+            peer.Player.Engine = second;
+            host.Children.Add(scene);
+            host.Children.Add(peer);
+            await WaitForFramesAsync(scene.Player);
+            await WaitForFramesAsync(peer.Player);
+            var screen = GetSelfTestScreen();
+            var actual = scene.Player.PresentationDiagnostics;
+            bool correctPath = expectShared ? actual.Path == VideoPresentationPath.GpuShared :
+                               actual.Path == VideoPresentationPath.CpuReadback && !string.IsNullOrEmpty(actual.FallbackReason);
+            RecordResult("M7_DefaultComposition", correctPath && !_window.ShowActivated && !_window.IsActive,
+                         $"host={Program.SelfTestBackend?.ToString() ?? "default"}, screen={screen.Bounds}, scale={screen.Scaling}, " +
+                         $"active={_window.IsActive}, showActivated={_window.ShowActivated}, {actual}");
+
+            await VerifyPathAsync("Default", scene, engine);
+            if (actual.Path == VideoPresentationPath.GpuShared)
+            {
+                await VerifySlotExhaustionAsync(scene.Player);
+                await VerifyFrameRecoveryAsync(scene, engine, VideoPresentationPath.GpuShared);
+                await VerifyRejectedFrameHandoffAsync("Shared", scene, engine);
+            }
+            else
+            {
+                RecordSkip("M7_SharedSlotExhaustion", $"No shared slots on {actual.Path}.");
+                RecordSkip("M7_SharedFrameRecovery", $"No shared slots on {actual.Path}.");
+            }
+
+            await VerifyLifecycleAsync(host, scene, peer, engine, second, "Default");
+            long generation = scene.Player.PresentationDiagnostics.Generation;
+            scene.Player.ForceCompatibility = true;
+            await WaitForFramesAsync(scene.Player, generation);
+            var fallback = scene.Player.PresentationDiagnostics;
+            RecordResult("M7_DisabledSharing", fallback.Path == VideoPresentationPath.CpuReadback &&
+                         !string.IsNullOrEmpty(fallback.FallbackReason) && !engine.IsSharedTargetAttached, fallback.ToString());
+            await VerifyPathAsync("Compatibility", scene, engine);
+            await VerifyFrameRecoveryAsync(scene, engine, VideoPresentationPath.CpuReadback);
+            await VerifyRejectedFrameHandoffAsync("Readback", scene, engine);
+            await VerifySlowReadbackResizeAsync(scene, engine);
+            await VerifyLifecycleAsync(host, scene, peer, engine, second, "Compatibility");
+
+            var baseline = scene.Player.PresentationDiagnostics;
+            scene.Player.ForceCompatibility = false;
+            await WaitForFramesAsync(scene.Player, baseline.Generation);
+            await VerifyPictureAsync(scene);
+            var restored = scene.Player.PresentationDiagnostics;
+            long delivered = restored.FramesDelivered - baseline.FramesDelivered;
+            long bytes = restored.ReadbackBytes - baseline.ReadbackBytes;
+            bool shared = restored.Path == VideoPresentationPath.GpuShared;
+            bool resumed = restored.Generation == baseline.Generation + 1 &&
+                           restored.Path == actual.Path &&
+                           delivered >= 3 &&
+                           bytes == (shared ? 0 : delivered * restored.PixelWidth * restored.PixelHeight * 4) &&
+                           scene.TryClick();
+            string evidence = $"delivered={delivered}, readbackDelta={bytes} B, {restored}";
+            RecordResult("M7_DefaultPathRestored", resumed, evidence);
+            if (actual.Path == VideoPresentationPath.GpuShared)
+                RecordResult("M7_SharingRestored", resumed && shared && engine.IsSharedTargetAttached, evidence);
+            else
+                RecordSkip("M7_SharingRestored", $"Initial path was {actual.Path}: {actual.FallbackReason}");
+        }
+        finally
+        {
+            // 两个控件可能刚交换引擎。任一排空未确认时，两个引擎都不能提前销毁。
+            await Task.WhenAll(scene.Player.BeginShutdownDrain(), peer.Player.BeginShutdownDrain()).WaitAsync(CompositionTimeout);
+            bool released = IsDrained(scene.Player, engine) && IsDrained(peer.Player, second);
+            string readbackTargets = $"{engine.IsReadbackTargetAttached}/{second.IsReadbackTargetAttached}";
+            if (released)
+            {
+                engine.Dispose();
+                second.Dispose();
+            }
+            var a = engine.Diagnostics;
+            var b = second.Diagnostics;
+            bool clean = a.ValidationErrorCount + b.ValidationErrorCount == 0 &&
+                         a.ValidationWarningCount + b.ValidationWarningCount == 0;
+#if DEBUG
+            clean &= a.ValidationEnabled && b.ValidationEnabled;
+#endif
+            var handles = D3D11TextureSharing.HandleCounts;
+            bool balanced = handles.Created == handles.Closed && handles.Failed == 0;
+            RecordResult("M7_DrainAndValidation", released && clean && balanced,
+                         $"drained={released}, readbackBeforeDispose={readbackTargets}, " +
+                         $"sharedNT(created/closed/failed)={handles.Created}/{handles.Closed}/{handles.Failed}, " +
+                         $"validationEnabled={a.ValidationEnabled}/{b.ValidationEnabled}, " +
+                         $"errors={a.ValidationErrorCount}/{b.ValidationErrorCount}, warnings={a.ValidationWarningCount}/{b.ValidationWarningCount}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>仅首次探测报告共享能力不足，验证自动回读后无需重挂即可重新协商共享。</para>
+    ///     <para>Rejects the first sharing probe and verifies renegotiation after automatic readback without reattaching the view.</para>
+    /// </summary>
+    private async Task VerifyFallbackInvalidationAsync(Grid host, CompositionScene scene)
+    {
+        int probes = 0;
+        var engine = new VulkanRenderEngine(() => ++probes > 1);
+        var player = scene.Player;
+        try
+        {
+            engine.Initialize();
+            scene.Advance(engine);
+            player.Engine = engine;
+            host.Children.Add(scene);
+            await WaitForFramesAsync(player);
+            await VerifyPictureAsync(scene);
+            var fallback = player.PresentationDiagnostics;
+            if (probes != 1 ||
+                fallback.Path != VideoPresentationPath.CpuReadback ||
+                string.IsNullOrEmpty(fallback.FallbackReason) ||
+                fallback.ReadbackBytes == 0 ||
+                !engine.IsReadbackTargetAttached)
+                throw new InvalidOperationException($"Expected automatic readback: probes={probes}, {fallback}");
+
+            player.SimulateContextLoss();
+            player.RenderSingleFrame();
+            string? reason = player.LastPresentationError;
+            await WaitForFramesAsync(player, fallback.Generation);
+            await VerifyPictureAsync(scene);
+            var restored = player.PresentationDiagnostics;
+            bool passed = probes == 2 &&
+                          !string.IsNullOrEmpty(reason) &&
+                          restored.Generation == fallback.Generation + 1 &&
+                          restored.Path == VideoPresentationPath.GpuShared &&
+                          restored.FallbackReason is null &&
+                          restored.ReadbackBytes == fallback.ReadbackBytes &&
+                          engine.IsSharedTargetAttached &&
+                          !engine.IsReadbackTargetAttached &&
+                          scene.TryClick();
+            RecordResult("M7_AutomaticFallbackRecovery", passed,
+                         $"probes={probes}, reason={reason}, path={fallback.Path}→{restored.Path}, " +
+                         $"generation={fallback.Generation}→{restored.Generation}, readback={fallback.ReadbackBytes}→{restored.ReadbackBytes} B");
+        }
+        finally
+        {
+            await player.DetachEngineAsync().WaitAsync(CompositionTimeout);
+            host.Children.Remove(scene);
+            if (!IsDrained(player, engine)) throw new InvalidOperationException("Fallback recovery failed to drain.");
+            engine.Dispose();
+            var diagnostics = engine.Diagnostics;
+            if (diagnostics.ValidationErrorCount != 0 || diagnostics.ValidationWarningCount != 0)
+                throw new InvalidOperationException($"Automatic fallback validation failure: {diagnostics}");
+        }
+    }
+
+    /// <summary>
+    ///     <para>验证像素帧号、输入、裁剪、透明度、模拟上下文丢失和稳态成本。</para>
+    ///     <para>Checks pixel frame numbers, input, clipping, opacity, simulated context loss and steady costs.</para>
+    /// </summary>
+    private async Task VerifyPathAsync(string name, CompositionScene scene, VulkanRenderEngine engine)
+    {
+        var player = scene.Player;
+        var initial = player.PresentationDiagnostics;
+        await VerifyPictureAsync(scene);
+        bool hit = scene.TryClick();
+        scene.Advance(engine);
+        await VerifyPictureAsync(scene);
+        RecordResult($"M7_{name}_ColorsAndInput", hit,
+                     $"path={initial.Path}, frame={scene.FrameNumber}, clicks={scene.ClickCount}, four patches and frame bits matched");
+
+        PixelRect bar = Region(scene.Toolbar);
+        scene.Toolbar.IsVisible = false;
+        await WaitForFramesAsync(player);
+        var off = Capture(bar);
+        scene.Toolbar.IsVisible = true;
+        await WaitForFramesAsync(player);
+        if (Region(scene.Toolbar) != bar) throw new InvalidOperationException("Toolbar moved between captures.");
+        var blend = MeasureAlphaBlend(Capture(bar), off, new StringBuilder());
+        RecordResult($"M7_{name}_Alpha", blend.Sampled >= 64 && blend.ViolatingRatio <= M6AlphaBlendViolationRatio,
+                     $"alpha=0xB3, {blend}");
+
+        var badge = Capture(Region(scene.Badge));
+        int inset = (int)Math.Round(M6CornerInsetPixels * _window.RenderScaling);
+        var center = Sample5x5AverageRgb(badge, badge.Width / 2, badge.Height / 2);
+        double delta = double.MaxValue;
+        int clipped = 0;
+        foreach (int x in new[] { inset, badge.Width - 1 - inset })
+            foreach (int y in new[] { inset, badge.Height - 1 - inset })
+                clipped += MeasureCornerDelta(badge, x, y, center, ref delta);
+        double spread = MeasureRegionChannelSpread(badge, badge.Width / 2, badge.Height / 2, badge.Height / 12,
+                                                   M6ClipFillSpreadTolerance, out _);
+        RecordResult($"M7_{name}_RoundedClip", clipped == 4 && spread <= M6ClipFillSpreadTolerance,
+                     $"clipped={clipped}/4, minDelta={delta:F2}, spread={spread:F2}");
+
+        await VerifyContextRecoveryAsync(name, scene, engine);
+
+        await WaitUntilAsync(player, () => player.SteadyStateFrames > 0, "warmup");
+        var before = player.PresentationDiagnostics;
+        var transfers = engine.TransferCounts;
+        int start = player.SteadyStateFrames;
+        long uiBytes = GC.GetAllocatedBytesForCurrentThread();
+        long timestamp = Stopwatch.GetTimestamp();
+        while (player.PresentationDiagnostics.FramesDelivered - before.FramesDelivered < SteadyStateTargetFrames ||
+               player.SteadyStateFrames - start < SteadyStateTargetFrames)
+        {
+            if (Stopwatch.GetElapsedTime(timestamp) > CompositionTimeout)
+                throw new TimeoutException($"Steady delivery stalled: {player.PresentationDiagnostics}");
+            scene.Advance(engine);
+            await Task.Delay(16);
+        }
+        var elapsed = Stopwatch.GetElapsedTime(timestamp);
+        uiBytes = GC.GetAllocatedBytesForCurrentThread() - uiBytes;
+        var after = player.PresentationDiagnostics;
+        long delivered = after.FramesDelivered - before.FramesDelivered;
+        long bytes = after.ReadbackBytes - before.ReadbackBytes;
+        long expectedBytes = after.Path == VideoPresentationPath.GpuShared ? 0 : delivered * after.PixelWidth * after.PixelHeight * 4;
+        var totals = engine.TransferCounts;
+        long submitted = totals.Submitted - transfers.Submitted;
+        long uploads = totals.Uploads - transfers.Uploads;
+        long copies = totals.Readbacks - transfers.Readbacks;
+        long cpuFrames = totals.Delivered - transfers.Delivered;
+        bool readback = after.Path == VideoPresentationPath.CpuReadback;
+        // 测试源为三平面 YUV。重复渲染同一源帧时允许跳过已上传的帧槽。
+        bool passed = before.Generation == after.Generation &&
+                      after.Path == initial.Path &&
+                      player.MaxAllocatedBytesSteadyState == 0 &&
+                      submitted == player.SteadyStateFrames - start &&
+                      uploads > 0 && uploads % 3 == 0 && uploads <= submitted * 3 &&
+                      copies == (readback ? submitted : 0) &&
+                      cpuFrames == (readback ? delivered : 0) &&
+                      (after.Path != VideoPresentationPath.CpuReadback || after.LastReadbackLatency > TimeSpan.Zero) &&
+                      bytes == expectedBytes;
+        RecordResult($"M7_{name}_Steady", passed,
+                     $"path={after.Path}, frames={delivered}, interval={elapsed.TotalMilliseconds / delivered:F3} ms/frame, " +
+                     $"engineMax={player.MaxAllocatedBytesSteadyState} B/frame, UIIncludingHarness={uiBytes / (double)delivered:F1} B/frame, " +
+                     $"update={after.UpdateAllocations - before.UpdateAllocations} B, readback={bytes} B, lastLatency={after.LastReadbackLatency}, " +
+                     $"submitted={submitted}, bufferToImageCopies={uploads}, imageToBufferCopies={copies}, " +
+                     $"cpuDeliveries={cpuFrames} (video frame commands only, excludes compositor)");
+        await VerifyPictureAsync(scene);
+    }
+
+    /// <summary>
+    ///     <para>用非默认画质和交换红蓝的 MAIN 脚本检查重挂前后的同一帧。</para>
+    ///     <para>Checks the same frame before and after reattachment using nondefault options and a red-blue swap MAIN hook.</para>
+    /// </summary>
+    private async Task VerifyContextRecoveryAsync(string name, CompositionScene scene, VulkanRenderEngine engine)
+    {
+        const string source = """
+            //!HOOK MAIN
+            //!BIND HOOKED
+            vec4 hook() { return HOOKED_texOff(0).bgra; }
+            """;
+        var player = scene.Player;
+        var initial = player.PresentationDiagnostics;
+        var original = engine.RenderOptions;
+        var options = original with { ScalingFilter = ScalingFilter.Bilinear, DitherEnabled = false };
+        try
+        {
+            engine.RenderOptions = options;
+            player.SetHookShaders([MpvHookParser.Parse("Composition recovery", source)]);
+            int hooks = engine.HookShaderGeneration;
+            await WaitForFramesAsync(player);
+            if (player.PresentationDiagnostics.Generation != initial.Generation ||
+                engine.RenderOptions != options ||
+                engine.HookShaderCount != 1)
+                throw new InvalidOperationException($"Unexpected state before context loss: {player.PresentationDiagnostics}");
+            string? error = engine.Diagnostics.LastError;
+            bool missing = engine.HookGraphBuildFailed &&
+                           !engine.IsMainHookActive &&
+                           error?.Contains("无法加载 shaderc", StringComparison.Ordinal) == true;
+            bool active = engine.IsMainHookActive && !engine.HookGraphBuildFailed;
+            await VerifyPictureAsync(scene, swapRedBlue: !missing);
+
+            player.SimulateContextLoss();
+            player.RenderSingleFrame();
+            string? reason = player.LastPresentationError;
+            await WaitForFramesAsync(player, initial.Generation);
+            // 不重新提交帧、画质或脚本，验证旧帧号及脚本改变过的像素。
+            await VerifyPictureAsync(scene, swapRedBlue: !missing);
+            var restored = player.PresentationDiagnostics;
+            bool recovered = restored.Path == initial.Path &&
+                             !string.IsNullOrEmpty(reason) &&
+                             options != VideoRenderOptions.Default &&
+                             engine.RenderOptions == options &&
+                             hooks > 0 &&
+                             engine.HookShaderGeneration == hooks &&
+                             engine.HookShaderCount == 1 &&
+                             scene.TryClick();
+            RecordResult($"M7_{name}_ContextRecovery", recovered,
+                         $"reason={reason}, generation={initial.Generation}→{restored.Generation}, frame={scene.FrameNumber}, " +
+                         $"filter={engine.RenderOptions.ScalingFilter}, dither={engine.RenderOptions.DitherEnabled}, " +
+                         $"hookGeneration={hooks}→{engine.HookShaderGeneration}");
+            if (missing)
+            {
+                bool fallback = engine.HookGraphBuildFailed &&
+                                !engine.IsMainHookActive &&
+                                engine.Diagnostics.LastError == error;
+                RecordResult($"M7_{name}_ShadercFallback", fallback, error!);
+                RecordSkip($"M7_{name}_HookRecovery", error!);
+            }
+            else
+            {
+                RecordResult($"M7_{name}_HookRecovery", active && engine.IsMainHookActive && !engine.HookGraphBuildFailed,
+                             $"MAIN={active}→{engine.IsMainHookActive}, red/blue swap and frame bits matched before and after recovery");
+            }
+        }
+        finally
+        {
+            player.SetHookShaders([]);
+            engine.RenderOptions = original;
+        }
+        scene.Advance(engine);
+        await WaitForFramesAsync(player);
+        await VerifyPictureAsync(scene);
+    }
+
+    /// <summary>
+    ///     <para>在共享和回读目标上单步提交超宽 NV12 和合法 P010，确认下一拍仍可提交且彩条实际交付。</para>
+    ///     <para>Steps through oversized NV12 and valid P010 on both targets, checking next-tick submission and visible bars.</para>
+    /// </summary>
+    private async Task VerifyFrameRecoveryAsync(CompositionScene scene, VulkanRenderEngine engine, VideoPresentationPath path)
+    {
+        var player = scene.Player;
+        var before = player.PresentationDiagnostics;
+        bool shared = path == VideoPresentationPath.GpuShared;
+        if (before.Path != path || engine.Diagnostics.LastError is not null)
+            throw new InvalidOperationException($"Expected healthy {path} before invalid frame: {before}, {engine.Diagnostics.LastError}");
+
+        player.SetRenderPaused(true);
+        try
+        {
+            // 共享目标仍由同一控件独占。先等此前的消费者全部完成，以免将旧回调误计为新帧。
+            if (shared)
+                await WaitUntilAsync(player, () => player.SharedFramesDelivered == engine.SharedFrameCount, "shared consumers");
+
+            int submitted = player.SteadyStateFrames;
+            SandboxFrameSource.SubmitOversizedNv12(engine);
+            // 上一帧可能仍在 GPU 上。直到槽位可用并实际尝试超宽帧，才开始核算恢复的节拍。
+            await WaitUntilAsync(player, () =>
+            {
+                player.RenderSingleFrame();
+                return engine.Diagnostics.LastError is not null || player.LastPresentationError is not null;
+            }, "oversized NV12 rejection");
+            string? error = engine.Diagnostics.LastError;
+            var rejected = player.PresentationDiagnostics;
+            if (error?.Contains("超过设备上限", StringComparison.Ordinal) != true ||
+                player.LastPresentationError is not null ||
+                !(shared ? engine.IsSharedTargetAttached : engine.IsReadbackTargetAttached) ||
+                rejected.Path != before.Path ||
+                rejected.Generation != before.Generation ||
+                player.SteadyStateFrames != submitted)
+                throw new InvalidOperationException($"Unexpected invalid-frame state: {rejected}, {error}");
+
+            long skipped = player.SharedFramesSkipped;
+            if (shared)
+            {
+                for (int tick = 0; tick < 32; tick++)
+                {
+                    await Task.Delay(16);
+                    player.RenderSingleFrame();
+                    // 每次重建失败都会生成新的含尺寸错误文本，原引用应保持不变。
+                    if (!ReferenceEquals(error, engine.Diagnostics.LastError) ||
+                        !engine.IsSharedTargetAttached ||
+                        player.PresentationDiagnostics != rejected ||
+                        player.SharedFramesSkipped != skipped + tick + 1)
+                        throw new InvalidOperationException($"Repeated rejection or lost target on tick {tick + 1}: {player.PresentationDiagnostics}");
+                }
+            }
+
+            SubmitRecoveryBars(engine);
+            player.RenderSingleFrame();
+            if (player.SteadyStateFrames != submitted + 1 ||
+                engine.Diagnostics.LastError is not null ||
+                (!shared && player.PresentationDiagnostics.FramesDelivered != rejected.FramesDelivered))
+                throw new InvalidOperationException($"P010 was not submitted on the next tick: {player.PresentationDiagnostics}, {engine.Diagnostics.LastError}");
+
+            await WaitUntilAsync(player, () =>
+            {
+                // 共享由异步回调交付；仅回读需要另一个节拍取回像素。
+                if (!shared) player.RenderSingleFrame();
+                return player.PresentationDiagnostics.FramesDelivered > rejected.FramesDelivered;
+            }, "P010 delivery");
+            int diff = await MeasureRecoveryBarsAsync(player);
+            var after = player.PresentationDiagnostics;
+            bool recovered = after.Generation == before.Generation &&
+                             after.Path == before.Path &&
+                             after.FramesDelivered == rejected.FramesDelivered + 1 &&
+                             (shared ? engine.IsSharedTargetAttached && after.ReadbackBytes == before.ReadbackBytes :
+                              engine.IsReadbackTargetAttached) &&
+                             engine.Diagnostics.LastError is null &&
+                             player.LastPresentationError is null &&
+                             diff <= SmpteBarTolerance;
+            RecordResult(shared ? "M7_SharedFrameRecovery" : "M7_ReadbackFrameRecovery", recovered,
+                         $"NV12 rejected={error}, skippedAfterRejection={player.SharedFramesSkipped - skipped}, " +
+                         $"next tick submitted P010, generation={before.Generation}→{after.Generation}, " +
+                         $"delivered={rejected.FramesDelivered}→{after.FramesDelivered}, allBarsMaxDiff={diff}");
+        }
+        finally
+        {
+            player.SetRenderPaused(false);
+        }
+        scene.Advance(engine);
+        await WaitForFramesAsync(player);
+        await VerifyPictureAsync(scene);
+    }
+
+    /// <summary>
+    ///     <para>占满槽位至少 30 个节拍，验证释放后同一世代继续交付。</para>
+    ///     <para>Holds all slots for at least 30 ticks and verifies delivery resumes on the same generation.</para>
+    /// </summary>
+    private async Task VerifySlotExhaustionAsync(VideoView player)
+    {
+        int slots = player.SharedSlotCount;
+        long generation = player.PresentationDiagnostics.Generation;
+        long skipped;
+        player.HoldSharedFrames = true;
+        try
+        {
+            await WaitUntilAsync(player, () => player.SharedFramesHeld == slots, "slot exhaustion");
+            long start = player.SharedFramesSkipped;
+            await WaitUntilAsync(player, () => player.SharedFramesHeld == slots && player.SharedFramesSkipped - start >= 30,
+                                 "sustained slot exhaustion");
+            skipped = player.SharedFramesSkipped - start;
+        }
+        finally
+        {
+            player.HoldSharedFrames = false;
+        }
+
+        await WaitForFramesAsync(player);
+        var resumed = player.PresentationDiagnostics;
+        bool passed = slots > 0 &&
+                      player.SharedFramesHeld == 0 &&
+                      resumed.Path == VideoPresentationPath.GpuShared &&
+                      resumed.Generation == generation;
+        RecordResult("M7_SharedSlotExhaustion", passed,
+                     $"slots={slots}, skipped={skipped}, heldAfterResume={player.SharedFramesHeld}, " +
+                     $"generation={generation}->{resumed.Generation}");
+    }
+
+    /// <summary>
     ///     <para>交替切页、零尺寸、隐藏、缩放及交换引擎，同时确认另一控件仍交付独立画面。</para>
     ///     <para>Cycles pages, zero size, visibility, resize and engine swaps while checking independent peer output.</para>
     /// </summary>

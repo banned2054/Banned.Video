@@ -85,7 +85,7 @@ internal sealed partial class SelfTestRunner
         _timer       = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TickInterval };
         _timer.Tick += OnTick;
 
-        BuildSteps();
+        if (!Program.CompositionOnly) BuildSteps();
     }
 
     /// <summary>
@@ -95,8 +95,8 @@ internal sealed partial class SelfTestRunner
     public void Start() => _timer.Start();
 
     /// <summary>
-    ///     <para>专项自检暂时借用主窗口引擎时为真。</para>
-    ///     <para>True while the hook self-test is borrowing the main window's engine.</para>
+    ///     <para>专项页面接管窗口并自行报告受测引擎状态时为真。</para>
+    ///     <para>True while dedicated test pages own the window and report their own engine state.</para>
     /// </summary>
     internal bool IsHookHostActive { get; private set; }
 
@@ -111,7 +111,7 @@ internal sealed partial class SelfTestRunner
         if (!_closeRequested)
             RecordResult("SelfTestAborted", false, "The main window was closed before the self-test finished.");
 
-        CaptureHookState();
+        if (!Program.CompositionOnly) CaptureHookState();
         if (!_verifySharedClose) return;
 
         bool visible = _window.IsVisible;
@@ -330,7 +330,7 @@ internal sealed partial class SelfTestRunner
 
             if (_stepIndex >= _steps.Count)
             {
-                _ = CompleteWithHookChecksAsync();
+                _ = CompleteWithPageChecksAsync();
                 return;
             }
 
@@ -374,23 +374,34 @@ internal sealed partial class SelfTestRunner
         _stepStarted = false;
     }
 
-    private async Task CompleteWithHookChecksAsync()
+    /// <summary>
+    ///     <para>在同一窗口依次交接着色器、合成和关窗测试页。</para>
+    ///     <para>Hands off the same window between shader, composition and close scenarios.</para>
+    /// </summary>
+    private async Task CompleteWithPageChecksAsync()
     {
         _timer.Stop();
         IsHookHostActive = true;
+        string stage = "M7_Composition";
         try
         {
-            CaptureHookState();
-            if (!M6DirectFramesReady() || _window.Engine.IsSharedTargetAttached)
-                throw new InvalidOperationException("The main window did not return to direct presentation before the engine handoff.");
+            object? originalPage = _window.Content;
+            if (!Program.CompositionOnly)
+            {
+                stage = "M5_HookSelfTestHost";
+                CaptureHookState();
+                if (!M6DirectFramesReady() || _window.Engine.IsSharedTargetAttached)
+                    throw new InvalidOperationException("The main window did not return to direct presentation before the engine handoff.");
 
-            // 专项窗口复用同一引擎；只在直出呈现恢复后交接。
-            PixelRect? area = GetWorkingArea();
-            _window.ReleaseSurfaceForHookSelfTest();
-            _window.Hide();
-            await HookSelfTestRunner.RunAsync(_window.Engine, area,
-                                              (name, passed, detail) => RecordResult(name, passed ? SelfTestOutcome.Pass : SelfTestOutcome.Fail, detail, false),
-                                              (name, reason) => RecordResult(name, SelfTestOutcome.Skip, reason, false));
+                await _window.ReleaseSurfaceForSelfTestAsync();
+                await HookSelfTestRunner.RunAsync(_window.Engine, _window,
+                                                  (name, passed, detail) => RecordResult(name, passed ? SelfTestOutcome.Pass : SelfTestOutcome.Fail, detail, false),
+                                                  (name, reason) => RecordResult(name, SelfTestOutcome.Skip, reason, false));
+                stage = "M7_Composition";
+            }
+
+            await VerifyCompositionPagesAsync();
+            _window.Content = originalPage;
 
             if (_m6SharedSupported)
             {
@@ -402,11 +413,17 @@ internal sealed partial class SelfTestRunner
                 return;
             }
 
-            RecordSkip(M6SharedWindowCloseCheck, M6UnsupportedSkipReason);
+            if (Program.CompositionOnly)
+            {
+                _window.ShowSharedCompositionForCloseSelfTest();
+                await WaitForFramesAsync(_window.CloseTestView);
+                RecordResult("M7_CompositionAtClose", true, _window.CloseTestView.PresentationDiagnostics.ToString());
+            }
+            else RecordSkip(M6SharedWindowCloseCheck, M6UnsupportedSkipReason);
         }
         catch (Exception exception)
         {
-            RecordResult("M5_HookSelfTestHost", false, $"{exception.GetType().Name}: {exception.Message}");
+            RecordResult(stage, false, $"{exception.GetType().Name}: {exception.Message}");
             if (_m6SharedSupported)
                 RecordResult(M6SharedWindowCloseCheck, false, "The engine handoff did not complete before shared close verification.");
         }

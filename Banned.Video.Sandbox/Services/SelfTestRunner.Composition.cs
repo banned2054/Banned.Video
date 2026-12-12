@@ -120,6 +120,8 @@ internal sealed partial class SelfTestRunner
 
     private void SetupM6SharedCompositionAttach()
     {
+        if (!_m6SharedSupported) return;
+
         VulkanRenderEngine engine = _window.Engine;
         _m6BeforeSwitch = (engine.PresentedFrameCount, engine.RenderOptions, engine.HookShaderGeneration);
         _window.ApplyPresentationMode(VideoPresentationMode.SharedComposition);

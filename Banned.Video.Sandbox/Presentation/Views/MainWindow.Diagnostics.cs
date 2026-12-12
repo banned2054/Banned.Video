@@ -60,21 +60,21 @@ public sealed partial class MainWindow
             builder.Append("startup error: ").Append(_startupError).AppendLine();
         }
 
+        var presentation = VideoView.PresentationDiagnostics;
+        builder.Insert(0, $"presentation: {presentation.RequestedMode} → {presentation.Path}, {presentation.BackendName}, " +
+                          $"{presentation.PixelWidth}x{presentation.PixelHeight}, generation={presentation.Generation}, " +
+                          $"readback={presentation.ReadbackBytes} B, reason={presentation.FallbackReason ?? presentation.Error ?? "none"}\n");
         builder.Append("hot-path max alloc: ").Append(VideoView.MaxAllocatedBytesSteadyState)
                .Append(" B/frame (frames=").Append(VideoView.SteadyStateFrames).Append(')')
                .AppendLine()
                .Append("hot-path last alloc: ").Append(VideoView.AllocatedBytesLastFrame).Append(" B")
-               .Append(" | presentation: ").Append(VideoView.PresentationMode)
-               .Append(" | shared: attached=").Append(VideoView.IsCompositionAttached)
-               .Append(", delivered=").Append(VideoView.SharedFramesDelivered)
+               .Append(" | composition: attached=").Append(VideoView.IsCompositionAttached)
+               .Append(", delivered=").Append(presentation.FramesDelivered)
                .Append(", slots=").Append(VideoView.SharedSlotCount)
-               .Append(", updateAlloc=").Append(VideoView.SharedUpdateAllocations);
+               .Append(", updateAlloc=").Append(presentation.UpdateAllocations);
 
-            if (!string.IsNullOrEmpty(_presentationModeNote))
-                builder.AppendLine().Append("presentation note: ").Append(_presentationModeNote);
-
-            if (VideoView.LastPresentationError is { } compositionError)
-                builder.AppendLine().Append("composition error: ").Append(compositionError);
+        if (VideoView.LastPresentationError is { } compositionError)
+            builder.AppendLine().Append("composition error: ").Append(compositionError);
 
         DiagnosticsText.Text = builder.ToString();
         UpdateHookStatus();

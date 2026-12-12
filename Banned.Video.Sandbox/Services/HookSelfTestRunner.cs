@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Layout;
 using Banned.Video.Avalonia.Presentation.Controls;
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Utils;
@@ -43,54 +44,49 @@ internal sealed class HookSelfTestRunner
     private readonly Action<string, string> _skip;
     private bool _hostEnding;
 
-    private HookSelfTestRunner(VulkanRenderEngine engine, PixelRect? area, Action<string, bool, string> record, Action<string, string> skip)
+    /// <summary>
+    ///     <para>在现有主窗口内使用显式直出控件。</para>
+    ///     <para>Uses an explicitly direct video view inside the existing main window.</para>
+    /// </summary>
+    private HookSelfTestRunner(VulkanRenderEngine engine, Window window, Action<string, bool, string> record, Action<string, string> skip)
     {
         _engine = engine;
         _record = record;
         _skip = skip;
-        _view = new VideoView { Engine = engine };
-        _window = new Window
+        _window = window;
+        _view = new VideoView
         {
-            Content = _view,
+            PresentationMode = VideoPresentationMode.DirectSwapchain,
+            Engine = engine,
             Width = Width,
             Height = Height,
-            Position = area is { } bounds ? new PixelPoint(bounds.X + 16, bounds.Y + 16) : new PixelPoint(16, 16),
-            WindowDecorations = WindowDecorations.None,
-            Topmost = true,
-            ShowActivated = false,
-            Title = "Banned.Video M5 self-test",
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top
         };
         _window.Closing += OnWindowClosing;
     }
 
     /// <summary>
-    ///     <para>在所选屏幕上运行专项检查，完成后关闭独立的视频宿主。</para>
-    ///     <para>Runs the hook checks on the selected display and closes the dedicated video host on completion.</para>
+    ///     <para>复用主窗口进行专项检查，完成后排空直出控件。</para>
+    ///     <para>Runs the hook checks in the main window and drains the direct view on completion.</para>
     /// </summary>
     internal static async Task RunAsync(
-        VulkanRenderEngine engine, PixelRect? area, Action<string, bool, string> record, Action<string, string> skip)
+        VulkanRenderEngine engine, Window window, Action<string, bool, string> record, Action<string, string> skip)
     {
         engine.SetHookShaders([]);
-        var runner = new HookSelfTestRunner(engine, area, record, skip);
+        var runner = new HookSelfTestRunner(engine, window, record, skip);
         try
         {
-            runner._window.Show();
+            window.Content = new Grid { Children = { runner._view } };
             await runner.VerifyAsync();
         }
         finally
         {
+            window.Closing -= runner.OnWindowClosing;
             if (!runner._hostEnding)
             {
                 runner._view.SetRenderPaused(true);
-                runner._view.Engine = null;
-                try
-                {
-                    engine.DetachSurface();
-                }
-                finally
-                {
-                    if (runner._window.IsVisible) runner._window.Close();
-                }
+                await runner._view.DetachEngineAsync();
             }
         }
     }
@@ -407,13 +403,7 @@ internal sealed class HookSelfTestRunner
         string message = string.Empty;
         try
         {
-            const int invalidWidth = 131072;
-            var desc = new VideoFrameDescriptor(invalidWidth, 2, PixelFormat.Nv12, ColorMatrix.Bt709,
-                                                ColorPrimaries.Bt709, TransferFunction.Srgb, ColorRange.Limited);
-            byte[] y = new byte[desc.GetCompactPlaneSize(0)];
-            byte[] uv = new byte[desc.GetCompactPlaneSize(1)];
-            _engine.SubmitFrame(new VideoFrameData(desc, new VideoFramePlane(y, desc.GetPlaneRowBytes(0)),
-                                                        new VideoFramePlane(uv, desc.GetPlaneRowBytes(1))));
+            SandboxFrameSource.SubmitOversizedNv12(_engine);
             long prior = _engine.PresentedFrameCount;
             int rebuilds = _engine.HookGraphRebuildCount;
             try
@@ -446,8 +436,8 @@ internal sealed class HookSelfTestRunner
 
     private async Task<CapturedImage> Capture(int width, int height)
     {
-        _window.Width = width / _window.RenderScaling;
-        _window.Height = height / _window.RenderScaling;
+        _view.Width = width / _window.RenderScaling;
+        _view.Height = height / _window.RenderScaling;
 
         long initial = _engine.PresentedFrameCount;
         for (int i = 0; i < 100; i++)

@@ -1,6 +1,7 @@
 using Banned.Video.Sandbox.Utils;
 using Banned.Video.Vulkan.Models;
 using Banned.Video.Vulkan.Services;
+using Banned.Video.Vulkan.Utils;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -28,9 +29,8 @@ internal sealed partial class SelfTestRunner
                 break;
         }
 
-        // 挂载外部着色器时，每条结果都附上 hook 现场（激活状态、输出尺寸、重建次数），
-        // 使失败行自带定位信息，而不必另行复现。
-        string hookContext = includeExternalHookContext ? FormatHookContext() : string.Empty;
+        // 专项页面借用或更换了引擎，其结果不能追加主窗口外部脚本的现场。
+        string hookContext = includeExternalHookContext && !IsHookHostActive ? FormatHookContext() : string.Empty;
         _reportLines.Add($"[{FormatOutcome(outcome)}] {name}: {detail}{hookContext}");
     }
 
@@ -110,6 +110,9 @@ internal sealed partial class SelfTestRunner
             closeEvidence += $", drainStatus={drainStatus?.ToString() ?? "not started"}, engineDisposal=unconfirmed, closeFailure={failure}";
         }
 
+        var handles = D3D11TextureSharing.HandleCounts;
+        passed &= handles.Created == handles.Closed && handles.Failed == 0;
+        closeEvidence += $", sharedNT(created/closed/failed)={handles.Created}/{handles.Closed}/{handles.Failed}";
         RecordResult("WindowClose", passed ? SelfTestOutcome.Pass : SelfTestOutcome.Fail, closeEvidence, false);
         if (_verifySharedClose)
         {

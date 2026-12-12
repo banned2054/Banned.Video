@@ -70,7 +70,6 @@ public sealed partial class MainWindow : Window
     private MpvHookShader? _loadedHookShader;
     private string? _hookLoadError;
     private string? _startupError;
-    private string? _presentationModeNote;
     private bool _suppressUiEvents;
     private bool _reattachPending;
     private ClosePhase _closePhase;
@@ -113,12 +112,6 @@ public sealed partial class MainWindow : Window
         _selfTestScreenSelector = selfTestScreenSelector;
         _selfTestCompleted      = selfTestCompleted;
 
-        if (_selfTestReportPath is not null)
-        {
-            Topmost               = true;
-            WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        }
-
         _suppressUiEvents = true;
         InitializeComponent();
         _suppressUiEvents = false;
@@ -135,9 +128,12 @@ public sealed partial class MainWindow : Window
 
         if (_selfTestReportPath is not null)
         {
-            Screen? startupScreen = null;
-            if (selfTestScreenSelector is not null &&
-                !SelfTestScreens.TrySelectScreen(Screens, selfTestScreenSelector, out startupScreen, out string failure))
+            ShowActivated = false;
+            ShowInTaskbar = false;
+            WindowDecorations = WindowDecorations.None;
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            if (!SelfTestScreens.TrySelectScreen(Screens, selfTestScreenSelector ?? string.Empty, out Screen? startupScreen, out string failure) ||
+                !TryPositionBeforeShow(startupScreen, out failure))
             {
                 // 选屏失败不展示窗口：写入失败报告并回调失败码后直接返回，跳过引擎初始化、定时器启动与事件订阅，由 App 决定不指派主窗口。
                 SelfTestRunner.WriteScreenSelectionFailure(_selfTestReportPath, failure);
@@ -147,14 +143,11 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            // 非主屏必须在 Show 之前定位：窗口尚未布局，按 XAML 尺寸与目标屏 Scaling 估算物理尺寸后在工作区内居中，首帧即落在目标屏而不在主屏闪现。
-            if (startupScreen is { IsPrimary: false })
-            {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position               = CenterInWorkingArea(startupScreen);
-            }
+            Topmost = true;
+            if (!Program.CompositionOnly) VideoView.PresentationMode = VideoPresentationMode.DirectSwapchain;
         }
 
+        SyncPresentationModeSelection();
         try
         {
             _engine.Initialize();
@@ -167,7 +160,7 @@ public sealed partial class MainWindow : Window
             Debug.WriteLine($"[Sandbox] Vulkan 后端初始化失败: {_startupError}");
         }
 
-        VideoView.Engine = _engine;
+        if (!Program.CompositionOnly) VideoView.Engine = _engine;
         ApplyStartupHook();
         UpdateDiagnostics();
 
@@ -445,6 +438,12 @@ public sealed partial class MainWindow : Window
     internal VideoPresentationMode CurrentPresentationMode => VideoView.PresentationMode;
 
     /// <summary>
+    ///     <para>获取用于关窗验收的原始视频控件。</para>
+    ///     <para>Gets the original video control for the window close check.</para>
+    /// </summary>
+    internal Banned.Video.Avalonia.Presentation.Controls.VideoView CloseTestView => VideoView;
+
+    /// <summary>
     ///     <para>切换视频呈现模式：共享合成模式下不给原生子窗口留任何位置，切回直出时保证叠层仍在视觉树最上层；相同模式重复调用为幂等操作。</para>
     ///     <para>Switches the presentation mode: shared composition leaves no room for a native child window, and switching back to direct keeps the overlay as the topmost visual; repeated calls with the same mode are idempotent.</para>
     /// </summary>
@@ -456,17 +455,6 @@ public sealed partial class MainWindow : Window
     {
         if (_closed) return;
 
-        // 能力不足时只记录原因并保持当前模式：切到不支持的共享路径会让宿主进入不可恢复的停止态。
-        if (mode == VideoPresentationMode.SharedComposition &&
-            !_engine.IsSharedTextureSupported(SharedTextureHandleKind.D3D11NtHandle, SharedTextureSyncKind.Win32KeyedMutex))
-        {
-            _presentationModeNote = "shared composition unsupported: device lacks D3D11 NT handle + KeyedMutex (D3D11NtHandle/Win32KeyedMutex)";
-            SyncPresentationModeSelection();
-            UpdateDiagnostics();
-            return;
-        }
-
-        _presentationModeNote = null;
         VideoView.PresentationMode = mode;
         RaiseOverlayToTop();
 
@@ -888,16 +876,13 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    ///     <para>释放主窗口的呈现表面，将引擎交给后续专项自检窗口。</para>
-    ///     <para>Releases the main window surface so the following hook self-test window can use the engine.</para>
+    ///     <para>释放呈现表面，供同一窗口内的专项测试页复用引擎。</para>
+    ///     <para>Releases the surface for test pages sharing the engine within this window.</para>
     /// </summary>
-    internal void ReleaseSurfaceForHookSelfTest()
+    internal async Task ReleaseSurfaceForSelfTestAsync()
     {
         VideoView.SetRenderPaused(true);
-        // 原生子窗口的销毁可能延后；断开引用以免它再分离新宿主的表面。
-        VideoView.Engine = null;
-
-        _engine.DetachSurface();
+        await VideoView.DetachEngineAsync();
         DetachSurfaceNow();
     }
 
@@ -907,6 +892,8 @@ public sealed partial class MainWindow : Window
     /// </summary>
     internal void ShowSharedCompositionForCloseSelfTest()
     {
+        // 关窗取证需要同一世代的连续帧。为刷新后的回退诊断预留高度，避免文本重新测量挤压视频区。
+        if (Program.CompositionOnly) DiagnosticsText.Height = DiagnosticsText.MaxHeight;
         VideoView.Engine = _engine;
         _engine.ForcePacked10BitFallback = ForceFallbackCheckBox.IsChecked == true;
         _engine.RenderOptions = BuildRenderOptions();
@@ -915,7 +902,6 @@ public sealed partial class MainWindow : Window
 
         ApplyPresentationMode(VideoPresentationMode.SharedComposition);
         ReattachSurfaceNow();
-        Show();
         VideoView.SetRenderPaused(false);
     }
 
@@ -1121,12 +1107,25 @@ public sealed partial class MainWindow : Window
         return true;
     }
 
-    // Show 之前尚未布局，只能按 XAML 的 Width/Height 与目标屏 Scaling 估算窗口物理尺寸；窗口大于工作区时夹紧左上角，避免落到相邻屏。
-    private PixelPoint CenterInWorkingArea(Screen screen)
+    /// <summary>
+    ///     <para>显示前按目标缩放居中，放不下时中止。</para>
+    ///     <para>Centers at the target scale before showing, aborting if the window cannot fit.</para>
+    /// </summary>
+    private bool TryPositionBeforeShow(Screen screen, out string failure)
     {
         PixelRect workingArea = screen.WorkingArea;
         PixelRect centered    = workingArea.CenterRect(new PixelRect(PixelSize.FromSize(new Size(Width, Height), screen.Scaling)));
-        return new PixelPoint(Math.Max(workingArea.X, centered.X), Math.Max(workingArea.Y, centered.Y));
+        if (screen.Scaling <= 0 ||
+            centered.Width > workingArea.Width ||
+            centered.Height > workingArea.Height)
+        {
+            failure = $"insufficient working area {workingArea} at scale {screen.Scaling} for {Width}x{Height}";
+            return false;
+        }
+
+        Position = centered.Position;
+        failure = $"position requested={centered.Position}, actual={Position}, workingArea={workingArea}";
+        return workingArea.Contains(new PixelRect(Position, centered.Size));
     }
 
     private void OnWindowOpened(object? sender, EventArgs e)
@@ -1349,7 +1348,6 @@ public sealed partial class MainWindow : Window
             ? VideoPresentationMode.SharedComposition
             : VideoPresentationMode.DirectSwapchain;
 
-        // 能力不足时 ApplyPresentationMode 只记录原因；下拉框随后被回写成实际生效的模式。
         ApplyPresentationMode(mode);
     }
 
@@ -1440,6 +1438,8 @@ public sealed partial class MainWindow : Window
 
             if (_engine.IsSharedTargetAttached)
                 throw new InvalidOperationException("The shared composition host still owns an attached engine target.");
+            if (_engine.IsReadbackTargetAttached)
+                throw new InvalidOperationException("The readback engine target is still attached after shutdown drain.");
 
             // 共享目标由合成宿主释放。此时窗口句柄仍有效，Dispose 可以释放引擎剩余资源。
             _engine.Dispose();

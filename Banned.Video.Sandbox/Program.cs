@@ -1,4 +1,5 @@
 using Avalonia;
+using Banned.Video.Sandbox.Utils;
 using System;
 
 namespace Banned.Video.Sandbox;
@@ -20,6 +21,18 @@ internal static class Program
     ///     <para>Gets the self-test target display selector specified on the command line (<c>primary</c> or a pixel size <c>WxH</c>), or <see langword="null" /> when self-test mode is not enabled or <c>--selftest-screen</c> is absent.</para>
     /// </summary>
     internal static string? SelfTestScreenSelector { get; private set; }
+
+    /// <summary>
+    ///     <para>显式选择自检的 Windows 合成器，空值沿用应用默认值。</para>
+    ///     <para>Explicit Windows compositor for the self-test, or null for application defaults.</para>
+    /// </summary>
+    internal static Win32RenderingMode? SelfTestBackend { get; private set; }
+
+    /// <summary>
+    ///     <para>仅运行普通控件合成场景，跳过依赖直出与共享互操作的专项。</para>
+    ///     <para>Runs only ordinary composition scenarios, omitting direct and shared interop suites.</para>
+    /// </summary>
+    internal static bool CompositionOnly { get; private set; }
 
     /// <summary>
     ///     <para>获取命令行指定的外部 mpv <c>.hook</c> / <c>.glsl</c> 脚本路径；未给出 <c>--hook</c> 时为 <see langword="null" />。</para>
@@ -48,8 +61,8 @@ internal static class Program
     ///     <para>Command-line arguments; arguments that are neither self-test nor hook switches are forwarded to the Avalonia lifetime.</para>
     /// </param>
     /// <returns>
-    ///     <para>常规模式返回 <c>0</c>；自检模式下全部通过返回 <c>0</c>，存在失败项返回 <c>1</c>。</para>
-    ///     <para>Returns <c>0</c> in interactive mode; in self-test mode returns <c>0</c> when all checks pass and <c>1</c> when any check fails.</para>
+    ///     <para>常规模式或自检通过返回 <c>0</c>。自检失败或仅合成自检请求外部 Hook 时返回 <c>1</c>。</para>
+    ///     <para>Returns <c>0</c> for interactive use or a passed test, and <c>1</c> for failed tests or external hooks requested in composition-only mode.</para>
     /// </returns>
     [STAThread]
     public static int Main(string[] args)
@@ -58,8 +71,33 @@ internal static class Program
         // 选屏参数只在自检模式下有意义，其余情况一律忽略。
         SelfTestScreenSelector = SelfTestReportPath is null ? null : ParseSelfTestScreenSelector(args);
         SelfTestExitCode       = SelfTestReportPath is null ? 0 : 1;
+        const string backendPrefix = "--selftest-backend=";
+        foreach (string arg in args)
+        {
+            if (!arg.StartsWith("--selftest", StringComparison.OrdinalIgnoreCase)) continue;
+            if (SelfTestReportPath is null || SelfTestReportPath.StartsWith("--", StringComparison.Ordinal)) return 1;
 
-        (HookPath, HookArgumentError) = ParseHookPath(args);
+            if (arg.Equals("--selftest-m7-only", StringComparison.OrdinalIgnoreCase)) CompositionOnly = true;
+            if (!arg.StartsWith(backendPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+            SelfTestBackend = arg.AsSpan(backendPrefix.Length) switch
+            {
+                "angle" => Win32RenderingMode.AngleEgl,
+                "vulkan" => Win32RenderingMode.Vulkan,
+                "software" => Win32RenderingMode.Software,
+                _ => null
+            };
+            if (SelfTestBackend is null || !OperatingSystem.IsWindows()) return 1;
+        }
+
+        if (SelfTestBackend is Win32RenderingMode.Software or Win32RenderingMode.Vulkan) CompositionOnly = true;
+
+        if (!HookArguments.TryParse(args, CompositionOnly, out var hook))
+        {
+            Console.Error.WriteLine(hook.Error);
+            return 1;
+        }
+
+        (HookPath, HookArgumentError) = hook;
 
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         return SelfTestReportPath is null ? 0 : SelfTestExitCode;
@@ -73,10 +111,13 @@ internal static class Program
     ///     <para>配置了平台探测与 Trace 日志的生成器。</para>
     ///     <para>A builder configured with platform detection and Trace logging.</para>
     /// </returns>
-    public static AppBuilder BuildAvaloniaApp() =>
-        AppBuilder.Configure<App>()
-                  .UsePlatformDetect()
-                  .LogToTrace();
+    public static AppBuilder BuildAvaloniaApp()
+    {
+        var builder = AppBuilder.Configure<App>().UsePlatformDetect().LogToTrace();
+        return SelfTestBackend is { } backend
+            ? builder.With(new Win32PlatformOptions { RenderingMode = [backend] })
+            : builder;
+    }
 
     private static string? ParseSelfTestReportPath(string[] args)
     {
@@ -102,7 +143,7 @@ internal static class Program
         return null;
     }
 
-    // 仅当命令行出现该开关时返回原始选择器（可能为空，由后续解析判定为失败）；未出现时返回 null 以沿用主屏默认行为。
+    // 空值和缺失均在窗口显示前拒绝。
     private static string? ParseSelfTestScreenSelector(string[] args)
     {
         const string name   = "--selftest-screen";
@@ -119,34 +160,5 @@ internal static class Program
         }
 
         return null;
-    }
-
-    // 同时接受 --hook=<path> 与 --hook <path>；缺少取值时返回错误文本而不是抛异常，交由 UI 展示。
-    private static (string? Path, string? Error) ParseHookPath(string[] args)
-    {
-        const string name   = "--hook";
-        const string prefix = "--hook=";
-
-        for (int i = 0; i < args.Length; i++)
-        {
-            string arg = args[i];
-            if (string.Equals(arg, name, StringComparison.OrdinalIgnoreCase))
-            {
-                if (i + 1 < args.Length && !string.IsNullOrWhiteSpace(args[i + 1]))
-                    return (args[i + 1], null);
-
-                return (null, "命令行参数 --hook 缺少脚本路径 / The --hook command-line argument is missing its script path.");
-            }
-
-            if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            {
-                string value = arg[prefix.Length..];
-                if (!string.IsNullOrWhiteSpace(value)) return (value, null);
-
-                return (null, "命令行参数 --hook= 缺少脚本路径 / The --hook= command-line argument is missing its script path.");
-            }
-        }
-
-        return (null, null);
     }
 }

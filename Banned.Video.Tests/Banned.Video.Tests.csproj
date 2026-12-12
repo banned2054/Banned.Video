@@ -29,6 +29,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<Compile Include="..\Banned.Video.Sandbox\Utils\HookArguments.cs" Link="Sandbox\HookArguments.cs" />
 		<Using Include="NUnit.Framework" />
 	</ItemGroup>
 
