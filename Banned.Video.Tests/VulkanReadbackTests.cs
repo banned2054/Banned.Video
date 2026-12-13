@@ -262,21 +262,36 @@ public sealed class VulkanReadbackTests
     }
 
     /// <summary>
-    ///     <para>缓存偏好不得绕过内存类型掩码或主机一致性约束。</para>
-    ///     <para>Cache preference cannot bypass the memory type mask or host coherence requirements.</para>
+    ///     <para>验证掩码、缓存优先顺序以及无适用类型时的失败行为。</para>
+    ///     <para>Verifies the mask, cache preference order and failure when no type qualifies.</para>
     /// </summary>
-    [Test]
-    public void MemorySelection_PrefersAllowedCachedCoherentMemory()
+    [TestCase(0b11111u, 3u, null)]
+    [TestCase(0b10111u, 2u, 1u)]
+    [TestCase(0b10101u, 2u, 4u)]
+    [TestCase(0b00101u, 2u, null)]
+    [TestCase(0b10011u, 1u, null)]
+    [TestCase(0b00001u, null, null)]
+    [TestCase(0u, null, null)]
+    public void MemorySelection_PrefersAllowedCachedMemory(uint allowed, uint? expected, uint? expectedFallback)
     {
         const VkMemoryPropertyFlags coherent = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent;
-        VkPhysicalDeviceMemoryProperties memory = new() { memoryTypeCount = 3 };
-        memory.memoryTypes[0].propertyFlags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCached;
+        VkPhysicalDeviceMemoryProperties memory = new() { memoryTypeCount = 5 };
+        memory.memoryTypes[0].propertyFlags = VkMemoryPropertyFlags.DeviceLocal;
         memory.memoryTypes[1].propertyFlags = coherent;
-        memory.memoryTypes[2].propertyFlags = coherent | VkMemoryPropertyFlags.HostCached;
+        memory.memoryTypes[2].propertyFlags = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCached;
+        memory.memoryTypes[3].propertyFlags = coherent | VkMemoryPropertyFlags.HostCached;
+        memory.memoryTypes[4].propertyFlags = VkMemoryPropertyFlags.DeviceLocal | coherent;
 
-        Assert.That(VulkanReadbackTarget.SelectMemoryType(0b111, memory), Is.EqualTo(2u));
-        Assert.That(VulkanReadbackTarget.SelectMemoryType(0b011, memory), Is.EqualTo(1u));
-        Assert.That(() => VulkanReadbackTarget.SelectMemoryType(0b001, memory), Throws.TypeOf<NotSupportedException>());
+        if (expected is null)
+        {
+            Assert.That(() => VulkanReadbackTarget.SelectMemoryType(allowed, memory, out _),
+                        Throws.TypeOf<NotSupportedException>());
+            return;
+        }
+
+        uint selected = VulkanReadbackTarget.SelectMemoryType(allowed, memory, out uint? fallback);
+        Assert.That(selected, Is.EqualTo(expected.Value));
+        Assert.That(fallback, Is.EqualTo(expectedFallback));
     }
 
     /// <summary>

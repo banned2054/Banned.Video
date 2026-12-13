@@ -194,7 +194,16 @@ public sealed unsafe partial class VulkanRenderEngine
         if (result == VkResult.NotReady) return false;
         if (result != VkResult.Success) FailFrameAndThrow(result, "查询回读 Fence");
 
-        target.CopyTo(destination, rowBytes);
+        try
+        {
+            target.CopyTo(destination, rowBytes);
+        }
+        catch (VkException exception)
+        {
+            FailFrame(exception.Result, "复制回读帧");
+            throw;
+        }
+
         _offscreenLastSubmittedFence = VkFence.Null;
         _readbackFrameCount++;
         _readbackBytes += target.ByteCount;

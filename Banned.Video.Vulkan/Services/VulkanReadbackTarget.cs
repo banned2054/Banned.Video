@@ -16,6 +16,7 @@ internal sealed unsafe class VulkanReadbackTarget : IDisposable
     private readonly VkDeviceMemory _imageMemory;
     private readonly VkBuffer _buffer;
     private readonly VkDeviceMemory _bufferMemory;
+    private readonly bool _hostCoherent;
     private readonly nint _mapped;
     private bool _disposed;
 
@@ -71,17 +72,27 @@ internal sealed unsafe class VulkanReadbackTarget : IDisposable
             VulkanApi.CheckResult(_api.vkCreateBuffer(in info, out VkBuffer buffer), "创建回读缓冲失败。");
             _buffer = buffer;
             _api.vkGetBufferMemoryRequirements(_buffer, out VkMemoryRequirements requirements);
+            uint memoryType = SelectMemoryType(requirements.memoryTypeBits, memory, out uint? coherentFallback);
             VkMemoryAllocateInfo allocation = new()
             {
                 allocationSize = requirements.size,
-                memoryTypeIndex = SelectMemoryType(requirements.memoryTypeBits, memory),
+                memoryTypeIndex = memoryType,
             };
-            VulkanApi.CheckResult(_api.vkAllocateMemory(&allocation, out VkDeviceMemory allocated), "分配回读内存失败。");
+            VkResult allocationResult = _api.vkAllocateMemory(&allocation, out VkDeviceMemory allocated);
+            if (allocationResult == VkResult.ErrorOutOfDeviceMemory && coherentFallback is uint fallback)
+            {
+                allocation.memoryTypeIndex = fallback;
+                allocationResult = _api.vkAllocateMemory(&allocation, out allocated);
+            }
+
+            VulkanApi.CheckResult(allocationResult, "分配回读内存失败。");
+            _hostCoherent = (memory.memoryTypes[(int)allocation.memoryTypeIndex].propertyFlags & VkMemoryPropertyFlags.HostCoherent) != 0;
             _bufferMemory = allocated;
             VulkanApi.CheckResult(_api.vkBindBufferMemory(buffer, allocated, 0), "绑定回读内存失败。");
 
             void* mapped = null;
-            VulkanApi.CheckResult(_api.vkMapMemory(allocated, 0, (ulong)ByteCount, VkMemoryMapFlags.None, &mapped), "映射回读内存失败。");
+            VulkanApi.CheckResult(_api.vkMapMemory(allocated, 0, VulkanApi.VK_WHOLE_SIZE, VkMemoryMapFlags.None, &mapped),
+                                  "映射回读内存失败。");
             _mapped = (nint)mapped;
         }
         catch
@@ -134,19 +145,39 @@ internal sealed unsafe class VulkanReadbackTarget : IDisposable
     }
 
     /// <summary>
-    ///     <para>优先使用适合 CPU 读取的缓存一致内存，缺少缓存时仍要求主机可见且一致。</para>
-    ///     <para>Prefers cached coherent memory for CPU reads and still requires host visibility and coherence without caching.</para>
+    ///     <para>在允许的主机可见类型中，依次优先选择缓存一致、缓存非一致和非缓存一致内存。</para>
+    ///     <para>Prefers cached coherent, cached non-coherent, then uncached coherent memory among allowed host-visible types.</para>
     /// </summary>
-    internal static uint SelectMemoryType(uint allowed, in VkPhysicalDeviceMemoryProperties memory)
+    /// <param name="allowed"><para>缓冲允许的内存类型掩码。</para><para>Memory type mask allowed by the buffer.</para></param>
+    /// <param name="memory"><para>设备内存属性。</para><para>Device memory properties.</para></param>
+    /// <param name="coherentFallback">
+    ///     <para>仅首选非一致型时返回原选择规则下的首个可用一致型。</para>
+    ///     <para>Returns the first eligible coherent type under the original selection rule only when the preferred type is non-coherent.</para>
+    /// </param>
+    internal static uint SelectMemoryType(uint allowed, in VkPhysicalDeviceMemoryProperties memory, out uint? coherentFallback)
     {
         const VkMemoryPropertyFlags coherent = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent;
-        const VkMemoryPropertyFlags cached = coherent | VkMemoryPropertyFlags.HostCached;
+        const VkMemoryPropertyFlags cached = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCached;
+        uint? cachedNonCoherent = null;
+        uint? firstCoherent = null;
+        coherentFallback = null;
         for (int i = 0; i < memory.memoryTypeCount; i++)
         {
-            if ((allowed & (1u << i)) != 0 && (memory.memoryTypes[i].propertyFlags & cached) == cached) return (uint)i;
+            if ((allowed & (1u << i)) == 0) continue;
+            VkMemoryPropertyFlags flags = memory.memoryTypes[i].propertyFlags;
+            if ((flags & coherent) == coherent) firstCoherent ??= (uint)i;
+            if ((flags & cached) != cached) continue;
+            if ((flags & VkMemoryPropertyFlags.HostCoherent) != 0) return (uint)i;
+            cachedNonCoherent ??= (uint)i;
         }
 
-        return VulkanImageOperations.FindMemoryType(allowed, coherent, memory);
+        if (cachedNonCoherent is uint preferred)
+        {
+            coherentFallback = firstCoherent;
+            return preferred;
+        }
+
+        return firstCoherent ?? VulkanImageOperations.FindMemoryType(allowed, coherent, memory);
     }
 
     /// <summary>
@@ -186,8 +217,8 @@ internal sealed unsafe class VulkanReadbackTarget : IDisposable
     }
 
     /// <summary>
-    ///     <para>复制到调用方按目标尺寸锁定的位图，不持有外部地址。</para>
-    ///     <para>Copies to a caller-locked target-sized bitmap without retaining its address.</para>
+    ///     <para>在调用方确认 Fence 已信号后复制到锁定的位图，不持有外部地址。</para>
+    ///     <para>Copies to the locked bitmap after the caller confirms the fence is signaled, without retaining its address.</para>
     /// </summary>
     internal void CopyTo(nint destination, int rowBytes)
     {
@@ -197,6 +228,18 @@ internal sealed unsafe class VulkanReadbackTarget : IDisposable
         if (rowBytes < stride) throw new ArgumentOutOfRangeException(nameof(rowBytes));
 
         int length = checked(((int)Extent.height - 1) * rowBytes + stride);
+        if (!_hostCoherent)
+        {
+            // 独立分配从零偏移映射到分配末尾，覆盖像素数据所占的全部非一致原子。
+            VkMappedMemoryRange range = new()
+            {
+                sType = VkStructureType.MappedMemoryRange,
+                memory = _bufferMemory,
+                size = VulkanApi.VK_WHOLE_SIZE,
+            };
+            VulkanApi.CheckResult(_api.vkInvalidateMappedMemoryRanges(range), "使回读内存的主机缓存失效失败。");
+        }
+
         CopyRows(new ReadOnlySpan<byte>((void*)_mapped, ByteCount), stride,
                  new Span<byte>((void*)destination, length), rowBytes, Format);
     }
