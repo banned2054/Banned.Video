@@ -1,8 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
 	<ItemGroup>
+		<InternalsVisibleTo Include="Banned.Video.Sandbox.Android" />
 		<InternalsVisibleTo Include="Banned.Video.Consumer" />
 		<InternalsVisibleTo Include="Banned.Video.Tests" />
+		<InternalsVisibleTo Include="Banned.Video.Playback" />
+		<InternalsVisibleTo Include="Banned.Video.Sandbox" />
 	</ItemGroup>
 
 	<ItemGroup>
