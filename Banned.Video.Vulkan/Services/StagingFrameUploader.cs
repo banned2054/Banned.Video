@@ -76,6 +76,7 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
         internal readonly int[] PlaneOffsets = new int[MaxPlaneCount];
         internal byte[] Buffer = [];
         internal VideoFrameDescriptor Descriptor;
+        internal (int Numerator, int Denominator) SampleAspectRatio;
         internal YuvToRgbTransform Transform;
         internal int TotalBytes;
     }
@@ -85,6 +86,12 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
     ///     <para>Prefers new input and falls back to the last successfully submitted frame after rejection.</para>
     /// </summary>
     private StagedFrame Current => _pending.TotalBytes != 0 ? _pending : _committed;
+
+    /// <summary>
+    ///     <para>获取当前帧的样本宽高比，拒帧时随图像一起回滚。</para>
+    ///     <para>Gets the current sample aspect ratio, restored with the image on rejection.</para>
+    /// </summary>
+    internal (int Numerator, int Denominator) SampleAspectRatio => HasSubmittedFrame ? Current.SampleAspectRatio : default;
 
     private int _gpuWidth;
     private int _gpuHeight;
@@ -141,7 +148,11 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
     ///     <para>待提交的视频帧数据视图；方法返回后不保留任何指向调用方内存的引用。</para>
     ///     <para>Video frame data view to submit; no reference to caller memory is retained after return.</para>
     /// </param>
-    internal void SubmitFrame(VideoFrameData frame)
+    /// <param name="sampleAspectRatio">
+    ///     <para>本帧已约分的样本宽高比，默认按方形像素布局。</para>
+    ///     <para>Reduced sample aspect ratio for this frame, defaulting to square pixels.</para>
+    /// </param>
+    internal void SubmitFrame(VideoFrameData frame, (int Numerator, int Denominator) sampleAspectRatio = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         frame.Validate();
@@ -185,6 +196,7 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
         _pending.Descriptor = descriptor;
         _pending.Transform = ColorPipelineMath.ComputeYuvToRgbMatrix(
             descriptor.ColorMatrix, descriptor.ColorRange, descriptor.BitDepth);
+        _pending.SampleAspectRatio = sampleAspectRatio;
         _pending.TotalBytes = totalBytes;
         _submittedGeneration++;
     }

@@ -180,6 +180,23 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     internal bool IsExternalTarget { get; private set; }
 
     /// <summary>
+    ///     <para>获取或设置下一帧录制所用的样本宽高比，已约分；(0, 0) 表示未知，按 1:1 布局。</para>
+    ///     <para>Gets or sets the reduced sample aspect ratio used by the next recorded frame; (0, 0) means unknown and is laid out as 1:1.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         由引擎在每帧录制前写入，直出、共享纹理与离屏回读三条呈现路径因此共用同一显示比例。宽高比只参与 Stage 5 缩放 Pass 的内容矩形计算；
+    ///         源纹理尺寸、采样用的源尺寸与上传范围都保持存储宽高，变更不触发任何资源重建。
+    ///     </para>
+    ///     <para>
+    ///         Written by the engine before each recording, so the direct swapchain, shared texture, and offscreen readback paths share one
+    ///         display ratio. The ratio only takes part in the content rectangle of the Stage 5 scaling pass; source texture sizes, the
+    ///         sampling source size, and the upload range keep the stored dimensions, and changing it triggers no resource rebuild.
+    ///     </para>
+    /// </remarks>
+    internal (int Numerator, int Denominator) SampleAspectRatio { get; set; }
+
+    /// <summary>
     ///     <para>确保源分辨率中间纹理与源帧缓冲匹配指定的视频帧尺寸；尺寸未变化时直接复用。</para>
     ///     <para>Ensures source-resolution intermediate textures and framebuffers match the specified video frame size, reusing them when unchanged.</para>
     /// </summary>
@@ -615,9 +632,12 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
 
         BindPipelineAndDescriptor(cmd, _scalePipeline, _scalePipelineLayout, scaleDescriptor);
 
-        // Letterbox 始终按原始视频显示尺寸计算；只有 SrcSize 采用 MAIN 输出尺寸，避免中间非等比缩放引入黑边。
+        // Letterbox 始终按原始视频的显示宽高（存储宽高 × SAR）计算；只有 SrcSize 采用 MAIN 输出尺寸，避免中间非等比缩放引入黑边。
+        // SAR 只拉伸内容矩形：源纹理、采样用的源尺寸与上传范围都保持存储宽高，不预拉伸源图。
+        var (numerator, denominator) = SampleAspectRatio;
+        (int displayWidth, int displayHeight) = DisplayAspectMath.ToDisplaySize(desc.Width, desc.Height, numerator, denominator);
         Vector4 contentRect = ColorPipelineMath.ComputeLetterboxRect(
-            desc.Width, desc.Height, (int)swapchainExtent.width, (int)swapchainExtent.height);
+            displayWidth, displayHeight, (int)swapchainExtent.width, (int)swapchainExtent.height);
         ScalePushConstants scaleConstants = new()
         {
             ContentRect = contentRect,

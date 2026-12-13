@@ -1,6 +1,7 @@
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Services;
 using Banned.Video.Vulkan.Models;
+using Banned.Video.Vulkan.Utils;
 using System.Runtime.InteropServices;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
@@ -429,9 +430,49 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     public void SubmitFrame(VideoFrameData frame)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _uploader.SubmitFrame(frame);
+        var ratio = _nextFrameSampleAspectRatio;
+        _nextFrameSampleAspectRatio = default;
+        _uploader.SubmitFrame(frame, ratio);
         _waitingForNewFrame = false;
     }
+
+    /// <summary>
+    ///     <para>获取当前样本宽高比（SAR），已约分；(0, 0) 表示未知，按 1:1 布局。</para>
+    ///     <para>Gets the current sample aspect ratio (SAR) in reduced form; (0, 0) means unknown and is laid out as 1:1.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         调用契约与 <see cref="SubmitFrame" /> 相同：属于同一条串行调用路径，不做跨线程同步。宽高比只在每帧录制时参与内容矩形计算，
+    ///         不改变帧的存储宽高、上传范围与源纹理，变更本身不触发任何 GPU 资源重建。
+    ///     </para>
+    ///     <para>
+    ///         Shares the call contract of <see cref="SubmitFrame" />: one serial call path without cross-thread synchronization. The ratio only
+    ///         takes part in the content rectangle of each recorded frame; it never changes the stored dimensions, upload range, or source
+    ///         textures of a frame, and changing it triggers no GPU resource rebuild.
+    ///     </para>
+    /// </remarks>
+    internal (int Numerator, int Denominator) SampleAspectRatio => _uploader.SampleAspectRatio;
+
+    private (int Numerator, int Denominator) _nextFrameSampleAspectRatio;
+
+    /// <summary>
+    ///     <para>仅为下一次提交设置样本宽高比，提交失败也会消耗设置。</para>
+    ///     <para>Sets the sample aspect ratio for one submission attempt, even if it fails.</para>
+    /// </summary>
+    /// <param name="numerator">
+    ///     <para>样本宽高比的分子。</para>
+    ///     <para>Numerator of the sample aspect ratio.</para>
+    /// </param>
+    /// <param name="denominator">
+    ///     <para>样本宽高比的分母。</para>
+    ///     <para>Denominator of the sample aspect ratio.</para>
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    ///     <para><paramref name="numerator" /> 与 <paramref name="denominator" /> 既不同时为 0，也不同时为正数。</para>
+    ///     <para><paramref name="numerator" /> and <paramref name="denominator" /> are neither both 0 nor both positive.</para>
+    /// </exception>
+    internal void SetSampleAspectRatio(int numerator, int denominator) =>
+        _nextFrameSampleAspectRatio = DisplayAspectMath.Normalize(numerator, denominator);
 
     /// <summary>
     ///     <para>在设备与呈现目标均就绪时推进一帧；尚未就绪时静默返回；致命错误记录诊断后抛出，由宿主停止帧调度。</para>
@@ -875,6 +916,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
             renderer.InvalidateHookGraph();
         }
 
+        renderer.SampleAspectRatio = SampleAspectRatio;
         return true;
     }
 

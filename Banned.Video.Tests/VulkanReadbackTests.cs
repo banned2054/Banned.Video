@@ -54,6 +54,58 @@ public sealed class VulkanReadbackTests
     }
 
     /// <summary>
+    ///     <para>拒帧恢复已提交的比例，普通帧不继承先前设置。</para>
+    ///     <para>Rejection restores the committed ratio and ordinary frames inherit no prior setting.</para>
+    /// </summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    public void RebuildFailure_RestoresCommittedSampleAspectRatio(bool offscreen)
+    {
+        using VulkanRenderEngine engine = new();
+        engine.SetSampleAspectRatio(32, 30);
+        SubmitTwoPlaneFrame(engine, 320, PixelFormat.Nv12);
+        RecordSuccessfulFrame(engine, null);
+
+        engine.SetSampleAspectRatio(4, 3);
+        Assert.That(engine.SampleAspectRatio, Is.EqualTo((16, 15)));
+        SubmitTwoPlaneFrame(engine, 131072, PixelFormat.Nv12);
+        Assert.That(engine.SampleAspectRatio, Is.EqualTo((4, 3)));
+
+        var error = new NotSupportedException("平面纹理超出设备上限。");
+        if (offscreen) Assert.That(engine.RecordFrameRebuildFailure(error, true), Is.True);
+        else Assert.Throws<FrameRejectedException>(() => engine.RecordFrameRebuildFailure(error, false));
+
+        ResetFrameStateForAttachment(engine);
+        Assert.That(engine.SampleAspectRatio, Is.EqualTo((16, 15)));
+        SubmitTwoPlaneFrame(engine, 320, PixelFormat.Nv12);
+        Assert.That(engine.SampleAspectRatio, Is.EqualTo((0, 0)));
+    }
+
+    /// <summary>
+    ///     <para>同步校验失败保留待提交帧的比例，并消耗失败输入的设置。</para>
+    ///     <para>Validation failure preserves the pending ratio and consumes the failed input's setting.</para>
+    /// </summary>
+    [Test]
+    public void SubmitFrame_InvalidInputConsumesOnlyItsOwnRatio()
+    {
+        using VulkanRenderEngine engine = new();
+        engine.SetSampleAspectRatio(16, 15);
+        SubmitTwoPlaneFrame(engine, 320, PixelFormat.Nv12);
+        engine.SetSampleAspectRatio(4, 3);
+        Assert.Throws<ArgumentOutOfRangeException>(() => engine.SubmitFrame(default));
+        Assert.That(engine.SampleAspectRatio, Is.EqualTo((16, 15)));
+        SubmitTwoPlaneFrame(engine, 320, PixelFormat.Nv12);
+        Assert.That(engine.SampleAspectRatio, Is.EqualTo((0, 0)));
+    }
+
+    /// <summary>
+    ///     <para>模拟帧提交成功，无需创建设备。</para>
+    ///     <para>Simulates successful frame submission without creating a device.</para>
+    /// </summary>
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RecordSuccessfulFrame")]
+    private static extern void RecordSuccessfulFrame(VulkanRenderEngine engine, string? compilerError);
+
+    /// <summary>
     ///     <para>源资源重建中的设备和内存错误不能由下一次提交解除。</para>
     ///     <para>A new submission cannot recover device or allocation failures during source resource rebuilding.</para>
     /// </summary>
