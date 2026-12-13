@@ -748,6 +748,519 @@ public sealed class MediaVideoReaderTests
         AssertReleased(reader, baseline, null, disposeCount: 0);
     }
 
+    /// <summary>
+    ///     <para>依次打开 8-bit、10-bit、带 HDR 的 10-bit、8-bit、不同尺寸、同尺寸不同颜色标签的文件：每个会话首帧的格式、宽高、颜色、HDR 与 SAR 等于各自样本定义（色彩与 SAR 由 ffprobe 独立核实），没有上一会话残留。
+    ///     两个 8-bit 步骤用的 v.mkv 只有量程标签，矩阵与原色按默认策略取 Bt601。</para>
+    ///     <para>Opening 8-bit, 10-bit, 10-bit with HDR, 8-bit, a different size and the same size with different colour tags in turn: the first frame of every session matches its own sample definition in format, size, colour, HDR and SAR (colour and SAR independently confirmed with ffprobe) with no residue from the previous session.
+    ///     The two 8-bit steps use v.mkv, which carries only a range tag, so its matrix and primaries take Bt601 from the default policy.</para>
+    /// </summary>
+    [Test]
+    public void S08_SessionsDoNotLeakStateIntoEachOther()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        var steps = new (string Name, string Path, int Width, int Height, MediaPixelFormat Format, MediaColorValue Matrix, MediaColorValue Primaries, MediaColorValue Transfer, MediaColorValue Range,
+                         float HdrMax, float HdrMin, float MaxCll, float MaxFall)[]
+        {
+            ("8-bit 320x180, range tag only", M8MediaSamples.S02Video(), 320, 180, MediaPixelFormat.Yuv420P, MediaColorValue.Bt601, MediaColorValue.Bt601, MediaColorValue.Bt1886, MediaColorValue.Limited, 0f, 0f, 0f, 0f),
+            ("10-bit PQ", M8MediaSamples.S03aTenBit(), 96, 64, MediaPixelFormat.Yuv420P10Le, MediaColorValue.Bt2020, MediaColorValue.Bt2020, MediaColorValue.Pq, MediaColorValue.Limited, 0f, 0f, 0f, 0f),
+            ("10-bit PQ with HDR metadata", M8MediaSamples.S03bHdr(), 320, 180, MediaPixelFormat.Yuv420P10Le, MediaColorValue.Bt2020, MediaColorValue.Bt2020, MediaColorValue.Pq, MediaColorValue.Limited, 1000f, 0.1f, 1000f, 400f),
+            ("8-bit 320x180, range tag only again", M8MediaSamples.S02Video(), 320, 180, MediaPixelFormat.Yuv420P, MediaColorValue.Bt601, MediaColorValue.Bt601, MediaColorValue.Bt1886, MediaColorValue.Limited, 0f, 0f, 0f, 0f),
+            ("portrait 360x640 untagged", M8MediaSamples.S06Square(), 360, 640, MediaPixelFormat.Yuv420P, MediaColorValue.Bt601, MediaColorValue.Bt601, MediaColorValue.Bt1886, MediaColorValue.Limited, 0f, 0f, 0f, 0f),
+            ("same size, BT.709 tags", M8MediaSamples.S08Bt709(), 320, 180, MediaPixelFormat.Yuv420P, MediaColorValue.Bt709, MediaColorValue.Bt709, MediaColorValue.Bt1886, MediaColorValue.Limited, 0f, 0f, 0f, 0f),
+            ("same size, BT.601 tags", M8MediaSamples.S08Bt601(), 320, 180, MediaPixelFormat.Yuv420P, MediaColorValue.Bt601, MediaColorValue.Bt601, MediaColorValue.Bt1886, MediaColorValue.Limited, 0f, 0f, 0f, 0f)
+        };
+
+        foreach (var step in steps)
+        {
+            using var reader = new MediaVideoReader();
+            Open(reader, step.Path);
+            DecodedVideoFrame frame = ReadFrame(reader, 0);
+            string actual = $"{step.Name}: {frame.Width}x{frame.Height} {frame.PixelFormat} matrix={frame.Color.Matrix.Value}({frame.Color.Matrix.Source}) primaries={frame.Color.Primaries.Value}({frame.Color.Primaries.Source}) " +
+                             $"transfer={frame.Color.Transfer.Value} range={frame.Color.Range.Value} hdr={frame.Hdr} sar={frame.SarNumerator}/{frame.SarDenominator} chroma={frame.Color.ChromaLocation ?? "<unspecified>"}";
+            TestContext.Out.WriteLine($"S08 {actual}");
+            Assert.That((frame.Width, frame.Height, frame.PixelFormat), Is.EqualTo((step.Width, step.Height, step.Format)), step.Name);
+            Assert.That((frame.Color.Matrix.Value, frame.Color.Primaries.Value, frame.Color.Transfer.Value, frame.Color.Range.Value), Is.EqualTo((step.Matrix, step.Primaries, step.Transfer, step.Range)), step.Name);
+            Assert.That(frame.Hdr.MasteringDisplayMaxLuminance, Is.EqualTo(step.HdrMax).Within(0.001f), $"{step.Name} HDR max");
+            Assert.That(frame.Hdr.MasteringDisplayMinLuminance, Is.EqualTo(step.HdrMin).Within(0.0001f), $"{step.Name} HDR min");
+            Assert.That(frame.Hdr.MaxContentLightLevel, Is.EqualTo(step.MaxCll).Within(0.001f), $"{step.Name} MaxCLL");
+            Assert.That(frame.Hdr.MaxFrameAverageLightLevel, Is.EqualTo(step.MaxFall).Within(0.001f), $"{step.Name} MaxFALL");
+            Assert.That((frame.SarNumerator, frame.SarDenominator), Is.EqualTo((1, 1)), step.Name);
+            frame.Dispose();
+            reader.Dispose();
+            AssertReleased(reader, baseline, step.Path, disposeCount: 1);
+        }
+    }
+
+    /// <summary>
+    ///     <para>打开后立即释放：原生对象全部归还，文件可独占打开并再次解码；释放后的会话不可再使用。</para>
+    ///     <para>Disposing right after the open returns every native object; the file can be opened exclusively and decoded again, and the released session is no longer usable.</para>
+    /// </summary>
+    [Test]
+    public void Fault_DisposeImmediatelyAfterOpen_ReleasesEverything()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        string path = M8MediaSamples.S02Video();
+        var reader = new MediaVideoReader();
+        Open(reader, path);
+        Assert.That(MediaNativeObjectTracker.LiveCount, Is.EqualTo(baseline + 4), "输入上下文、解码器上下文、包与接收帧。");
+
+        reader.Dispose();
+        reader.Dispose();
+        reader.Dispose();
+
+        AssertReleased(reader, baseline, path, disposeCount: 1);
+        Assert.That(() => reader.ReadNext(CancellationToken.None), Throws.TypeOf<ObjectDisposedException>());
+        Assert.That(() => reader.Open(path, CancellationToken.None), Throws.TypeOf<ObjectDisposedException>());
+    }
+
+    /// <summary>
+    ///     <para>从未成功打开的会话读取时给出明确异常，不触碰原生库。</para>
+    ///     <para>Reading on a session that was never opened throws an explicit exception without touching the native libraries.</para>
+    /// </summary>
+    [Test]
+    public void Fault_ReadBeforeOpen_Throws()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        using var reader = new MediaVideoReader();
+        Assert.That(() => reader.ReadNext(CancellationToken.None), Throws.TypeOf<InvalidOperationException>());
+        AssertReleased(reader, baseline, null, disposeCount: 0);
+    }
+
+    /// <summary>
+    ///     <para>预取消时不加载原生库，直接返回取消。</para>
+    ///     <para>A pre-canceled token returns canceled without loading the native libraries.</para>
+    /// </summary>
+    [Test]
+    public void Fault_PreCanceledOpen_ReturnsCanceled()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        using var reader = new MediaVideoReader();
+        MediaOpenResult opened = reader.Open(M8MediaSamples.S01EightFrames(), new CancellationToken(true));
+
+        Assert.That(opened.Succeeded, Is.False);
+        Assert.That(opened.Error.Kind, Is.EqualTo(MediaErrorKind.Canceled));
+        AssertReleased(reader, baseline, null, disposeCount: 0);
+    }
+
+    /// <summary>
+    ///     <para>打开之后取消：读取返回取消而不是流结束，随后保持终态。</para>
+    ///     <para>Canceling after the open makes the read return canceled rather than end of stream, and the terminal state is kept.</para>
+    /// </summary>
+    [Test]
+    public void Fault_CancelAfterOpen_ReturnsCanceled()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        string path = M8MediaSamples.S02Video();
+        using var source = new CancellationTokenSource();
+        using var reader = new MediaVideoReader();
+        Open(reader, path);
+        source.Cancel();
+
+        MediaReadResult result = reader.ReadNext(source.Token);
+
+        Assert.That(result.Status, Is.EqualTo(MediaReadStatus.Canceled));
+        Assert.That(result.Frame, Is.Null);
+        Assert.That(result.Error.Kind, Is.EqualTo(MediaErrorKind.Canceled));
+        Assert.That(reader.ReadNext(source.Token).Status, Is.EqualTo(MediaReadStatus.Canceled));
+        Assert.That(reader.DecodedFrameCount, Is.Zero);
+        AssertReleased(reader, baseline, path, disposeCount: 0);
+    }
+
+    /// <summary>
+    ///     <para>在读包、送包或收帧后暂停读取并取消，确认首帧未交付。</para>
+    ///     <para>Pauses after packet read, packet submission or frame receipt and cancels before the first handoff.</para>
+    /// </summary>
+    [TestCase(nameof(MediaDecodeStage.TargetPacketRead), TestName = "Fault_CancelAfterFirstTargetPacket_ReturnsCanceled")]
+    [TestCase(nameof(MediaDecodeStage.TargetPacketSent), TestName = "Fault_CancelAfterTargetPacketIsSent_ReturnsCanceled")]
+    [TestCase(nameof(MediaDecodeStage.FrameReceived), TestName = "Fault_CancelBeforeFrameIsHandedOver_ReturnsCanceled")]
+    public void Fault_CancelBeforeFirstHandoff_ReturnsCanceled(string stageName)
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        var stage = Enum.Parse<MediaDecodeStage>(stageName);
+        string path = stage == MediaDecodeStage.TargetPacketRead ? M8MediaSamples.S02LongAudio() : M8MediaSamples.S01EightFrames();
+        using var source = new CancellationTokenSource();
+        using var reader = new MediaVideoReader();
+        Open(reader, path);
+        using var gate = StageGate.Read(reader, stage, source.Token);
+
+        gate.WaitUntilReached();
+        if (stage == MediaDecodeStage.FrameReceived)
+            Assert.That(reader.OutstandingFrameCount, Is.Zero, "竞争点：首帧尚未入队。");
+        else
+            Assert.That(reader.DecodedFrameCount, Is.Zero, stage == MediaDecodeStage.TargetPacketRead
+                ? "竞争点：目标包刚读入，还没有帧交付。"
+                : "竞争点：包刚被接受，还没有帧交付。");
+
+        source.Cancel();
+        gate.Proceed();
+
+        MediaReadResult result = gate.Complete();
+        Assert.That(result.Status, Is.EqualTo(MediaReadStatus.Canceled), $"{result.Error.Kind} {result.Error.Message}");
+        Assert.That(result.Frame, Is.Null);
+        Assert.That(reader.DecodedFrameCount, Is.Zero, stage == MediaDecodeStage.TargetPacketSent
+            ? "包虽已送入，取输出之前先检查取消，帧不交付。"
+            : stageName);
+        if (stage == MediaDecodeStage.TargetPacketRead)
+            Assert.That(result.Error.Kind, Is.EqualTo(MediaErrorKind.Canceled));
+        else
+            Assert.That(reader.OutstandingFrameCount, Is.Zero, "首帧未入队：没有池槽被占用。");
+
+        if (stage == MediaDecodeStage.FrameReceived)
+            Assert.That(reader.PoolSlotCount, Is.Zero, "取消发生在取池槽之前，不分配槽。");
+
+        Assert.That(gate.Hits, Is.EqualTo(1), "阶段门只到达一次。");
+        reader.Dispose();
+        AssertReleased(reader, baseline, path, disposeCount: 1);
+    }
+
+    /// <summary>
+    ///     <para>帧已交给调用方（已入队）后取消：下一次读取返回取消，在途帧的数据不受会话状态影响仍可读取，用完后可正常归还，终态不再改写。</para>
+    ///     <para>Canceling after a frame has been handed to the caller (already queued): the next read returns canceled, the outstanding frame stays readable because its data is independent of the session state, it can still be returned, and the terminal state is never rewritten.</para>
+    /// </summary>
+    [Test]
+    public void Fault_CancelAfterFrameIsHandedOver_KeepsFrameReadable()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        string path = M8MediaSamples.S01EightFrames();
+        using var source = new CancellationTokenSource();
+        using var reader = new MediaVideoReader();
+        Open(reader, path);
+
+        // 竞争点由读取结果本身确认：首帧已交给调用方、尚未归还。
+        DecodedVideoFrame outstanding = ReadFrame(reader, 0);
+        Assert.That(reader.OutstandingFrameCount, Is.EqualTo(1));
+        source.Cancel();
+
+        MediaReadResult result = reader.ReadNext(source.Token);
+        Assert.That(result.Status, Is.EqualTo(MediaReadStatus.Canceled), $"{result.Error.Kind} {result.Error.Message}");
+        Assert.That(result.Frame, Is.Null);
+        Assert.That(reader.DecodedFrameCount, Is.EqualTo(1), "取消之后没有帧再交付。");
+        Assert.That(PlaneHash(outstanding, 0), Is.EqualTo(S01LumaHashes[0]), "在途帧数据独立于会话状态。");
+        Assert.That(reader.OutstandingFrameCount, Is.EqualTo(1), "在途帧仍由调用方持有，不因取消被回收。");
+        Assert.That(reader.ReadNext(CancellationToken.None).Status, Is.EqualTo(MediaReadStatus.Canceled), "终态不再改写。");
+
+        outstanding.Dispose();
+        Assert.That(reader.OutstandingFrameCount, Is.Zero);
+        reader.Dispose();
+        AssertReleased(reader, baseline, path, disposeCount: 1);
+    }
+
+    /// <summary>
+    ///     <para>排空过程中取消：读取线程一直读到排空信号被解码器接受（此时仍有延迟帧未交付），阶段门让它停在那里再取消；返回取消，绝不冒充流结束，终态不再改写。</para>
+    ///     <para>Canceling during the drain: the reading thread reads until the decoder accepts the drain signal (with delayed frames still undelivered), the stage gate parks it there and then cancels; the result is canceled and never masquerades as end of stream, and the terminal state is never rewritten.</para>
+    /// </summary>
+    [Test]
+    public void Fault_CancelDuringDrain_NeverReportsEndOfStream()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        string path = M8MediaSamples.S05BFrames();
+        using var source = new CancellationTokenSource();
+        using var reader = new MediaVideoReader();
+        Open(reader, path);
+        using var gate = StageGate.ReadToEnd(reader, MediaDecodeStage.DrainRequested, source.Token);
+
+        gate.WaitUntilReached();
+        long beforeDrain = reader.DecodedFrameCount;
+        Assert.That(beforeDrain, Is.InRange(1, M8MediaSamples.S05Frames - 1), "竞争点：排空信号已被接受，解码器里仍有延迟帧未交付。");
+        source.Cancel();
+        gate.Proceed();
+
+        MediaReadResult result = gate.Complete();
+        Assert.That(result.Status, Is.EqualTo(MediaReadStatus.Canceled), $"{result.Error.Kind} {result.Error.Message}");
+        Assert.That(result.Status, Is.Not.EqualTo(MediaReadStatus.EndOfStream), "排空中取消不得冒充流结束。");
+        Assert.That(reader.DecodedFrameCount, Is.EqualTo(beforeDrain), "取消之后没有延迟帧再交付。");
+        Assert.That(reader.DecodedFrameCount, Is.LessThan(M8MediaSamples.S05Frames), "排空信号之后仍有延迟帧未交付。");
+        Assert.That(reader.ReadNext(CancellationToken.None).Status, Is.EqualTo(MediaReadStatus.Canceled), "终态不再改写。");
+        Assert.That(gate.Hits, Is.EqualTo(1), "阶段门只到达一次。");
+        reader.Dispose();
+        AssertReleased(reader, baseline, path, disposeCount: 1);
+    }
+
+    /// <summary>
+    ///     <para>把帧交给调用方时提交抛错：阶段门确认解码器已交出首帧，再让钩子在该点抛出异常；按故障处理——保留首个原因、报告阶段、按所有权清理，之后不再被取消改写。</para>
+    ///     <para>A throwing submission while handing the frame to the caller: a stage gate confirms the decoder has produced the first frame, then the hook throws at that point; it is treated as a fault: the first cause is kept, the stage is reported, cleanup follows ownership, and the result is never rewritten by a later cancellation.</para>
+    /// </summary>
+    [Test]
+    public void Fault_HookException_BecomesFailureAndReleasesNativeObjects()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        string path = M8MediaSamples.S02Video();
+        using var source = new CancellationTokenSource();
+        using var reader = new MediaVideoReader();
+        Open(reader, path);
+        using var gate = StageGate.Read(reader, MediaDecodeStage.FrameReceived, source.Token);
+
+        gate.WaitUntilReached();
+        gate.Proceed(new InvalidOperationException("injected hook failure"));
+
+        MediaReadResult result = gate.Complete();
+        Assert.That(result.Status, Is.EqualTo(MediaReadStatus.Failed));
+        Assert.That(result.Frame, Is.Null);
+        Assert.That(result.Error.Kind, Is.EqualTo(MediaErrorKind.Unknown));
+        Assert.That(result.Error.Message, Does.Contain("injected hook failure").And.Contain("FrameReceived"));
+        Assert.That(reader.DecodedFrameCount, Is.Zero);
+
+        // 首个故障先于之后的取消，终态不被改写。
+        source.Cancel();
+        MediaReadResult again = reader.ReadNext(source.Token);
+        Assert.That(again.Status, Is.EqualTo(MediaReadStatus.Failed));
+        Assert.That(again.Error, Is.EqualTo(result.Error), "首个故障优先于之后的取消。");
+        Assert.That(reader.CleanupFault, Is.Null);
+        reader.Dispose();
+        AssertReleased(reader, baseline, path, disposeCount: 1);
+    }
+
+    /// <summary>
+    ///     <para>同一受控样本连续打开与释放 20 轮（奇数轮读完、偶数轮读到一帧后提前释放）：每轮原生对象归零、首帧内容一致；句柄与托管内存不单调增长。</para>
+    ///     <para>Opening and releasing the same controlled sample 20 times (odd rounds read to the end, even rounds are released after one frame): native objects return to zero and the first frame is identical every round; handles and managed memory do not grow monotonically.</para>
+    /// </summary>
+    [Test]
+    public void Repeat_TwentyOpenCycles_DoNotAccumulateHandlesOrMemory()
+    {
+        const int Rounds = 20;
+        string path = M8MediaSamples.S02Video();
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        var handles = new int[Rounds];
+        var memory = new long[Rounds];
+        string[] firstFrames = new string[Rounds];
+        using var process = Process.GetCurrentProcess();
+
+        for (int round = 0; round < Rounds; round++)
+        {
+            var reader = new MediaVideoReader();
+            Open(reader, path);
+            DecodedVideoFrame frame = ReadFrame(reader, round);
+            firstFrames[round] = M8MediaSamples.EffectivePixelHash(frame);
+            frame.Dispose();
+            if (round % 2 == 0)
+            {
+                // 偶数轮读完整个文件，奇数轮只读到一帧就提前释放。
+                MediaReadResult result;
+                while ((result = reader.ReadNext(CancellationToken.None)).Status == MediaReadStatus.Frame) result.Frame!.Dispose();
+                Assert.That(result.Status, Is.EqualTo(MediaReadStatus.EndOfStream), result.Error.Message);
+            }
+
+            reader.Dispose();
+            Assert.That(MediaNativeObjectTracker.LiveCount, Is.EqualTo(baseline), $"第 {round} 轮之后原生对象应全部归还。");
+            using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            handles[round] = process.HandleCount;
+            memory[round] = GC.GetTotalMemory(true);
+        }
+
+        TestContext.Out.WriteLine("REPEAT handles=" + string.Join(",", handles));
+        TestContext.Out.WriteLine("REPEAT managedBytes=" + string.Join(",", memory));
+        Assert.That(firstFrames, Is.All.EqualTo(firstFrames[0]));
+
+        // 阈值依据：首轮包含首次加载原生库，故以第 2 轮为基线；每轮原生对象已由计数归零与独占打开严格证明，
+        // 余下只有运行时线程池、计时器等句柄的正常波动，上限取 4 个；托管内存每轮的新对象都可回收，余量取 4 MB。
+        Assert.That(handles[^1], Is.LessThanOrEqualTo(handles[1] + 4), "末轮句柄数不应高于第 2 轮加 4。");
+        Assert.That(handles[10..].Max(), Is.LessThanOrEqualTo(handles[1..10].Min() + 4), "后半程句柄数不应高于前半程最小值加 4。");
+        Assert.That(memory[^1], Is.LessThanOrEqualTo(memory[1] + 4 * 1024 * 1024), "末轮托管内存不应高于第 2 轮加 4 MB。");
+        Assert.That(memory[10..].Average(), Is.LessThanOrEqualTo(memory[1..10].Average() + 4 * 1024 * 1024), "后半程平均托管内存不应高于前半程加 4 MB。");
+    }
+
+    /// <summary>
+    ///     <para>帧池只在没有空闲槽时分配新槽：归还后的槽被后续帧复用，同时持有的两帧数据互不覆盖。</para>
+    ///     <para>The frame pool allocates only when no slot is free: a returned slot is reused by later frames, and two frames held at once never overwrite each other.</para>
+    /// </summary>
+    [Test]
+    public void Pool_SlotsAreReusedAfterFramesAreReturned()
+    {
+        using var reader = new MediaVideoReader();
+        Open(reader, M8MediaSamples.S01EightFrames());
+
+        DecodedVideoFrame first = ReadFrame(reader, 0), second = ReadFrame(reader, 1);
+        Assert.That(reader.PoolSlotCount, Is.EqualTo(2));
+        Assert.That(reader.OutstandingFrameCount, Is.EqualTo(2));
+        Assert.That(PlaneHash(second, 0), Is.EqualTo(S01LumaHashes[1]), "第二帧不得覆盖第一帧的池槽。");
+        Assert.That(PlaneHash(first, 0), Is.EqualTo(S01LumaHashes[0]));
+
+        first.Dispose();
+        first.Dispose();
+        Assert.That(first.IsDisposed, Is.True);
+        Assert.That(reader.OutstandingFrameCount, Is.EqualTo(1), "重复释放只归还一次。");
+        second.Dispose();
+
+        DecodedVideoFrame third = ReadFrame(reader, 2), fourth = ReadFrame(reader, 3);
+        Assert.That(reader.PoolSlotCount, Is.EqualTo(2), "归还的槽被复用，不分配新槽。");
+        Assert.That(PlaneHash(third, 0), Is.EqualTo(S01LumaHashes[2]));
+        Assert.That(PlaneHash(fourth, 0), Is.EqualTo(S01LumaHashes[3]));
+        third.Dispose();
+        fourth.Dispose();
+        Assert.That(reader.OutstandingFrameCount, Is.Zero);
+    }
+
+    /// <summary>
+    ///     <para>会话释放后在途帧仍可读取与释放，读取则抛出异常。</para>
+    ///     <para>Outstanding frames can still be read and disposed after the session is released, while reading throws.</para>
+    /// </summary>
+    [Test]
+    public void Frame_SurvivesSessionDisposalAndIsStillDisposable()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        var reader = new MediaVideoReader();
+        Open(reader, M8MediaSamples.S01EightFrames());
+        DecodedVideoFrame frame = ReadFrame(reader, 0);
+
+        reader.Dispose();
+
+        Assert.That(MediaNativeObjectTracker.LiveCount, Is.EqualTo(baseline));
+        Assert.That(PlaneHash(frame, 0), Is.EqualTo(S01LumaHashes[0]), "帧数据独立于原生接收对象。");
+        frame.Dispose();
+        frame.Dispose();
+        Assert.That(frame.IsDisposed, Is.True);
+        Assert.That(reader.OutstandingFrameCount, Is.Zero);
+        Assert.That(() => reader.ReadNext(CancellationToken.None), Throws.TypeOf<ObjectDisposedException>());
+    }
+
+    /// <summary>
+    ///     <para>同一个会话对象依次打开三个定义不同的文件（64×48 8-bit → 96×64 10-bit PQ → 720×576 SAR 16:15）：每次重新打开都清空上一输入的状态，
+    ///     尺寸、位深、颜色、HDR 与像素宽高比等于各自样本定义，上一输入读到流结束的终态不再保留，上一输入尚未归还的帧仍可读取，最后原生对象全部归还。</para>
+    ///     <para>The same session object opens three files with different definitions in turn (64×48 8-bit → 96×64 10-bit PQ → 720×576 SAR 16:15): every reopen clears the state of the previous input, so size, bit depth, colour, HDR and sample aspect ratio equal each sample's definition, the end-of-stream terminal state of the previous input is not kept, a frame of the previous input that was not returned yet stays readable, and every native object is released at the end.</para>
+    /// </summary>
+    [Test]
+    public void Session_ReopenOnTheSameReaderStartsClean()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        using var reader = new MediaVideoReader();
+
+        // 第一个输入：读到流结束，但首帧仍由调用方持有。
+        Assert.That(Open(reader, M8MediaSamples.S01EightFrames()).Tracks!.FormatName, Is.EqualTo("yuv4mpegpipe"));
+        DecodedVideoFrame stale = ReadFrame(reader, 0);
+        MediaReadResult result;
+        while ((result = reader.ReadNext(CancellationToken.None)).Status == MediaReadStatus.Frame) result.Frame!.Dispose();
+        Assert.That(result.Status, Is.EqualTo(MediaReadStatus.EndOfStream), result.Error.Message);
+        Assert.That(reader.ReadNext(CancellationToken.None).Status, Is.EqualTo(MediaReadStatus.EndOfStream), "上一个输入已到终态。");
+        Assert.That(reader.OutstandingFrameCount, Is.EqualTo(1));
+
+        // 第二个输入：位深、尺寸与颜色都不同，重新打开后终态必须已清除。
+        MediaTrackSnapshot tenBit = Open(reader, M8MediaSamples.S03aTenBit()).Tracks!;
+        Assert.That((tenBit.FormatName, reader.DecodedFrameCount), Is.EqualTo(("matroska,webm", 0L)));
+        DecodedVideoFrame pq = ReadFrame(reader, 0);
+        Assert.That((pq.Width, pq.Height, pq.PixelFormat), Is.EqualTo((96, 64, MediaPixelFormat.Yuv420P10Le)));
+        Assert.That((pq.Color.Matrix.Value, pq.Color.Primaries.Value, pq.Color.Transfer.Value), Is.EqualTo((MediaColorValue.Bt2020, MediaColorValue.Bt2020, MediaColorValue.Pq)));
+        Assert.That(pq.Hdr, Is.EqualTo(MediaHdrMetadata.None));
+        Assert.That((pq.SarNumerator, pq.SarDenominator), Is.EqualTo((1, 1)));
+        pq.Dispose();
+
+        // 第三个输入：像素宽高比非方形，上一输入的帧仍按原几何可读。
+        MediaTrackSnapshot wide = Open(reader, M8MediaSamples.S06WideSar()).Tracks!;
+        MediaVideoTrackInfo wideVideo = wide.Tracks[0].Video!;
+        Assert.That((wideVideo.SampleAspectRatioNumerator, wideVideo.SampleAspectRatioDenominator), Is.EqualTo((16, 15)));
+        DecodedVideoFrame anamorphic = ReadFrame(reader, 0);
+        Assert.That((anamorphic.Width, anamorphic.Height), Is.EqualTo((720, 576)));
+        Assert.That((anamorphic.SarNumerator, anamorphic.SarDenominator), Is.EqualTo((16, 15)));
+        Assert.That(anamorphic.Color.Transfer.Value, Is.EqualTo(MediaColorValue.Bt1886), "10-bit PQ 会话的传输函数不得残留。");
+        anamorphic.Dispose();
+
+        Assert.That((stale.Width, stale.Height, stale.PixelFormat), Is.EqualTo((64, 48, MediaPixelFormat.Yuv420P)));
+        Assert.That(PlaneHash(stale, 0), Is.EqualTo(S01LumaHashes[0]), "上一输入尚未归还的帧数据不被新输入覆盖。");
+        stale.Dispose();
+        Assert.That(reader.OutstandingFrameCount, Is.Zero);
+        reader.Dispose();
+        AssertReleased(reader, baseline, M8MediaSamples.S06WideSar(), disposeCount: 1);
+    }
+
+    /// <summary>
+    ///     <para>真实解码帧的平面查询与核心层描述符逐项一致，平面存储覆盖全部图像行。</para>
+    ///     <para>Plane queries of real decoded frames match the core descriptor item by item, and each plane's storage covers every image row.</para>
+    /// </summary>
+    [Test]
+    public void DecodedFrames_PlaneQueriesMirrorCoreDescriptor()
+    {
+        foreach (var (path, format) in new[] { (M8MediaSamples.S01EightFrames(), PixelFormat.Yuv420P), (M8MediaSamples.S03aTenBit(), PixelFormat.Yuv420P10Le) })
+        {
+            using var reader = new MediaVideoReader();
+            Open(reader, path);
+            DecodedVideoFrame frame = ReadFrame(reader, 0);
+            var core = new VideoFrameDescriptor(frame.Width, frame.Height, format, ColorMatrix.Bt709, ColorPrimaries.Bt709, TransferFunction.Bt1886, ColorRange.Limited);
+
+            Assert.That(frame.PlaneCount, Is.EqualTo(core.PlaneCount));
+            for (int plane = 0; plane < core.PlaneCount; plane++)
+            {
+                Assert.That(frame.GetPlaneWidth(plane), Is.EqualTo(core.GetPlaneWidth(plane)), $"{format} plane {plane}");
+                Assert.That(frame.GetPlaneHeight(plane), Is.EqualTo(core.GetPlaneHeight(plane)), $"{format} plane {plane}");
+                Assert.That(frame.GetPlaneRowBytes(plane), Is.EqualTo(core.GetPlaneRowBytes(plane)), $"{format} plane {plane}");
+                int stride = frame.GetPlaneStride(plane);
+                Assert.That(stride, Is.GreaterThanOrEqualTo(core.GetPlaneRowBytes(plane)), $"{format} plane {plane} 步长不小于行字节数");
+                Assert.That(frame.GetPlane(plane).Length, Is.GreaterThanOrEqualTo((core.GetPlaneHeight(plane) - 1) * stride + core.GetPlaneRowBytes(plane)), $"{format} plane {plane}");
+            }
+
+            frame.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     <para>打开后切换到不可取消的读取，旧令牌不能再触发原生中断。</para>
+    ///     <para>Switching to a noncancelable read prevents the opening token from interrupting native calls.</para>
+    /// </summary>
+    [Test]
+    public void ReadNext_NoneIgnoresCancellationOfOpeningToken()
+    {
+        using var source = new CancellationTokenSource();
+        using var reader = new MediaVideoReader();
+        Assert.That(reader.Open(M8MediaSamples.S02Video(), source.Token).Succeeded, Is.True);
+        int interrupt = -1;
+        reader.SetStageHook(stage =>
+        {
+            if (stage != MediaDecodeStage.TargetPacketRead) return;
+            source.Cancel();
+            interrupt = reader.Interrupt(0);
+        });
+
+        using var frame = ReadFrame(reader, 0);
+        Assert.That(interrupt, Is.Zero);
+    }
+
+    /// <summary>
+    ///     <para>在打开完成的检查点取消，核对中断回调、清理及重开。</para>
+    ///     <para>Cancels at the opened checkpoint and verifies the interrupt callback, cleanup and reopening.</para>
+    /// </summary>
+    [Test]
+    public void Open_CancellationAtOpenedInterruptsAndReleases()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        string path = M8MediaSamples.S02Video();
+        using var source = new CancellationTokenSource();
+        using var reader = new MediaVideoReader();
+        int interrupt = -1;
+        reader.SetStageHook(stage =>
+        {
+            if (stage != MediaDecodeStage.Opened) return;
+            source.Cancel();
+            interrupt = reader.Interrupt(0);
+        });
+
+        MediaOpenResult result = reader.Open(path, source.Token);
+        Assert.That(result.Error.Kind, Is.EqualTo(MediaErrorKind.Canceled));
+        Assert.That(interrupt, Is.EqualTo(1));
+        Assert.That(reader.Interrupt(0), Is.Zero);
+        AssertReleased(reader, baseline, path, disposeCount: 0);
+    }
+
+    /// <summary>
+    ///     <para>在打开钩子注入原生错误，核对返回码、错误文本和释放。</para>
+    ///     <para>Injects a native error at the open hook and verifies its code, description and cleanup.</para>
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Open_InjectedNativeFailurePreservesCode(bool interrupted)
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        int code = interrupted ? ffmpeg.AVERROR_EXIT : ffmpeg.AVERROR_INVALIDDATA;
+        string path = M8MediaSamples.S02Video();
+        using var reader = new MediaVideoReader();
+        reader.SetStageHook(_ => MediaVideoReader.Check(code, "injected_probe"));
+
+        MediaOpenResult result = reader.Open(path, CancellationToken.None);
+        Assert.That(result.Succeeded, Is.False);
+        Assert.That(result.Error.Kind, Is.EqualTo(interrupted ? MediaErrorKind.Canceled : MediaErrorKind.InvalidData));
+        Assert.That(result.Error.NativeErrorCode, Is.EqualTo(code));
+        Assert.That(result.Error.Message, Does.Contain("injected_probe"));
+        Assert.That(result.Error.Detail, Is.Not.Null.And.Not.Empty);
+        AssertReleased(reader, baseline, path, disposeCount: 0);
+    }
+
     private static MediaOpenResult Open(MediaVideoReader reader, string path)
     {
         MediaOpenResult opened = reader.Open(path, CancellationToken.None);
