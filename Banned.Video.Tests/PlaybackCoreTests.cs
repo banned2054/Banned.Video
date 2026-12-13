@@ -1120,6 +1120,853 @@ public sealed class PlaybackCoreTests
     }
 
     /// <summary>
+    ///     <para>反复在「生产者正阻塞于队满等待」时终止会话，交替由控制线程取消与由呈现线程提交失败：每次都必须在防护时限内完成清理，不死锁，不丢引用。</para>
+    ///     <para>Repeatedly ends the session while the producer is blocked waiting for space, alternating cancellation from the control thread with a submit failure on the presenter thread: every round must finish cleanup within the hang-protection limit, without deadlock or lost references.</para>
+    /// </summary>
+    [Test]
+    public void CancelStress_ProducerBlockedOnFullQueue_NeverDeadlocksOrLeaksFrames()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        for (var round = 0; round < 200; round++)
+        {
+            bool byCancel = round % 2 == 0;
+            string stage = $"队满终止压力 第 {round} 轮（{(byCancel ? "取消" : "提交失败")}）";
+            var submitter = new PlaybackSubmitterScript { ThrowOnCall = 0, ExceptionToThrow = new InvalidOperationException("测试：提交失败") };
+            PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, submitter, tracker, new PlaybackCoreOptions { QueueCapacity = 1 }, EightFrames());
+            using (new PlaybackCleanup(core, stage))
+            {
+                // 竞争点：第一帧已入队（队满），生产者持第二帧阻塞等待空位。
+                PlaybackTestWait.Until(() => core.Statistics.WaitingProducers == 1, stage, () => PlaybackTestWait.Describe(stage, core.Statistics));
+                if (byCancel) core.Cancel();
+                else
+                {
+                    clock.Set(0);
+                    PlaybackTickResult result = core.Tick();
+                    Assert.That(result.Kind, Is.EqualTo(PlaybackTickKind.Faulted), stage);
+                }
+            }
+
+            PlaybackStatistics statistics = core.Statistics;
+            Assert.That(core.State, Is.EqualTo(byCancel ? PlaybackState.Canceled : PlaybackState.Faulted), stage);
+            Assert.That(statistics.Fault?.Stage, Is.EqualTo(byCancel ? (PlaybackFaultStage?)null : PlaybackFaultStage.Submit), stage);
+            Assert.That(statistics.TerminalNotifications, Is.EqualTo(1), stage);
+            Assert.That(statistics.OutstandingReferences, Is.Zero, stage);
+            Assert.That(statistics.ProducerHeldReferences, Is.Zero, stage);
+            Assert.That(statistics.ConsumerHeldReferences, Is.Zero, stage);
+            Assert.That(statistics.PeakQueueDepth, Is.EqualTo(1), stage);
+        }
+
+        // 期望值来源：每轮至少读取两帧（一帧入队、一帧在生产者手里）。提交失败轮里呈现端取走队首会唤醒生产者，
+        // 它至多再读入并持有一帧即再次阻塞，因此每轮 2～3 帧，200 轮共 400～500 帧；真正的判据是全部恰好释放一次。
+        Assert.That(tracker.Created, Is.InRange(400, 500));
+        Assert.That(tracker.Live, Is.Zero);
+        Assert.That(tracker.Frames.All(frame => frame.DisposeCount == 1), Is.True);
+    }
+
+    /// <summary>
+    ///     <para>Z：预热后连续 200 次「到期提交 + NoDueFrame + 重复通知」，<see cref="GC.GetAllocatedBytesForCurrentThread" /> 差值为 0。</para>
+    ///     <para>Z: after warm-up, 200 consecutive rounds of due submission, NoDueFrame and repeated notifications leave the <see cref="GC.GetAllocatedBytesForCurrentThread" /> delta at zero.</para>
+    /// </summary>
+    [Test]
+    public void Z_SteadyStateTickAndNotifications_AllocateNothing()
+    {
+        const int warmupRounds = 300;
+        const int measuredRounds = 200;
+        const int frameCount = warmupRounds + measuredRounds + 64;
+        var steps = new PlaybackSourceStep[frameCount + 1];
+        for (var i = 0; i < frameCount; i++) steps[i] = PlaybackSourceStep.Frame(Ms(i * 40L, 40));
+        steps[frameCount] = PlaybackSourceStep.End;
+
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, new PlaybackSubmitterScript(), tracker, new PlaybackCoreOptions(), steps);
+        long sessionId = core.SessionId;
+        var submittedKinds = new PlaybackTickKind[measuredRounds];
+        var submittedIndexes = new long[measuredRounds];
+        var idleKinds = new PlaybackTickKind[measuredRounds];
+        var confirmations = new bool[measuredRounds * 3];
+        var starved = new bool[measuredRounds];
+        long allocatedBefore = 0;
+        long allocatedAfter = 0;
+        using (new PlaybackCleanup(core, "Z 收尾"))
+        {
+            for (int round = 0; round < warmupRounds + measuredRounds; round++)
+            {
+                int slot = round - warmupRounds;
+                bool measured = slot >= 0;
+                long frameIndex = round;
+                clock.Set(frameIndex * 40 * MsTicks);
+                if (round == warmupRounds) allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+
+                // 生产者异步补队：队列暂时为空时节拍返回同样零分配的 NoDueFrame，直到该帧可取。
+                PlaybackTickResult submitted = default;
+                int attempts = 0;
+                while ((submitted = core.Tick()).Kind != PlaybackTickKind.FrameSubmitted && ++attempts < 1_000_000) Thread.SpinWait(32);
+
+                bool first = core.NotifyPresented(sessionId, frameIndex);
+                PlaybackTickResult idle = core.Tick();
+                bool duplicate = core.NotifyPresented(sessionId, frameIndex);
+                bool history = core.NotifyPresented(sessionId, frameIndex - 1);
+                if (round == warmupRounds + measuredRounds - 1) allocatedAfter = GC.GetAllocatedBytesForCurrentThread();
+
+                // 记录只写入预分配数组，测量窗口内不产生任何断言对象。
+                if (!measured) continue;
+                submittedKinds[slot] = submitted.Kind;
+                submittedIndexes[slot] = submitted.FrameIndex;
+                idleKinds[slot] = idle.Kind;
+                confirmations[slot * 3] = first;
+                confirmations[slot * 3 + 1] = duplicate;
+                confirmations[slot * 3 + 2] = history;
+                starved[slot] = attempts >= 1_000_000;
+            }
+        }
+
+        Assert.That(allocatedAfter - allocatedBefore, Is.Zero, "测量窗口内当前线程的堆分配字节数。");
+        Assert.That(starved.Any(value => value), Is.False, "每一轮都必须取到到期帧。");
+        Assert.That(submittedKinds.All(kind => kind == PlaybackTickKind.FrameSubmitted), Is.True);
+        Assert.That(idleKinds.All(kind => kind == PlaybackTickKind.NoDueFrame), Is.True);
+        Assert.That(confirmations.All(value => value), Is.True, "首次确认、重复通知与历史帧通知都应被接受。");
+        for (int slot = 0; slot < measuredRounds; slot++)
+            Assert.That(submittedIndexes[slot], Is.EqualTo(warmupRounds + slot));
+        Assert.That(tracker.Live, Is.Zero);
+    }
+
+    /// <summary>
+    ///     <para>末帧提交后超过交付超时（按媒体时间计）仍未确认：转 Faulted，阶段 EndDelivery，消息写明停在哪一步。</para>
+    ///     <para>When the last frame stays unconfirmed past the delivery timeout measured in media time, the session faults at the EndDelivery stage with a message naming where it stopped.</para>
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void EndDelivery_TimeoutReportsWhereItStopped(bool notifyBeforeTick)
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var options = new PlaybackCoreOptions { DeliveryTimeoutTicks = 1000 * MsTicks };
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, new PlaybackSubmitterScript(), tracker, options, FourFrames());
+        using (new PlaybackCleanup(core, "交付超时收尾"))
+        {
+            WaitForProducer(core, 4);
+            long session = core.SessionId;
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            Assert.That(core.NotifyPresented(session, 0), Is.True);
+            TickAt(core, clock, 40, PlaybackTickKind.FrameSubmitted, 1);
+            Assert.That(core.NotifyPresented(session, 1), Is.True);
+            TickAt(core, clock, 100, PlaybackTickKind.FrameSubmitted, 2);
+            Assert.That(core.NotifyPresented(session, 2), Is.True);
+            TickAt(core, clock, 120, PlaybackTickKind.FrameSubmitted, 3);
+
+            // 期望值来源：末帧在媒体时间 120 毫秒被提交，超时 1000 毫秒按媒体时间计；1120 毫秒恰好等于超时（未超过），再多 1 滴答即超过。
+            TickAt(core, clock, 1120, PlaybackTickKind.NoDueFrame, -1);
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Draining));
+
+            clock.Set(1120 * MsTicks + 1);
+            if (notifyBeforeTick)
+            {
+                Assert.That(core.NotifyPresented(session, 3), Is.False);
+                Assert.That(core.State, Is.EqualTo(PlaybackState.Faulted));
+                Assert.That(core.Statistics.LastFrameConfirmed, Is.False);
+            }
+            PlaybackTickResult result = core.Tick();
+            Assert.That(result.Kind, Is.EqualTo(PlaybackTickKind.Faulted));
+            Assert.That(result.Fault, Is.Not.Null);
+            Assert.That(result.Fault!.Stage, Is.EqualTo(PlaybackFaultStage.EndDelivery));
+            Assert.That(result.Fault.Message, Does.Contain("帧 3").And.Contain("已提交=True").And.Contain("已呈现=False").And.Contain("已回读=False").And.Contain("NotifyPresented"));
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Faulted));
+        }
+
+        Assert.That(core.Statistics.OutstandingReferences, Is.Zero);
+        Assert.That(core.Statistics.TerminalNotifications, Is.EqualTo(1));
+        Assert.That(tracker.Live, Is.Zero);
+    }
+
+    /// <summary>
+    ///     <para>回读模式下末帧只由 <c>NotifyReadback</c> 确认；<c>NotifyPresented</c> 被记录但不触发结束。</para>
+    ///     <para>In readback mode the last frame is confirmed only by <c>NotifyReadback</c>; <c>NotifyPresented</c> is recorded but does not end the session.</para>
+    /// </summary>
+    [Test]
+    public void ReadbackConfirmation_LastFrameNeedsNotifyReadback()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var options = new PlaybackCoreOptions { DeliveryConfirmation = PlaybackDeliveryConfirmation.Readback };
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, new PlaybackSubmitterScript(), tracker, options, FourFrames());
+        using (new PlaybackCleanup(core, "回读确认收尾"))
+        {
+            WaitForProducer(core, 4);
+            long session = core.SessionId;
+            long[] dueMs = [0, 40, 100, 120];
+            for (int index = 0; index < dueMs.Length; index++)
+            {
+                TickAt(core, clock, dueMs[index], PlaybackTickKind.FrameSubmitted, index);
+                if (index < 3) Assert.That(core.NotifyReadback(session, index), Is.True);
+            }
+
+            Assert.That(core.NotifyPresented(session, 3), Is.True);
+            Assert.That(core.Statistics.LastFrameConfirmed, Is.False);
+            TickAt(core, clock, 140, PlaybackTickKind.NoDueFrame, -1);
+            TickAt(core, clock, 200, PlaybackTickKind.NoDueFrame, -1);
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Draining));
+
+            Assert.That(core.NotifyReadback(session, 3), Is.True);
+            TickAt(core, clock, 219, PlaybackTickKind.NoDueFrame, -1);
+            TickAt(core, clock, 220, PlaybackTickKind.Ended, -1);
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Ended));
+            PlaybackStatistics statistics = core.Statistics;
+            Assert.That(statistics.ReadbackFrames, Is.EqualTo(4));
+            Assert.That(statistics.UnpresentedReplacedFrames, Is.Zero);
+            Assert.That(statistics.PresentedFrames, Is.EqualTo(1));
+            Assert.That(statistics.LastFrameConfirmed, Is.True);
+            Assert.That(statistics.TerminalNotifications, Is.EqualTo(1));
+        }
+    }
+
+    /// <summary>
+    ///     <para>非末帧被拒绝：计数并释放，播放继续，最终自然结束。</para>
+    ///     <para>A rejected non-last frame is counted and released while playback continues to a natural end.</para>
+    /// </summary>
+    [Test]
+    public void Rejected_NonLastFrameIsCountedDroppedAndPlaybackContinues()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var submitter = new PlaybackSubmitterScript(FrameSubmitStatus.Rejected);
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, submitter, tracker, new PlaybackCoreOptions(), FourFrames());
+        using (new PlaybackCleanup(core, "非末帧拒绝收尾"))
+        {
+            WaitForProducer(core, 4);
+            long session = core.SessionId;
+
+            // 期望值来源：帧 0 被拒绝后本节拍没有新提交，返回 NoDueFrame 且下一到期时刻是帧 1 的 40 毫秒。
+            PlaybackTickResult rejected = TickAt(core, clock, 0, PlaybackTickKind.NoDueFrame, -1);
+            Assert.That(rejected.NextDueTicks, Is.EqualTo(40 * MsTicks));
+            Assert.That(core.Statistics.RejectedFrames, Is.EqualTo(1));
+            Assert.That(core.Statistics.SubmittedFrames, Is.Zero);
+            Assert.That(tracker.Find(0)!.DisposeCount, Is.EqualTo(1));
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Draining));
+
+            TickAt(core, clock, 0, PlaybackTickKind.NoDueFrame, -1);
+            TickAt(core, clock, 40, PlaybackTickKind.FrameSubmitted, 1);
+            Assert.That(core.NotifyPresented(session, 1), Is.True);
+            TickAt(core, clock, 100, PlaybackTickKind.FrameSubmitted, 2);
+            Assert.That(core.NotifyPresented(session, 2), Is.True);
+            TickAt(core, clock, 120, PlaybackTickKind.FrameSubmitted, 3);
+            Assert.That(core.NotifyPresented(session, 3), Is.True);
+            TickAt(core, clock, 140, PlaybackTickKind.Ended, -1);
+
+            Assert.That(submitter.SubmittedIndexes, Is.EqualTo(new long[] { 0, 1, 2, 3 }));
+            Assert.That(core.Statistics.RejectedFrames, Is.EqualTo(1));
+            Assert.That(core.Statistics.SubmittedFrames, Is.EqualTo(3));
+        }
+    }
+
+    /// <summary>
+    ///     <para>宿主在覆盖前后拒绝非末帧时均只计一次，后续帧仍可交付。</para>
+    ///     <para>A host rejection before or after replacement counts once and later frames can still be delivered.</para>
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void HostRejection_NonFinalFrameIsCountedOnce(bool afterReplacement)
+    {
+        var clock = new ManualPlaybackClock();
+        var core = CreateCore(clock, new PlaybackSubmitterScript(), new PlaybackFrameTracker(), new PlaybackCoreOptions(), FourFrames());
+        using var cleanup = new PlaybackCleanup(core, "宿主拒帧收尾");
+        WaitForProducer(core, 4);
+        long session = core.SessionId;
+
+        TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+        Assert.That(core.NotifyRejected(session + 1, 0, "stale"), Is.False);
+        if (afterReplacement)
+        {
+            TickAt(core, clock, 40, PlaybackTickKind.FrameSubmitted, 1);
+            Assert.That(core.Statistics.UnpresentedReplacedFrames, Is.EqualTo(1));
+        }
+
+        Assert.That(core.NotifyRejected(session, 0, "invalid frame"), Is.True);
+        Assert.That(core.NotifyRejected(session, 0, "duplicate"), Is.True);
+        Assert.That(core.NotifyPresented(session, 0), Is.False);
+        Assert.That(core.NotifyReadback(session, 0), Is.False);
+        if (!afterReplacement) TickAt(core, clock, 40, PlaybackTickKind.FrameSubmitted, 1);
+        Assert.That(core.NotifyPresented(session, 1), Is.True);
+        TickAt(core, clock, 100, PlaybackTickKind.FrameSubmitted, 2);
+        Assert.That(core.NotifyPresented(session, 2), Is.True);
+        TickAt(core, clock, 120, PlaybackTickKind.FrameSubmitted, 3);
+        Assert.That(core.NotifyPresented(session, 3), Is.True);
+        TickAt(core, clock, 140, PlaybackTickKind.Ended, -1);
+
+        PlaybackStatistics statistics = core.Statistics;
+        Assert.That(statistics.RejectedFrames, Is.EqualTo(1));
+        Assert.That(statistics.SubmittedFrames, Is.EqualTo(4));
+        Assert.That(statistics.PresentedFrames, Is.EqualTo(3));
+        Assert.That(statistics.ReadbackFrames, Is.Zero);
+        Assert.That(statistics.UnpresentedReplacedFrames, Is.Zero);
+    }
+
+    /// <summary>
+    ///     <para>宿主在 EOF 前后拒绝末帧时均以拒帧原因结束。</para>
+    ///     <para>Host rejection of the final frame faults with the rejection reason on either side of EOF.</para>
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void HostRejection_FinalFrameFaultsWithReason(bool beforeEof)
+    {
+        var clock = new ManualPlaybackClock();
+        var gate = new PlaybackSourceGate(4);
+        var source = new PlaybackFakeSource(new PlaybackFrameTracker(), FourFrames()) { Gate = beforeEof ? gate : null };
+        var core = new PlaybackCore<PlaybackTestFrame>(source, new PlaybackSubmitterScript(), clock, new PlaybackCoreOptions());
+        try
+        {
+            if (beforeEof) Assert.That(gate.Reached.Wait(PlaybackTestWait.Timeout), Is.True);
+            else WaitForProducer(core, 4);
+
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            TickAt(core, clock, 120, PlaybackTickKind.FrameSubmitted, 3);
+            Assert.That(core.NotifyRejected(core.SessionId, 3, "invalid final frame"), Is.True);
+            if (beforeEof) Assert.That(core.State, Is.EqualTo(PlaybackState.Running));
+            gate.Release.Set();
+
+            PlaybackStatistics statistics = PlaybackTestWait.UntilTerminal(core, "末帧被宿主拒绝");
+            Assert.That(statistics.Fault?.Stage, Is.EqualTo(PlaybackFaultStage.Submit));
+            Assert.That(statistics.Fault?.Message, Does.Contain("invalid final frame"));
+            Assert.That(statistics.RejectedFrames, Is.EqualTo(1));
+            Assert.That(statistics.LastFrameConfirmed, Is.False);
+            Assert.That(statistics.TerminalNotifications, Is.EqualTo(1));
+        }
+        finally
+        {
+            gate.Release.Set();
+            DisposeAndWait(core, "宿主拒绝末帧收尾");
+        }
+    }
+
+    /// <summary>
+    ///     <para>末帧被拒绝即转 Faulted：末帧不可丢。</para>
+    ///     <para>A rejected last frame faults the session: the last frame must not be lost.</para>
+    /// </summary>
+    [Test]
+    public void Rejected_LastFrame_FaultsAtSubmit()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var cause = new ArgumentOutOfRangeException("Matrix", "The BT.2020 constant-luminance (bt2020c) transform is unsupported.");
+        var submitter = new PlaybackSubmitterScript(FrameSubmitStatus.Accepted, FrameSubmitStatus.Accepted, FrameSubmitStatus.Accepted, FrameSubmitStatus.Rejected)
+        {
+            Rejection = new PlaybackFault(PlaybackFaultStage.Submit, cause.Message, cause, 0)
+        };
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, submitter, tracker, new PlaybackCoreOptions(), FourFrames());
+        using (new PlaybackCleanup(core, "末帧拒绝收尾"))
+        {
+            WaitForProducer(core, 4);
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            TickAt(core, clock, 40, PlaybackTickKind.FrameSubmitted, 1);
+            TickAt(core, clock, 100, PlaybackTickKind.FrameSubmitted, 2);
+
+            PlaybackTickResult result = TickAt(core, clock, 120, PlaybackTickKind.Faulted, -1);
+            Assert.That(result.Fault, Is.Not.Null);
+            Assert.That(result.Fault!.Stage, Is.EqualTo(PlaybackFaultStage.Submit));
+            Assert.That(result.Fault.Message, Does.Contain("末帧").And.Contain("bt2020c"));
+            Assert.That(result.Fault.Exception, Is.SameAs(cause));
+            Assert.That(tracker.Find(3)!.DisposeCount, Is.EqualTo(1));
+            Assert.That(core.Statistics.RejectedFrames, Is.EqualTo(1));
+        }
+
+        Assert.That(core.Statistics.OutstandingReferences, Is.Zero);
+        Assert.That(tracker.Live, Is.Zero);
+    }
+
+    /// <summary>
+    ///     <para>EOF 确认被拒帧是末帧时保留原始暂存故障。</para>
+    ///     <para>EOF preserves the original staging fault when the rejected frame turns out to be final.</para>
+    /// </summary>
+    [Test]
+    public void Rejected_LastFrameBeforeEndIsKnown_FaultsOnceProducerCompletes()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        const int nativeError = -22;
+        var cause = new ArgumentException("Staging rejected the plane layout.");
+        var submitter = new PlaybackSubmitterScript(FrameSubmitStatus.Accepted, FrameSubmitStatus.Accepted, FrameSubmitStatus.Accepted, FrameSubmitStatus.Rejected)
+        {
+            Rejection = new PlaybackFault(PlaybackFaultStage.Submit, cause.Message, cause, nativeError)
+        };
+        var gate = new PlaybackSourceGate(4);
+        var source = new PlaybackFakeSource(tracker, FourFrames()) { Gate = gate };
+        var core = new PlaybackCore<PlaybackTestFrame>(source, submitter, clock, new PlaybackCoreOptions());
+        using (new PlaybackCleanup(core, "末帧延迟识别收尾"))
+        {
+            // 竞争点：四帧都已入队，生产者卡在返回 End 之前，末帧身份尚未确定。
+            Assert.That(gate.Reached.Wait(PlaybackTestWait.Timeout), Is.True, PlaybackTestWait.Describe("等待生产者到达结束前的闸门", core.Statistics));
+            Assert.That(core.Statistics.FramesEnqueued, Is.EqualTo(4));
+
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Running));
+            TickAt(core, clock, 40, PlaybackTickKind.FrameSubmitted, 1);
+            TickAt(core, clock, 100, PlaybackTickKind.FrameSubmitted, 2);
+            PlaybackTickResult rejected = TickAt(core, clock, 120, PlaybackTickKind.NoDueFrame, -1);
+            Assert.That(rejected.NextDueTicks, Is.EqualTo(-1));
+            Assert.That(core.Statistics.RejectedFrames, Is.EqualTo(1));
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Running));
+
+            gate.Release.Set();
+            PlaybackStatistics statistics = PlaybackTestWait.UntilTerminal(core, "末帧被拒后等待终态");
+            PlaybackTickResult faulted = TickAt(core, clock, 121, PlaybackTickKind.Faulted, -1);
+            Assert.That(faulted.Fault, Is.Not.Null);
+            Assert.That(faulted.Fault!.Stage, Is.EqualTo(PlaybackFaultStage.Submit));
+            Assert.That(faulted.Fault.Message, Does.Contain("末帧").And.Contain(cause.Message));
+            Assert.That(faulted.Fault.Exception, Is.SameAs(cause));
+            Assert.That(faulted.Fault.NativeErrorCode, Is.EqualTo(nativeError));
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Faulted));
+            Assert.That(statistics.Fault, Is.SameAs(faulted.Fault));
+            Assert.That(statistics.TerminalNotifications, Is.EqualTo(1));
+        }
+    }
+
+    /// <summary>
+    ///     <para>末帧 Busy 时一直保持待提交，直到被接受。</para>
+    ///     <para>A busy last frame stays pending until it is accepted.</para>
+    /// </summary>
+    [Test]
+    public void LastFrameBusy_StaysPendingUntilAccepted()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var submitter = new PlaybackSubmitterScript(FrameSubmitStatus.Accepted, FrameSubmitStatus.Accepted, FrameSubmitStatus.Accepted, FrameSubmitStatus.Busy);
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, submitter, tracker, new PlaybackCoreOptions(), FourFrames());
+        using (new PlaybackCleanup(core, "末帧 Busy 收尾"))
+        {
+            WaitForProducer(core, 4);
+            long session = core.SessionId;
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            TickAt(core, clock, 40, PlaybackTickKind.FrameSubmitted, 1);
+            TickAt(core, clock, 100, PlaybackTickKind.FrameSubmitted, 2);
+
+            PlaybackTickResult busy = TickAt(core, clock, 120, PlaybackTickKind.Busy, 3);
+            Assert.That(busy.NextDueTicks, Is.EqualTo(120 * MsTicks));
+            Assert.That(core.Statistics.SubmittedFrames, Is.EqualTo(3));
+            Assert.That(tracker.Find(3)!.DisposeCount, Is.Zero);
+            Assert.That(core.Statistics.ConsumerHeldReferences, Is.EqualTo(1));
+
+            TickAt(core, clock, 121, PlaybackTickKind.FrameSubmitted, 3);
+            Assert.That(core.NotifyPresented(session, 3), Is.True);
+            Assert.That(core.Statistics.SubmittedFrames, Is.EqualTo(4));
+            Assert.That(submitter.SubmittedIndexes, Is.EqualTo(new long[] { 0, 1, 2, 3, 3 }));
+            TickAt(core, clock, 141, PlaybackTickKind.Ended, -1);
+        }
+    }
+
+    /// <summary>
+    ///     <para>上一已提交帧尚未被 NotifyPresented 确认就被新帧覆盖时计入替换；迟到的确认仍按唯一帧计数。</para>
+    ///     <para>A submitted frame overwritten before NotifyPresented confirms it is counted as replaced; a late confirmation is still counted once per frame.</para>
+    /// </summary>
+    [Test]
+    public void SubmittedFramesOverwrittenWithoutPresentation_AreCountedAsUnpresentedReplaced()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, new PlaybackSubmitterScript(), tracker, new PlaybackCoreOptions(), FourFrames());
+        using (new PlaybackCleanup(core, "替换记录收尾"))
+        {
+            WaitForProducer(core, 4);
+            long session = core.SessionId;
+
+            // 期望值来源：帧 1 覆盖未确认的帧 0，帧 2 覆盖未确认的帧 1，帧 3 覆盖未确认的帧 2，共 3 次；末帧之后没有新帧，不会被替换。
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            Assert.That(core.Statistics.UnpresentedReplacedFrames, Is.Zero);
+            TickAt(core, clock, 40, PlaybackTickKind.FrameSubmitted, 1);
+            Assert.That(core.Statistics.UnpresentedReplacedFrames, Is.EqualTo(1));
+            TickAt(core, clock, 100, PlaybackTickKind.FrameSubmitted, 2);
+            Assert.That(core.Statistics.UnpresentedReplacedFrames, Is.EqualTo(2));
+            TickAt(core, clock, 120, PlaybackTickKind.FrameSubmitted, 3);
+            Assert.That(core.Statistics.UnpresentedReplacedFrames, Is.EqualTo(3));
+
+            // 被替换的帧 0 之后才收到确认：仍按唯一帧计入 PresentedFrames，替换计数不变。
+            Assert.That(core.NotifyPresented(session, 0), Is.True);
+            Assert.That(core.Statistics.PresentedFrames, Is.EqualTo(1));
+            Assert.That(core.Statistics.UnpresentedReplacedFrames, Is.EqualTo(3));
+        }
+    }
+
+    /// <summary>
+    ///     <para>未知帧号（从未提交，如被迟到跳过）的通知返回 false，不计入任何计数。</para>
+    ///     <para>Notifications for unknown frame indexes (never submitted, such as late-skipped frames) return false and are not counted.</para>
+    /// </summary>
+    [Test]
+    public void UnknownFrameIndexNotifications_ReturnFalseAndAreNotCounted()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, new PlaybackSubmitterScript(), tracker, new PlaybackCoreOptions(), FourFrames());
+        using (new PlaybackCleanup(core, "未知帧号收尾"))
+        {
+            WaitForProducer(core, 4);
+            long session = core.SessionId;
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            TickAt(core, clock, 110, PlaybackTickKind.FrameSubmitted, 2);
+
+            Assert.That(core.NotifyPresented(session, 1), Is.False, "帧 1 被迟到跳过，从未提交。");
+            Assert.That(core.NotifyReadback(session, 1), Is.False);
+            Assert.That(core.NotifyPresented(session, 7), Is.False);
+            Assert.That(core.NotifyPresented(session, -1), Is.False);
+            Assert.That(core.Statistics.PresentedFrames, Is.Zero);
+            Assert.That(core.Statistics.ReadbackFrames, Is.Zero);
+            Assert.That(core.Statistics.StaleNotifications, Is.Zero);
+
+            Assert.That(core.NotifyPresented(session, 0), Is.True);
+            Assert.That(core.NotifyPresented(session, 2), Is.True);
+            Assert.That(core.Statistics.PresentedFrames, Is.EqualTo(2));
+        }
+    }
+
+    /// <summary>
+    ///     <para>帧源 Open 失败：状态 Faulted，阶段 Open；Opening 与 Completion 均为 Faulted 并保留首个原因；帧源被释放。</para>
+    ///     <para>When the source's Open fails: the state is Faulted at the Open stage, Opening and Completion both fault with the first cause, and the source is released.</para>
+    /// </summary>
+    [Test]
+    public void OpenFailure_FaultsOpeningAndCompletionKeepingFirstCause()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var openFault = new PlaybackFault(PlaybackFaultStage.Open, "测试：打开失败。", null, -5);
+        var source = new PlaybackFakeSource(tracker, FourFrames()) { OpenFault = openFault };
+        var core = new PlaybackCore<PlaybackTestFrame>(source, new PlaybackSubmitterScript(), clock, new PlaybackCoreOptions());
+        using (new PlaybackCleanup(core, "打开失败收尾"))
+        {
+            PlaybackStatistics statistics = PlaybackTestWait.UntilTerminal(core, "等待打开失败后的终态");
+
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Faulted));
+            Assert.That(statistics.Fault, Is.SameAs(openFault));
+            Assert.That(statistics.Fault!.Stage, Is.EqualTo(PlaybackFaultStage.Open));
+            Assert.That(statistics.TerminalNotifications, Is.EqualTo(1));
+            Assert.That(statistics.OutstandingReferences, Is.Zero);
+            Assert.That(core.Opening.IsFaulted, Is.True, "Opening 随即 Faulted。");
+            Assert.That(((PlaybackFaultException)core.Opening.Exception!.InnerException!).Fault, Is.SameAs(openFault));
+            Assert.That(core.Completion.IsFaulted, Is.True, "Completion 随即 Faulted。");
+            Assert.That(source.ReadCount, Is.Zero);
+            Assert.That(source.DisposeCount, Is.EqualTo(1));
+            Assert.That(tracker.Created, Is.Zero);
+
+            PlaybackTickResult result = TickAt(core, clock, 0, PlaybackTickKind.Faulted, -1);
+            Assert.That(result.Fault, Is.SameAs(openFault));
+        }
+    }
+
+    /// <summary>
+    ///     <para>帧源 Open 抛出异常：保留为首个原因，阶段 Open。</para>
+    ///     <para>When the source's Open throws: the exception is kept as the first cause at the Open stage.</para>
+    /// </summary>
+    [Test]
+    public void OpenThrows_PreservesExceptionAtOpenStage()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var failure = new InvalidOperationException("测试：打开抛出异常");
+        var source = new PlaybackFakeSource(tracker, FourFrames()) { OpenException = failure };
+        var core = new PlaybackCore<PlaybackTestFrame>(source, new PlaybackSubmitterScript(), clock, new PlaybackCoreOptions());
+        using (new PlaybackCleanup(core, "打开异常收尾"))
+        {
+            PlaybackStatistics statistics = PlaybackTestWait.UntilTerminal(core, "等待打开异常后的终态");
+
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Faulted));
+            Assert.That(statistics.Fault, Is.Not.Null);
+            Assert.That(statistics.Fault!.Stage, Is.EqualTo(PlaybackFaultStage.Open));
+            Assert.That(statistics.Fault.Exception, Is.SameAs(failure));
+            Assert.That(core.Opening.IsFaulted, Is.True);
+            Assert.That(source.DisposeCount, Is.EqualTo(1));
+        }
+    }
+
+    /// <summary>
+    ///     <para>帧源读取时抛出异常：保留为首个原因，阶段 Read；已取得的帧恰好释放一次。</para>
+    ///     <para>When the source throws while reading: the exception is kept as the first cause at the Read stage and the frame already obtained is released exactly once.</para>
+    /// </summary>
+    [Test]
+    public void ReadThrows_PreservesExceptionAtReadStageAndReleasesFrames()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var failure = new IOException("测试：读取抛出异常");
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, new PlaybackSubmitterScript(), tracker, new PlaybackCoreOptions { QueueCapacity = 1 },
+            PlaybackSourceStep.Frame(Ms(0, 40)), PlaybackSourceStep.Throws(failure), PlaybackSourceStep.End);
+        using (new PlaybackCleanup(core, "读取异常收尾"))
+        {
+            PlaybackStatistics statistics = PlaybackTestWait.UntilTerminal(core, "等待读取异常后的终态");
+
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Faulted));
+            Assert.That(statistics.Fault, Is.Not.Null);
+            Assert.That(statistics.Fault!.Stage, Is.EqualTo(PlaybackFaultStage.Read));
+            Assert.That(statistics.Fault.Exception, Is.SameAs(failure));
+            Assert.That(core.Opening.IsCompletedSuccessfully, Is.True);
+            Assert.That(statistics.TerminalNotifications, Is.EqualTo(1));
+            Assert.That(statistics.OutstandingReferences, Is.Zero);
+            Assert.That(tracker.Find(0)!.DisposeCount, Is.EqualTo(1));
+        }
+
+        Assert.That(tracker.Live, Is.Zero);
+    }
+
+    /// <summary>
+    ///     <para>同步提交耗时超过交付窗口时，返回后的即时确认仍然有效。</para>
+    ///     <para>Immediate confirmation remains valid when synchronous submission exceeds the delivery window.</para>
+    /// </summary>
+    [Test]
+    public void SlowSubmit_DeliveryWindowStartsAfterAcceptance()
+    {
+        var clock = new ManualPlaybackClock();
+        var submitter = new PlaybackSubmitterScript
+        {
+            OnSubmit = index =>
+            {
+                if (index == 3) clock.Set(200 * MsTicks);
+            }
+        };
+        var options = new PlaybackCoreOptions { DeliveryTimeoutTicks = 10 * MsTicks };
+        var core = CreateCore(clock, submitter, new PlaybackFrameTracker(), options, FourFrames());
+        using (new PlaybackCleanup(core, "同步提交收尾"))
+        {
+            WaitForProducer(core, 4);
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            TickAt(core, clock, 120, PlaybackTickKind.FrameSubmitted, 3);
+            Assert.That(core.NotifyPresented(core.SessionId, 3), Is.True);
+            TickAt(core, clock, 219, PlaybackTickKind.NoDueFrame, -1);
+            TickAt(core, clock, 220, PlaybackTickKind.Ended, -1);
+        }
+    }
+
+    /// <summary>
+    ///     <para>后续帧到达后，先前暂存的迟到确认只计一次。</para>
+    ///     <para>Counts a deferred late confirmation exactly once when another frame arrives.</para>
+    /// </summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    public void LateConfirmationBeforeNextFrame_CountsOnce(bool presented)
+    {
+        var clock = new ManualPlaybackClock();
+        var gate = new PlaybackSourceGate(1);
+        var source = new PlaybackFakeSource(new PlaybackFrameTracker(), FourFrames()) { Gate = gate };
+        var options = new PlaybackCoreOptions
+        {
+            DeliveryConfirmation = presented ? PlaybackDeliveryConfirmation.Presented : PlaybackDeliveryConfirmation.Readback,
+            DeliveryTimeoutTicks = 10 * MsTicks
+        };
+        var core = new PlaybackCore<PlaybackTestFrame>(source, new PlaybackSubmitterScript(), clock, options);
+        try
+        {
+            Assert.That(gate.Reached.Wait(PlaybackTestWait.Timeout), Is.True);
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            clock.Set(11 * MsTicks);
+            Assert.That(presented ? core.NotifyPresented(core.SessionId, 0) : core.NotifyReadback(core.SessionId, 0), Is.False);
+            gate.Release.Set();
+            WaitForProducer(core, 4);
+            Assert.That(presented ? core.Statistics.PresentedFrames : core.Statistics.ReadbackFrames, Is.EqualTo(1));
+            Assert.That(presented ? core.NotifyPresented(core.SessionId, 0) : core.NotifyReadback(core.SessionId, 0), Is.True);
+            Assert.That(presented ? core.Statistics.PresentedFrames : core.Statistics.ReadbackFrames, Is.EqualTo(1));
+        }
+        finally
+        {
+            gate.Release.Set();
+            DisposeAndWait(core, "非末帧迟到确认收尾");
+        }
+    }
+
+    /// <summary>
+    ///     <para>末帧身份在超时回读之后才确定时，仍须报告交付超时。</para>
+    ///     <para>Reports a delivery timeout even when EOF follows a late readback.</para>
+    /// </summary>
+    [Test]
+    public void LateReadbackBeforeEof_CannotEndNormally()
+    {
+        var clock = new ManualPlaybackClock();
+        var gate = new PlaybackSourceGate(4);
+        var source = new PlaybackFakeSource(new PlaybackFrameTracker(), FourFrames()) { Gate = gate };
+        var options = new PlaybackCoreOptions
+        {
+            DeliveryConfirmation = PlaybackDeliveryConfirmation.Readback,
+            DeliveryTimeoutTicks = 1000 * MsTicks
+        };
+        var core = new PlaybackCore<PlaybackTestFrame>(source, new PlaybackSubmitterScript(), clock, options);
+        try
+        {
+            Assert.That(gate.Reached.Wait(PlaybackTestWait.Timeout), Is.True);
+            TickAt(core, clock, 0, PlaybackTickKind.FrameSubmitted, 0);
+            TickAt(core, clock, 120, PlaybackTickKind.FrameSubmitted, 3);
+            clock.Set(1120 * MsTicks + 1);
+            Assert.That(core.NotifyReadback(core.SessionId, 3), Is.False);
+            gate.Release.Set();
+            PlaybackStatistics statistics = PlaybackTestWait.UntilTerminal(core, "超时回读后等待 EOF");
+            Assert.That(statistics.Fault?.Stage, Is.EqualTo(PlaybackFaultStage.EndDelivery));
+            Assert.That(statistics.LastFrameConfirmed, Is.False);
+            Assert.That(statistics.OutstandingReferences, Is.Zero);
+        }
+        finally
+        {
+            gate.Release.Set();
+            DisposeAndWait(core, "超时回读收尾");
+        }
+    }
+
+    /// <summary>
+    ///     <para>取消回调阻塞并抛错时，调用方仍能返回，清理完成后再通知终态。</para>
+    ///     <para>A blocking, throwing callback lets the caller return and delays completion until cleanup finishes.</para>
+    /// </summary>
+    [Test]
+    public void Cancel_BlockingCallbackFailure_DoesNotSkipCleanup()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var tracker = new PlaybackFrameTracker();
+        var source = new PlaybackFakeSource(tracker, FourFrames())
+        {
+            OnCancellation = () =>
+            {
+                entered.Set();
+                if (!release.Wait(PlaybackTestWait.Timeout)) throw new TimeoutException();
+                throw new InvalidOperationException("取消回调故障");
+            }
+        };
+        var core = new PlaybackCore<PlaybackTestFrame>(source, new PlaybackSubmitterScript(), new ManualPlaybackClock(), new PlaybackCoreOptions());
+        try
+        {
+            WaitForProducer(core, 4);
+            core.Cancel();
+            core.Cancel();
+            Assert.That(entered.Wait(PlaybackTestWait.Timeout), Is.True);
+            Assert.That(core.Completion.IsCompleted, Is.False);
+        }
+        finally
+        {
+            release.Set();
+            DisposeAndWait(core, "取消回调故障收尾");
+        }
+
+        Assert.That(core.Completion.IsCanceled, Is.True);
+        Assert.That(core.Statistics.CleanupFault?.Exception?.GetBaseException().Message, Is.EqualTo("取消回调故障"));
+        Assert.That(core.Statistics.TerminalNotifications, Is.EqualTo(1));
+        Assert.That(tracker.Live, Is.Zero);
+        Assert.That(source.DisposeCount, Is.EqualTo(1));
+    }
+
+    /// <summary>
+    ///     <para>帧源阻塞在 Open 时取消：生产者被唤醒，会话以 Canceled 结束，帧源被释放。</para>
+    ///     <para>Cancelling while the source blocks in Open wakes the producer, ends the session as Canceled and releases the source.</para>
+    /// </summary>
+    [Test]
+    public void CancelWhileSourceOpenIsBlocked_CompletesAsCanceledAndReleasesSource()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var gate = new PlaybackSourceGate(0);
+        var source = new PlaybackFakeSource(tracker, FourFrames()) { OpenGate = gate };
+        var core = new PlaybackCore<PlaybackTestFrame>(source, new PlaybackSubmitterScript(), clock, new PlaybackCoreOptions());
+        using (new PlaybackCleanup(core, "打开阻塞时取消后释放"))
+        {
+            // 竞争点：生产者卡在 Open 里。
+            Assert.That(gate.Reached.Wait(PlaybackTestWait.Timeout), Is.True, PlaybackTestWait.Describe("等待生产者进入 Open", core.Statistics));
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Opening));
+            Assert.That(core.Opening.IsCompleted, Is.False);
+
+            core.Cancel();
+        }
+
+        Assert.That(core.State, Is.EqualTo(PlaybackState.Canceled));
+        Assert.That(core.Completion.IsCompleted, Is.True);
+        Assert.That(core.Completion.Status, Is.EqualTo(TaskStatus.Canceled));
+        Assert.That(core.Opening.IsCanceled, Is.True);
+        Assert.That(source.ReadCount, Is.Zero);
+        Assert.That(source.DisposeCount, Is.EqualTo(1));
+        Assert.That(tracker.Created, Is.Zero);
+        Assert.That(core.Statistics.TerminalNotifications, Is.EqualTo(1));
+    }
+
+    /// <summary>
+    ///     <para>空流：没有任何可呈现的帧，生产端完成即自然结束，无需消费者再调用节拍。</para>
+    ///     <para>An empty stream: with nothing to present, the session ends naturally as soon as the producer completes, without another tick from the consumer.</para>
+    /// </summary>
+    [Test]
+    public void EmptyStream_EndsNaturallyWithoutFrames()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        PlaybackCore<PlaybackTestFrame> core = CreateCore(clock, new PlaybackSubmitterScript(), tracker, new PlaybackCoreOptions(), PlaybackSourceStep.End);
+        using (new PlaybackCleanup(core, "空流收尾"))
+        {
+            PlaybackStatistics statistics = PlaybackTestWait.UntilTerminal(core, "等待空流结束");
+
+            Assert.That(core.State, Is.EqualTo(PlaybackState.Ended));
+            Assert.That(core.Completion.Status, Is.EqualTo(TaskStatus.RanToCompletion));
+            Assert.That(statistics.TerminalNotifications, Is.EqualTo(1));
+            Assert.That(statistics.FramesRead, Is.Zero);
+            Assert.That(statistics.LastFrameIndex, Is.EqualTo(-1));
+            Assert.That(statistics.EndHoldUntilTicks, Is.EqualTo(-1));
+            Assert.That(statistics.Fault, Is.Null);
+            TickAt(core, clock, 0, PlaybackTickKind.Ended, -1);
+        }
+    }
+
+    /// <summary>
+    ///     <para>首帧到达前挂起：挂起期间没有任何帧变为到期，恢复后首帧在其首个节拍立即提交。</para>
+    ///     <para>Suspending before the first frame: nothing becomes due while suspended, and after resume the first frame is submitted on its first tick.</para>
+    /// </summary>
+    [Test]
+    public void SuspendBeforeFirstFrame_NothingBecomesDueUntilResume()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var gate = new PlaybackSourceGate(0);
+        var source = new PlaybackFakeSource(tracker, FourFrames()) { Gate = gate };
+        var submitter = new PlaybackSubmitterScript();
+        var core = new PlaybackCore<PlaybackTestFrame>(source, submitter, clock, new PlaybackCoreOptions());
+        using (new PlaybackCleanup(core, "首帧前挂起收尾"))
+        {
+            core.Suspend();
+            gate.Release.Set();
+            WaitForProducer(core, 4);
+
+            // 期望值来源：挂起期间媒体时间冻结且原点未确立，帧已排队也不到期。
+            PlaybackTickResult suspended = TickAt(core, clock, 0, PlaybackTickKind.NoDueFrame, -1);
+            Assert.That(suspended.NextDueTicks, Is.EqualTo(0), "下一到期时刻是队首帧的起点 0。");
+            TickAt(core, clock, 60, PlaybackTickKind.NoDueFrame, -1);
+            Assert.That(core.Statistics.SubmittedFrames, Is.Zero);
+
+            core.Resume();
+            // 恢复后首帧在时钟 60 毫秒被取出，该时刻成为媒体时间原点。
+            TickAt(core, clock, 60, PlaybackTickKind.FrameSubmitted, 0);
+            TickAt(core, clock, 99, PlaybackTickKind.NoDueFrame, -1);
+            TickAt(core, clock, 100, PlaybackTickKind.FrameSubmitted, 1);
+            TickAt(core, clock, 160, PlaybackTickKind.FrameSubmitted, 2);
+            TickAt(core, clock, 180, PlaybackTickKind.FrameSubmitted, 3);
+            Assert.That(submitter.SubmittedIndexes, Is.EqualTo(new long[] { 0, 1, 2, 3 }));
+        }
+    }
+
+    /// <summary>
+    ///     <para>非法选项或空参数在启动生产者之前抛出异常。</para>
+    ///     <para>Invalid options or null arguments throw before the producer starts.</para>
+    /// </summary>
+    [Test]
+    public void InvalidOptionsOrArguments_ThrowWithoutStartingTheProducer()
+    {
+        var clock = new ManualPlaybackClock();
+        var tracker = new PlaybackFrameTracker();
+        var source = new PlaybackFakeSource(tracker, FourFrames());
+        var submitter = new PlaybackSubmitterScript();
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PlaybackCore<PlaybackTestFrame>(source, submitter, clock, new PlaybackCoreOptions { QueueCapacity = 0 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PlaybackCore<PlaybackTestFrame>(source, submitter, clock, new PlaybackCoreOptions { QueueCapacity = -4 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PlaybackCore<PlaybackTestFrame>(source, submitter, clock, new PlaybackCoreOptions { DeliveryTimeoutTicks = 0 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PlaybackCore<PlaybackTestFrame>(source, submitter, clock, new PlaybackCoreOptions { DeliveryTimeoutTicks = -1 }));
+        Assert.Throws<ArgumentNullException>(() => new PlaybackCore<PlaybackTestFrame>(null!, submitter, clock, new PlaybackCoreOptions()));
+        Assert.Throws<ArgumentNullException>(() => new PlaybackCore<PlaybackTestFrame>(source, null!, clock, new PlaybackCoreOptions()));
+        Assert.Throws<ArgumentNullException>(() => new PlaybackCore<PlaybackTestFrame>(source, submitter, null!, new PlaybackCoreOptions()));
+        Assert.Throws<ArgumentNullException>(() => new PlaybackCore<PlaybackTestFrame>(source, submitter, clock, null!));
+
+        Assert.That(source.OpenCount, Is.Zero);
+        Assert.That(tracker.Created, Is.Zero);
+        Assert.That(new PlaybackCoreOptions().QueueCapacity, Is.EqualTo(PlaybackCoreOptions.DefaultQueueCapacity));
+        Assert.That(new PlaybackCoreOptions().DeliveryTimeoutTicks, Is.EqualTo(TimeSpan.FromSeconds(10).Ticks));
+        Assert.That(new PlaybackCoreOptions().DeliveryConfirmation, Is.EqualTo(PlaybackDeliveryConfirmation.Presented));
+    }
+
+    /// <summary>
     ///     <para>创建四帧序列：tb 1/1000，PTS 0/40/100/120 毫秒，时长 40/40/20/20 毫秒，随后结束。</para>
     ///     <para>Builds the four-frame sequence: time base 1/1000, PTS 0/40/100/120 ms, durations 40/40/20/20 ms, then the end.</para>
     /// </summary>
