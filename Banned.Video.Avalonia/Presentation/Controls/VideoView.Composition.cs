@@ -15,7 +15,8 @@ public sealed partial class VideoView
     private IReadbackRenderEngine? _readback;
     private Task? _readbackDrain;
     private WriteableBitmap? _bitmap;
-    private bool _readbackPending;
+    private CompositionFrame _compositionFrame;
+    private CompositionFrame _compositionFrameBeforePending;
     private string? _fallbackReason;
     private long _generation;
     private long _bitmapFrames;
@@ -25,6 +26,56 @@ public sealed partial class VideoView
     private readonly BitmapPresenter _presenter = new() { IsHitTestVisible = false };
     private bool _forceCompatibility;
     private PixelSize _pendingSize;
+
+    /// <summary>
+    ///     <para>合成目标保留的画面或等待复制的回读帧。</para>
+    ///     <para>Image retained by the composition target or awaiting readback.</para>
+    /// </summary>
+    private enum CompositionFrame
+    {
+        /// <summary>
+        ///     <para>无保留画面。</para>
+        ///     <para>No retained image.</para>
+        /// </summary>
+        None,
+
+        /// <summary>
+        ///     <para>已显示的画面可在同一会话重挂后复用。</para>
+        ///     <para>The displayed frame can be reused after reattachment in the same session.</para>
+        /// </summary>
+        Displayed,
+
+        /// <summary>
+        ///     <para>等待新目标接受重绘。</para>
+        ///     <para>Waiting for the new target to accept a redraw.</para>
+        /// </summary>
+        Redraw,
+
+        /// <summary>
+        ///     <para>普通回读在途。</para>
+        ///     <para>Regular readback in flight.</para>
+        /// </summary>
+        Readback,
+
+        /// <summary>
+        ///     <para>重绘回读在途。</para>
+        ///     <para>Redraw readback in flight.</para>
+        /// </summary>
+        RedrawReadback,
+
+        /// <summary>
+        ///     <para>只排空旧会话的回读。</para>
+        ///     <para>Drain the previous session without publishing.</para>
+        /// </summary>
+        DiscardReadback
+    }
+
+    /// <summary>
+    ///     <para>回读提交后必须先取回结果。</para>
+    ///     <para>A submitted readback must be consumed first.</para>
+    /// </summary>
+    private bool ReadbackPending =>
+        _compositionFrame is CompositionFrame.Readback or CompositionFrame.RedrawReadback or CompositionFrame.DiscardReadback;
 
     /// <summary>
     ///     <para>获取实际附着的目标与累计开销。共享和回读帧均只在消费者成功接收后计数。</para>
@@ -134,8 +185,13 @@ public sealed partial class VideoView
     ///     <para>停止提交并排空当前合成目标。仅尺寸重建时保留已显示的位图。</para>
     ///     <para>Stops submission and drains the composition target. Only a resize retains the displayed bitmap.</para>
     /// </summary>
-    private Task DetachComposition(bool resizing = false)
+    private Task DetachComposition(bool resizing = false, bool recovering = false)
     {
+        PollSharedDelivery();
+        FailFrame("呈现目标已分离。");
+        _compositionFrame = (resizing || recovering) &&
+                            _compositionFrame is CompositionFrame.Displayed or CompositionFrame.Redraw or CompositionFrame.RedrawReadback
+            ? CompositionFrame.Redraw : CompositionFrame.None;
         if (_readbackDrain is not null || _readback is not { } target)
         {
             // 尺寸排空期间或重挂失败后，仍可能切页、切换模式或更换引擎。
@@ -171,7 +227,6 @@ public sealed partial class VideoView
         {
             if (!ReferenceEquals(_bitmap, _presenter.Frame)) _bitmap?.Dispose();
             _bitmap = null;
-            _readbackPending = false;
             if (!resizing) ClearDisplayedBitmap();
             await target.DetachReadbackTargetAsync().ConfigureAwait(false);
             _readback = null;
@@ -207,10 +262,60 @@ public sealed partial class VideoView
     /// </summary>
     private void RecoverComposition(string? error)
     {
-        _ = DetachComposition();
+        FailFrame(error ?? "合成呈现失败。");
+        _ = DetachComposition(recovering: true);
         ResetNegotiation();
         _lastError = error;
         _sharedAttachSkips = SharedAttachRetryInterval;
+    }
+
+    /// <summary>
+    ///     <para>保存本帧独立的消费任务，槽位再次使用不影响结果。</para>
+    ///     <para>Keeps this frame’s consumption task independent of subsequent slot reuse.</para>
+    /// </summary>
+    internal void TrackSharedDelivery(VideoFrameStamp stamp, Task<bool> consumption)
+    {
+        if (_pendingFrame != stamp) return;
+        _sharedDelivery = consumption;
+        SubmitFrame(VideoPresentationPath.GpuShared);
+        PollSharedDelivery();
+    }
+
+    /// <summary>
+    ///     <para>在 UI 线程检查消费及槽位归还结果，不等待渲染线程。</para>
+    ///     <para>Checks consumption and slot return on the UI thread without waiting for the render thread.</para>
+    /// </summary>
+    private void PollSharedDelivery()
+    {
+        if (_sharedDelivery is not { IsCompleted: true } delivery) return;
+        if (delivery.IsCompletedSuccessfully && delivery.Result)
+        {
+            _compositionFrame = CompositionFrame.Displayed;
+            DeliverFrame(VideoPresentationPath.GpuShared);
+        }
+        else
+            FailFrame(delivery.Exception?.GetBaseException().Message ?? "共享帧消费失败。");
+    }
+
+    /// <summary>
+    ///     <para>重挂后优先使用新帧，暂忙时保留重绘请求。</para>
+    ///     <para>Prefers fresh input after resize and retains redraw requests while busy.</para>
+    /// </summary>
+    internal bool PrepareCompositionFrame(out bool redraw)
+    {
+        bool ready = PrepareFrame();
+        redraw = !ready && _compositionFrame == CompositionFrame.Redraw;
+        return ready || redraw;
+    }
+
+    /// <summary>
+    ///     <para>共享重绘已提交或被明确拒绝。</para>
+    ///     <para>Completes a submitted or explicitly rejected shared redraw.</para>
+    /// </summary>
+    internal void FinishSharedRedraw(bool accepted)
+    {
+        if (_compositionFrame == CompositionFrame.Redraw)
+            _compositionFrame = accepted ? CompositionFrame.Displayed : CompositionFrame.None;
     }
 
     /// <summary>
@@ -219,6 +324,7 @@ public sealed partial class VideoView
     /// </summary>
     private void OnSharedTick(IVideoRenderEngine engine, int width, int height)
     {
+        PollSharedDelivery();
         var size = new PixelSize(width, height);
         // 旧目标排空后按最新尺寸重试共享。仅支持共享的引擎也不必等完原尺寸的退避。
         if (_fallbackReason is not null &&
@@ -252,9 +358,9 @@ public sealed partial class VideoView
             bool sizeChanged = target.HasValue && target != size;
             bool resizing = sizeChanged && size == _pendingSize && IsCompositionAttached;
             _pendingSize = sizeChanged ? size : default;
-            if (resizing && _shared.IsAttached)
+            if (resizing && _shared.IsAttached && !_pendingFrame.HasValue)
             {
-                _ = DetachComposition();
+                _ = DetachComposition(resizing: true);
                 _pendingSize = default;
                 return;
             }
@@ -282,7 +388,7 @@ public sealed partial class VideoView
                 return;
             }
 
-            if (_shared.RenderFrame())
+            if (_shared.RenderFrame(_frameTick is null ? null : this))
             {
                 if (_presenter.Frame is not null) ClearDisplayedBitmap();
                 AllocatedBytesLastFrame = _shared.LastRenderAllocationBytes;
@@ -349,9 +455,16 @@ public sealed partial class VideoView
         }
 
         _readback = target;
-        _bitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), BitmapFormat.Bgra8888, AlphaFormat.Opaque);
+        _bitmap = CreateReadbackBitmap(new PixelSize(width, height));
         return true;
     }
+
+    /// <summary>
+    ///     <para>创建回读目标所需的 BGRA 位图。</para>
+    ///     <para>Creates the BGRA bitmap required by the readback target.</para>
+    /// </summary>
+    private static WriteableBitmap CreateReadbackBitmap(PixelSize size) =>
+        new(size, new Vector(96, 96), BitmapFormat.Bgra8888, AlphaFormat.Opaque);
 
     /// <summary>
     ///     <para>只复制已完成的帧，按位图实际行距写入。单独记录位图更新与引擎提交分配。</para>
@@ -361,8 +474,12 @@ public sealed partial class VideoView
     {
         long before = GC.GetAllocatedBytesForCurrentThread();
         long copyAllocations = 0;
-        if (_readbackPending)
+        if (ReadbackPending)
         {
+            // 切换节拍后仍需排空旧帧，但不能写入呈现器正在显示的位图。
+            if (_compositionFrame == CompositionFrame.DiscardReadback && ReferenceEquals(_bitmap, _presenter.Frame))
+                _bitmap = CreateReadbackBitmap(_bitmap!.PixelSize);
+
             bool copied;
             using (ILockedFramebuffer pixels = _bitmap!.Lock())
             {
@@ -381,29 +498,44 @@ public sealed partial class VideoView
                 return;
             }
 
-            _readbackPending = false;
+            CompositionFrame copiedFrame = _compositionFrame;
+            _compositionFrame = CompositionFrame.None;
+            if (copiedFrame == CompositionFrame.DiscardReadback) return;
             WriteableBitmap? previous = _presenter.Frame;
             _presenter.Frame = _bitmap;
             if (previous is null) Children.Insert(0, _presenter);
             else if (!ReferenceEquals(previous, _bitmap)) previous.Dispose();
-            _bitmapFrames++;
+            if (copiedFrame == CompositionFrame.Readback) _bitmapFrames++;
             _bitmapBytes += (long)_sharedPixelWidth * _sharedPixelHeight * 4;
             _readbackLatency = engine.LastReadbackLatency;
             _presenter.InvalidateVisual();
+            if (_frameTick is not null) _compositionFrame = CompositionFrame.Displayed;
+            if (copiedFrame == CompositionFrame.Readback) DeliverFrame(VideoPresentationPath.CpuReadback);
         }
 
         long renderStart = GC.GetAllocatedBytesForCurrentThread();
         _bitmapAllocations += renderStart - before - copyAllocations;
-        if (resizing)
+        if (resizing && !_pendingFrame.HasValue)
         {
             _ = DetachComposition(resizing: true);
             _pendingSize = default;
             return;
         }
 
-        if (!engine.RenderReadbackFrame()) return;
-        _readbackPending = true;
+        if (!PrepareCompositionFrame(out bool redraw)) return;
+        renderStart = GC.GetAllocatedBytesForCurrentThread();
+        if (!engine.RenderReadbackFrame())
+        {
+            if (_frameTick is not null && engine.LastReadbackFrameRejected)
+            {
+                if (redraw) _compositionFrame = CompositionFrame.None;
+                else RejectSourceFrame("回读引擎拒绝了源帧。");
+            }
+            return;
+        }
+        _compositionFrame = redraw ? CompositionFrame.RedrawReadback : CompositionFrame.Readback;
         AllocatedBytesLastFrame = GC.GetAllocatedBytesForCurrentThread() - renderStart + copyAllocations;
         RecordSteadyStateSample(AllocatedBytesLastFrame);
+        if (!redraw) SubmitFrame(VideoPresentationPath.CpuReadback);
     }
 }

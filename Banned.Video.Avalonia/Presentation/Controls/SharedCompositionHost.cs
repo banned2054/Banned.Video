@@ -546,7 +546,7 @@ internal sealed class SharedCompositionHost : IDisposable
     ///     <para>本次确实提交成功时为 <see langword="true" />；跳帧或失败时为 <see langword="false" />。</para>
     ///     <para><see langword="true" /> when a frame was really submitted; <see langword="false" /> when the frame was skipped or failed.</para>
     /// </returns>
-    internal bool RenderFrame()
+    internal bool RenderFrame(VideoView? view = null)
     {
         if (_disposed ||
             _faulted ||
@@ -563,6 +563,8 @@ internal sealed class SharedCompositionHost : IDisposable
         if (_faulted || !ImportsReady(attachment.Slots)) return false;
 
         SyncVisualSize(attachment.Visual);
+        bool redraw = false;
+        if (view is not null && !view.PrepareCompositionFrame(out redraw)) return false;
 
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
         var submission = engine as ISharedFrameSubmission;
@@ -587,6 +589,11 @@ internal sealed class SharedCompositionHost : IDisposable
         if (!token.IsValid)
         {
             _framesSkipped++;
+            if (skipReason == SharedFrameSkipReason.FrameRejected)
+            {
+                if (redraw) view!.FinishSharedRedraw(false);
+                else view?.RejectSourceFrame("共享引擎拒绝了源帧。");
+            }
             // 公开契约允许 GPU 忙时返回无效令牌。没有提交诊断时，即使消费者已归还也不能据此判停。
             if (submission is null ||
                 skipReason is SharedFrameSkipReason.GpuBusy or SharedFrameSkipReason.FrameRejected ||
@@ -615,12 +622,14 @@ internal sealed class SharedCompositionHost : IDisposable
             return RejectFrame(attachment, token, "引擎返回了尚未导入的共享槽位。");
         }
 
+        VideoFrameStamp? stamp = view?.PendingFrame;
+        Task<bool> consumption;
         long updateBefore = GC.GetAllocatedBytesForCurrentThread();
         try
         {
             // 消费者侧键值原样转发：访问前等待 AcquireKey 归还，访问后以 ReleaseKey 释放给下一方。
             Task update = updateImage(entry.Image, (uint)entry.AcquireKey, (uint)entry.ReleaseKey);
-            TrackConsumption(token, update);
+            consumption = TrackConsumption(token, update, redraw);
         }
         catch (Exception exception)
         {
@@ -628,6 +637,8 @@ internal sealed class SharedCompositionHost : IDisposable
         }
 
         _updateAllocations += GC.GetAllocatedBytesForCurrentThread() - updateBefore;
+        if (redraw) view!.FinishSharedRedraw(true);
+        else if (stamp.HasValue) view!.TrackSharedDelivery(stamp.Value, consumption);
         return true;
     }
 
@@ -649,19 +660,22 @@ internal sealed class SharedCompositionHost : IDisposable
     ///     <para>绑定令牌与原附着。排空等待交还回调本身，而非仅等待合成器完成。</para>
     ///     <para>Binds a token to its original attachment. Draining waits for the return callback itself.</para>
     /// </summary>
-    internal void TrackConsumption(SharedTextureFrameToken token, Task update)
+    internal Task<bool> TrackConsumption(SharedTextureFrameToken token, Task update, bool redraw = false)
     {
         Attachment attachment = _attachment!;
         SlotCompletion completion = attachment.Slots[token.SlotIndex]!.Completion!;
         if (_returnGate is { } gate) update = DeferReturnAsync(update, gate.Task);
         completion.Engine  = attachment.Engine;
+        completion.Redraw  = redraw;
         completion.Token   = token;
         completion.Failure = null;
-        completion.Pending = update.ContinueWith(static (task, state) => OnUpdateCompleted(task, (SlotCompletion)state!),
+        Task<bool> pending = update.ContinueWith(static (task, state) => OnUpdateCompleted(task, (SlotCompletion)state!),
                                                  completion,
                                                  CancellationToken.None,
                                                  TaskContinuationOptions.ExecuteSynchronously,
                                                  TaskScheduler.Default);
+        completion.Pending = pending;
+        return pending;
     }
 
     /// <summary>
@@ -1011,15 +1025,19 @@ internal sealed class SharedCompositionHost : IDisposable
         return new Vector(width, height);
     }
 
-    // 延续运行在渲染线程：只做线程安全交还与计数，不访问 Avalonia 对象。
-    private static void OnUpdateCompleted(Task task, SlotCompletion completion)
+    /// <summary>
+    ///     <para>消费与槽位归还均成功时才返回成功，不访问 UI 对象。</para>
+    ///     <para>Reports success only after consumption and slot return, without accessing UI objects.</para>
+    /// </summary>
+    private static bool OnUpdateCompleted(Task task, SlotCompletion completion)
     {
         ISharedTextureRenderEngine? engine = completion.Engine;
         SharedTextureFrameToken token      = completion.Token;
+        bool redraw = completion.Redraw;
         completion.Engine = null;
         completion.Token  = default;
 
-        if (engine is null) return;
+        if (engine is null) return false;
 
         bool succeeded = task.Status == TaskStatus.RanToCompletion;
         if (!succeeded) completion.Failure = task.Exception?.GetBaseException();
@@ -1037,11 +1055,12 @@ internal sealed class SharedCompositionHost : IDisposable
 
         if (succeeded)
         {
-            Interlocked.Increment(ref completion.Host._framesDelivered);
-            return;
+            if (!redraw) Interlocked.Increment(ref completion.Host._framesDelivered);
+            return true;
         }
 
         Interlocked.Increment(ref completion.Host._continuationFailures);
+        return false;
     }
 
     // UI 线程把渲染线程记录到的提交失败转换为停止态；失败对象在 Interlocked 全栅栏之后读取。
@@ -1150,6 +1169,7 @@ internal sealed class SharedCompositionHost : IDisposable
         public readonly SharedCompositionHost Host;
         public ISharedTextureRenderEngine? Engine;
         public SharedTextureFrameToken Token;
+        public bool Redraw;
         public Exception? Failure;
 
         // 本次提交对应的合成器任务；排空时等它结束才能确认 Avalonia 已不再持有导入对象。

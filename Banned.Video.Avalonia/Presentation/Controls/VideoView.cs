@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
+using Banned.Video.Avalonia.Models;
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Services;
 using System.Diagnostics;
@@ -61,6 +62,11 @@ public sealed partial class VideoView : Panel
 
     private bool _shuttingDown;
     private string? _lastError;
+
+    private IVideoFrameTick? _frameTick;
+    private VideoFrameStamp? _pendingFrame;
+    private Task<bool>? _sharedDelivery;
+
 
     /// <summary>
     ///     <para>初始化帧调度定时器与共享合成宿主，并一次性创建所有回调委托，避免帧热路径产生闭包分配。</para>
@@ -252,6 +258,94 @@ public sealed partial class VideoView : Panel
     }
 
     /// <summary>
+    ///     <para>获取或设置渲染节拍钩子。钩子在现有的 16 ms 帧调度节拍内被调用；未设置时控件的调度与呈现行为不变。</para>
+    ///     <para>Gets or sets the render tick hook. The hook is called within the existing 16 ms frame scheduling cadence; scheduling and presentation stay unchanged while it is unset.</para>
+    /// </summary>
+    /// <remarks>
+    ///     <para>在 UI 线程更换钩子时结束旧帧跟踪。</para>
+    ///     <para>Replacing the hook on the UI thread ends tracking of the previous frame.</para>
+    /// </remarks>
+    internal IVideoFrameTick? FrameTick
+    {
+        get => _frameTick;
+        set
+        {
+            if (ReferenceEquals(value, _frameTick)) return;
+            FailFrame("帧调度钩子已更换。");
+            _compositionFrame = ReadbackPending ? CompositionFrame.DiscardReadback : CompositionFrame.None;
+            _frameTick = value;
+        }
+    }
+
+    /// <summary>
+    ///     <para>供共享路径在注册消费前绑定当前帧。</para>
+    ///     <para>Identifies the current frame before shared consumption is registered.</para>
+    /// </summary>
+    internal VideoFrameStamp? PendingFrame => _pendingFrame;
+
+    /// <summary>
+    ///     <para>只在没有在途帧时取帧，忙时重试原帧。</para>
+    ///     <para>Requests a frame only when idle and retries the same frame when busy.</para>
+    /// </summary>
+    internal bool PrepareFrame()
+    {
+        if (_frameTick is null) return true;
+        if (_sharedDelivery is not null) return false;
+        if (_pendingFrame.HasValue) return true;
+        if (!_frameTick.BeforeRender(out VideoFrameStamp stamp)) return false;
+        // 暂存的新帧可能被拒绝，届时引擎仍保留上一帧。
+        _compositionFrameBeforePending = _compositionFrame;
+        _compositionFrame = CompositionFrame.None;
+        _pendingFrame = stamp;
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>通知当前帧已提交。</para>
+    ///     <para>Reports submission of the current frame.</para>
+    /// </summary>
+    private void SubmitFrame(VideoPresentationPath path)
+    {
+        if (_pendingFrame is { } stamp) _frameTick?.OnSubmitted(stamp, path);
+    }
+
+    /// <summary>
+    ///     <para>交付前清除跟踪状态，避免重复通知。</para>
+    ///     <para>Clears tracking before reporting delivery to prevent duplicate notifications.</para>
+    /// </summary>
+    private void DeliverFrame(VideoPresentationPath path)
+    {
+        if (_pendingFrame is not { } stamp) return;
+        _pendingFrame = null;
+        _sharedDelivery = null;
+        _frameTick?.OnDelivered(stamp, path);
+    }
+
+    /// <summary>
+    ///     <para>终止当前帧并忽略其后续消费结果。</para>
+    ///     <para>Ends the current frame and ignores any later consumption result.</para>
+    /// </summary>
+    internal void FailFrame(string reason)
+    {
+        if (_pendingFrame is not { } stamp) return;
+        _pendingFrame = null;
+        _sharedDelivery = null;
+        _frameTick?.OnFailed(stamp, reason);
+    }
+
+    /// <summary>
+    ///     <para>结束被引擎拒绝的源帧跟踪，允许下一拍取新帧。</para>
+    ///     <para>Stops tracking a source frame rejected by the engine so the next tick can request new input.</para>
+    /// </summary>
+    internal void RejectSourceFrame(string reason)
+    {
+        if (_pendingFrame is not { } stamp) return;
+        _pendingFrame = null;
+        _compositionFrame = _compositionFrameBeforePending;
+        _frameTick?.OnRejected(stamp, reason);
+    }
+
+    /// <summary>
     ///     <para>获取最近一帧渲染调用在当前线程分配的字节数；直出模式统计 <see cref="IVideoRenderEngine.RenderFrame" />，共享模式统计 <see cref="ISharedTextureRenderEngine.RenderSharedFrame" />。</para>
     ///     <para>Gets the number of bytes allocated on the current thread by the most recent render call; the direct mode measures <see cref="IVideoRenderEngine.RenderFrame" /> while the shared mode measures <see cref="ISharedTextureRenderEngine.RenderSharedFrame" />.</para>
     /// </summary>
@@ -348,6 +442,7 @@ public sealed partial class VideoView : Panel
             _topLevel                  = null;
         }
 
+        _frameTick?.OnTickSkipped(VideoTickSkipReason.NotAttached);
         base.OnDetachedFromVisualTree(e);
     }
 
@@ -429,29 +524,56 @@ public sealed partial class VideoView : Panel
     }
 
     // 帧热路径：除错误分支外不得产生托管分配；计时器与委托均已提前创建。
+    // 渲染节拍钩子只在已设置时被调用；未设置时各分支的判断顺序与返回时机不变。
     private void OnRenderTick(object? sender, EventArgs e)
     {
-        if (!_inVisualTree || _scheduleFailed || _shuttingDown || !IsPresentationDrainConfirmed) return;
+        if (!_inVisualTree || _scheduleFailed || _shuttingDown || !IsPresentationDrainConfirmed)
+        {
+            if (_frameTick is { } tick) tick.OnTickSkipped(GetTickSkipReason());
+            return;
+        }
 
         IVideoRenderEngine? engine = _engine;
-        if (engine is null || !engine.IsInitialized) return;
+        if (engine is null || !engine.IsInitialized)
+        {
+            if (_frameTick is { } tick) tick.OnTickSkipped(VideoTickSkipReason.NoEngine);
+            return;
+        }
 
         TopLevel? topLevel = EnsureTopLevel();
-        if (topLevel is null || !topLevel.IsVisible || !IsEffectivelyVisible) return;
-        if (topLevel is Window { WindowState: WindowState.Minimized }) return;
+        if (topLevel is null || !topLevel.IsVisible || !IsEffectivelyVisible)
+        {
+            if (_frameTick is { } tick) tick.OnTickSkipped(VideoTickSkipReason.NotVisible);
+            return;
+        }
+        if (topLevel is Window { WindowState: WindowState.Minimized })
+        {
+            if (_frameTick is { } tick) tick.OnTickSkipped(VideoTickSkipReason.Minimized);
+            return;
+        }
 
         double scaling = topLevel.RenderScaling;
         int width      = (int)Math.Round(Bounds.Width * scaling);
         int height     = (int)Math.Round(Bounds.Height * scaling);
-        if (width <= 0 || height <= 0) return;
-
-        if (_presentationMode == VideoPresentationMode.SharedComposition)
+        if (width <= 0 || height <= 0)
         {
-            OnSharedTick(engine, width, height);
+            if (_frameTick is { } tick) tick.OnTickSkipped(VideoTickSkipReason.NoSize);
             return;
         }
 
-        OnDirectTick(engine, width, height);
+        if (_presentationMode == VideoPresentationMode.SharedComposition)
+            OnSharedTick(engine, width, height);
+        else
+            OnDirectTick(engine, width, height);
+    }
+
+    // 与节拍入口首个早退条件的短路顺序一致：取第一个成立的分支作为跳过原因，排空未确认排在最后。
+    private VideoTickSkipReason GetTickSkipReason()
+    {
+        if (!_inVisualTree) return VideoTickSkipReason.NotAttached;
+        if (_scheduleFailed) return VideoTickSkipReason.SchedulingFailed;
+        if (_shuttingDown) return VideoTickSkipReason.ShuttingDown;
+        return VideoTickSkipReason.DrainUnconfirmed;
     }
 
     private void OnDirectTick(IVideoRenderEngine engine, int width, int height)
@@ -465,6 +587,8 @@ public sealed partial class VideoView : Panel
             return;
         }
 
+        if (!PrepareFrame()) return;
+
         // Attach 或 Resize 后的首帧在 RenderFrame 内重建 Swapchain、纹理池与 Framebuffer，其分配不属于热路径：
         // 该帧不测量，渲染后重新进入预热，避免重建分配的峰值永久粘住 max。
         var submission = engine as IDirectFrameSubmission;
@@ -477,6 +601,8 @@ public sealed partial class VideoView : Panel
         catch (Exception exception) when (exception is FrameRejectedException ||
                                           (submission is null && exception is NotSupportedException or ArgumentException))
         {
+            if (exception is FrameRejectedException) RejectSourceFrame(exception.Message);
+            else FailFrame(exception.Message);
             // 内置引擎隔离坏帧并静默等待。外部引擎按公开契约重试，首次拒帧的下一拍仍可立即恢复。
             ResetAllocationStatistics();
             if (submission is null)
@@ -493,9 +619,17 @@ public sealed partial class VideoView : Panel
         }
 
         _directRetryDelay = 0;
-        if (surfaceChanged || submission is null || submission.PresentedFrameCount == presentedBefore) return;
-
-        AllocatedBytesLastFrame = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+        if (submission is null)
+        {
+            FailFrame("直出引擎不提供呈现计数。");
+            return;
+        }
+        if (submission.PresentedFrameCount <= presentedBefore) return;
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+        SubmitFrame(VideoPresentationPath.DirectSwapchain);
+        DeliverFrame(VideoPresentationPath.DirectSwapchain);
+        if (surfaceChanged) return;
+        AllocatedBytesLastFrame = allocated;
         RecordSteadyStateSample(AllocatedBytesLastFrame);
     }
 
@@ -589,6 +723,7 @@ public sealed partial class VideoView : Panel
     private void DetachEngineSurface(bool unbindEngine = false)
     {
         IVideoRenderEngine? engine = _surfaceAttached ? _engine : null;
+        if (engine is not null) FailFrame("直出表面已分离。");
         _surfaceAttached = false;
         _surfaceHwnd     = nint.Zero;
         _pixelWidth      = 0;
@@ -647,6 +782,7 @@ public sealed partial class VideoView : Panel
 
         _shuttingDown = true;
         SetRenderPaused(true);
+        FailFrame("呈现已停止。");
         Task sharedDrain = _shared.AbandonForProcessExit();
         if (_readback is not null || _readbackDrain is not null)
             sharedDrain = _readbackDrain ?? Task.FromCanceled(new CancellationToken(canceled: true));
@@ -657,6 +793,8 @@ public sealed partial class VideoView : Panel
     private void FailScheduling(Exception exception)
     {
         _scheduleFailed = true;
+        FailFrame(exception.Message);
+        _frameTick?.OnTickSkipped(VideoTickSkipReason.SchedulingFailed);
         _renderTimer.Stop();
         _lastError = exception.GetType().Name + ": " + exception.Message;
         Debug.WriteLine($"[VideoView] 帧调度失败，已停止计时器: {_lastError}");

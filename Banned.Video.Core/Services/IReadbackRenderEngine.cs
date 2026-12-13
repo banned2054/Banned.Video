@@ -61,6 +61,12 @@ internal interface IReadbackRenderEngine : IVideoRenderEngine
     bool RenderReadbackFrame();
 
     /// <summary>
+    ///     <para>最近一次回读提交是否拒绝了源帧。暂忙时为 false。</para>
+    ///     <para>Indicates whether the last readback submission rejected its source frame. False when busy.</para>
+    /// </summary>
+    bool LastReadbackFrameRejected => false;
+
+    /// <summary>
     ///     <para>将已完成帧逐行复制到宿主锁定的自顶向下、不透明 BGRA8888 位图，复制后归还槽位。无可用帧时返回 false 且不写入。</para>
     ///     <para>Copies a completed frame to a host-locked top-down opaque BGRA8888 bitmap and releases its slot. Returns false without writing if no frame is ready.</para>
     /// </summary>

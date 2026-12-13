@@ -11,6 +11,7 @@ public sealed unsafe partial class VulkanRenderEngine
 {
     private VulkanReadbackTarget? _readbackTarget;
     private long _readbackSubmittedAt;
+    private bool _lastReadbackFrameRejected;
     private long _readbackFrameCount;
     private long _readbackBytes;
     private TimeSpan _lastReadbackLatency;
@@ -106,8 +107,12 @@ public sealed unsafe partial class VulkanRenderEngine
     }
 
     /// <inheritdoc />
+    bool IReadbackRenderEngine.LastReadbackFrameRejected => _lastReadbackFrameRejected;
+
+    /// <inheritdoc />
     bool IReadbackRenderEngine.RenderReadbackFrame()
     {
+        _lastReadbackFrameRejected = false;
         // 单槽保留到宿主复制完成。已发信号但尚未交付的结果也不能覆写。
         if (_offscreenDetachTask is { IsCompleted: false } ||
             _frameFailed ||
@@ -120,7 +125,11 @@ public sealed unsafe partial class VulkanRenderEngine
         renderer.SetHookShaders(Volatile.Read(ref _hookSnapshot));
         try
         {
-            if (!TryEnsureFrameGpuResources(renderer)) return false;
+            if (!TryEnsureFrameGpuResources(renderer))
+            {
+                _lastReadbackFrameRejected = !_frameFailed;
+                return false;
+            }
         }
         catch (VkException exception) when (exception.Result == VkResult.ErrorDeviceLost)
         {
