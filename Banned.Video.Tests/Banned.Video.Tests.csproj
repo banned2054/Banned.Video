@@ -26,6 +26,7 @@
 		<ProjectReference Include="..\Banned.Video.Avalonia\Banned.Video.Avalonia.csproj" />
 		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
 		<ProjectReference Include="..\Banned.Video.FFmpeg\Banned.Video.FFmpeg.csproj" />
+		<ProjectReference Include="..\Banned.Video.Playback\Banned.Video.Playback.csproj" />
 		<ProjectReference Include="..\Banned.Video.Vulkan\Banned.Video.Vulkan.csproj" />
 	</ItemGroup>
 

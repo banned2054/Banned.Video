@@ -1,4 +1,3 @@
-#if false
 using Banned.Video.Playback.Models;
 using System.Diagnostics;
 
@@ -913,4 +912,268 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
             lock (_gate) _lateSkippedFrames++;
         }
     }
-#endif
+
+    private PlaybackTickResult Submit(in QueuedFrame<TFrame> entry)
+    {
+        TFrame frame = entry.Frame;
+        long frameIndex = entry.Timing.FrameIndex;
+        FrameSubmitResult result;
+        try
+        {
+            // 同步调用且不持锁：提交端可能等待 GPU。
+            result = _submitter.Submit(frame, frameIndex);
+        }
+        catch (Exception exception)
+        {
+            return FailSubmit(entry, CreateFault(PlaybackFaultStage.Submit, $"提交第 {frameIndex} 帧时提交端抛出异常：{exception.Message}", exception));
+        }
+
+        switch (result.Status)
+        {
+            case FrameSubmitStatus.Accepted:
+            {
+                long acceptedAt = _clock.Now;
+                lock (_gate)
+                {
+                    _submittedFrames++;
+                    if (_hasSubmitted && !IsEndConfirmed(_lastSubmittedIndex))
+                    {
+                        ulong previousBit = ConfirmationBit(_lastSubmittedIndex);
+                        if ((_rejectedBits & previousBit) == 0)
+                        {
+                            _replacedBits |= previousBit;
+                            _unpresentedReplacedFrames++;
+                        }
+                    }
+                    _hasSubmitted = true;
+                    _lastSubmittedIndex = frameIndex;
+                    _lastSubmittedMediaTicks = MediaNow(acceptedAt);
+                    TrackSubmitted(frameIndex);
+                }
+
+                // 提交端返回即视为数据已被复制或接管，立即归还源帧引用。
+                if (!TryReleaseFrame(frame, entry.FrameBytes)) return TerminalResult();
+                return new PlaybackTickResult(PlaybackTickKind.FrameSubmitted, frameIndex, -1, null);
+            }
+            case FrameSubmitStatus.Busy:
+            {
+                // Busy 期间不重复计交付，帧原样保留为待提交状态。
+                bool parked;
+                lock (_gate)
+                {
+                    parked = !IsTerminal(_state);
+                    if (parked)
+                    {
+                        _pendingFrame = frame;
+                        _pendingTiming = entry.Timing;
+                        _pendingBytes = entry.FrameBytes;
+                    }
+                }
+
+                // 调用 Submit 期间进入终态：不再保留待提交帧。
+                if (!parked)
+                {
+                    TryReleaseFrame(frame, entry.FrameBytes);
+                    return TerminalResult();
+                }
+                return new PlaybackTickResult(PlaybackTickKind.Busy, frameIndex, entry.Timing.StartTicks, null);
+            }
+            case FrameSubmitStatus.Rejected:
+            {
+                lock (_gate)
+                {
+                    _rejectedFrames++;
+                    if (frameIndex == _lastFrameIndex)
+                    {
+                        string message = $"末帧（帧 {frameIndex}）被提交端拒绝。";
+                        if (result.Fault is { } cause) message = $"{message} {cause.Message}";
+                        RecordLastFrameRejection(CreateFault(PlaybackFaultStage.Submit, message,
+                            result.Fault?.Exception, result.Fault?.NativeErrorCode ?? 0));
+                    }
+                }
+
+                if (!TryReleaseFrame(frame, entry.FrameBytes)) return TerminalResult();
+                return NoDueResult();
+            }
+            default:
+                return FailSubmit(entry, result.Fault ?? CreateFault(PlaybackFaultStage.Submit, $"第 {frameIndex} 帧被提交端报告为失败。", null));
+        }
+    }
+
+    private PlaybackTickResult FailSubmit(in QueuedFrame<TFrame> entry, PlaybackFault fault)
+    {
+        // 先记录首个原因，再归还帧：帧恰好释放一次，提交端的异常不逃出 Tick。
+        Fail(fault);
+        TryReleaseFrame(entry.Frame, entry.FrameBytes);
+        return TerminalResult();
+    }
+
+    // 结束判定
+
+    private void CheckEndDelivery(long now)
+    {
+        PlaybackFault? fault = null;
+        lock (_gate)
+        {
+            if (IsTerminal(_state) || !_producerCompleted || _endFrameIndex < 0 || _outstandingReferences != 0) return;
+
+            long mediaNow = MediaNow(now);
+            if (!_hasSubmitted || _lastSubmittedIndex != _endFrameIndex)
+            {
+                // 末帧不可丢：它已出队却没有被提交端接受，之后也不会再有帧。
+                fault = CreateFault(PlaybackFaultStage.Submit, $"末帧（帧 {_endFrameIndex}）未被提交端接受。末帧不可丢弃，播放无法正常结束。", null);
+            }
+            else if (!_endConfirmed)
+            {
+                // 交付超时按冻结感知的媒体时间计，挂起不消耗超时。
+                if (mediaNow - _lastSubmittedMediaTicks > _options.DeliveryTimeoutTicks) fault = CreateEndDeliveryFault();
+            }
+        }
+
+        if (fault is not null) Fail(fault);
+    }
+
+    private PlaybackFault CreateEndDeliveryFault()
+    {
+        long index = _endFrameIndex;
+        string awaited = _options.DeliveryConfirmation == PlaybackDeliveryConfirmation.Presented ? "Presented（NotifyPresented）" : "Readback（NotifyReadback）";
+        return CreateFault(PlaybackFaultStage.EndDelivery,
+            $"末帧（帧 {index}）提交后超过 {_options.DeliveryTimeoutTicks} 滴答仍未确认交付，停在等待{awaited}。已提交=True，已呈现={IsPresented(index)}，已回读={IsReadback(index)}。");
+    }
+
+    private void RecordLastFrameRejection(PlaybackFault fault)
+    {
+        // 调用方持锁并确认帧号仍是最新解码帧；若还有下一帧，生产者会清除这条诊断。
+        _lastFrameRejection = fault;
+        if (_producerCompleted) Fail(fault);
+    }
+
+    private void UpdateEndHold()
+    {
+        long holdTicks = _lastFrameDurationTicks > 0 ? _lastFrameDurationTicks : _lastIntervalTicks;
+        long start = _endConfirmed ? Math.Max(_lastFrameStartTicks, _lastConfirmedMediaTicks) : _lastFrameStartTicks;
+        _endHoldUntilTicks = start > long.MaxValue - holdTicks ? long.MaxValue : start + holdTicks;
+    }
+
+    // 交付确认
+
+    private bool Confirm(long sessionId, long frameIndex, bool presented)
+    {
+        long now = _clock.Now;
+        lock (_gate)
+        {
+            if (sessionId != _sessionId)
+            {
+                _staleNotifications++;
+                return false;
+            }
+
+            // 未知帧号：从未提交（如被迟到跳过），或早于确认窗口。
+            ulong bit = ConfirmationBit(frameIndex);
+            if ((_submittedBits & bit) == 0 || (_rejectedBits & bit) != 0) return false;
+
+            ulong confirmed = presented ? _presentedBits : _readbackBits;
+            // 同一帧重复通知（窗口模式的历史帧重绘）不重复计数。
+            if ((confirmed & bit) != 0) return true;
+            if (IsTerminal(_state)) return false;
+            if (_hasSubmitted &&
+                frameIndex == _lastSubmittedIndex &&
+                frameIndex == _lastFrameIndex &&
+                presented == (_options.DeliveryConfirmation == PlaybackDeliveryConfirmation.Presented) &&
+                MediaNow(now) - _lastSubmittedMediaTicks > _options.DeliveryTimeoutTicks)
+            {
+                // EOF 可能晚于确认，先保留超时结果，等末帧身份确定再报错。
+                _lateConfirmationIndex = frameIndex;
+                if (_producerCompleted && frameIndex == _endFrameIndex) Fail(CreateEndDeliveryFault());
+                return false;
+            }
+
+            RecordConfirmation(bit, presented);
+
+            if (frameIndex != _lastSubmittedIndex ||
+                presented != (_options.DeliveryConfirmation == PlaybackDeliveryConfirmation.Presented)) return true;
+
+            _lastConfirmedMediaTicks = MediaNow(now);
+            if (!_producerCompleted || frameIndex != _endFrameIndex) return true;
+            _endConfirmed = true;
+            UpdateEndHold();
+        }
+
+        TryFinish(now);
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>在锁内登记已去重的呈现或回读确认。</para>
+    ///     <para>Records a deduplicated presentation or readback confirmation under the lock.</para>
+    /// </summary>
+    private void RecordConfirmation(ulong bit, bool presented)
+    {
+        if (presented)
+        {
+            _presentedBits |= bit;
+            _presentedFrames++;
+        }
+        else
+        {
+            _readbackBits |= bit;
+            _readbackFrames++;
+        }
+    }
+
+    private bool CanEnd(long now)
+    {
+        if (!_producerCompleted) return false;
+        if (_framesRead == 0) return true;
+
+        return _endFrameIndex >= 0 &&
+               _queue.Count == 0 &&
+               _pendingFrame is null &&
+               _hasSubmitted && _lastSubmittedIndex == _endFrameIndex &&
+               _endConfirmed &&
+               MediaNow(now) >= _endHoldUntilTicks;
+    }
+
+    private void TrackSubmitted(long frameIndex)
+    {
+        // 窗口覆盖最近 64 个已提交帧号。帧号单调递增；被迟到跳过的帧号从不进入窗口，其通知按未知帧处理。
+        long offset = frameIndex - _confirmationBase;
+        if (offset >= ConfirmationWindowBits)
+        {
+            int shift = (int)(offset - (ConfirmationWindowBits - 1));
+            _confirmationBase += shift;
+            _submittedBits = ShiftOut(_submittedBits, shift);
+            _presentedBits = ShiftOut(_presentedBits, shift);
+            _readbackBits = ShiftOut(_readbackBits, shift);
+            _rejectedBits = ShiftOut(_rejectedBits, shift);
+            _replacedBits = ShiftOut(_replacedBits, shift);
+            offset = frameIndex - _confirmationBase;
+        }
+        _submittedBits |= 1UL << (int)offset;
+    }
+
+    private ulong ConfirmationBit(long frameIndex)
+    {
+        long offset = frameIndex - _confirmationBase;
+        return offset >= 0 && offset < ConfirmationWindowBits ? 1UL << (int)offset : 0;
+    }
+
+    private bool IsPresented(long frameIndex)
+    {
+        long offset = frameIndex - _confirmationBase;
+        return offset >= 0 && offset < ConfirmationWindowBits && (_presentedBits & (1UL << (int)offset)) != 0;
+    }
+
+    private bool IsReadback(long frameIndex)
+    {
+        long offset = frameIndex - _confirmationBase;
+        return offset >= 0 && offset < ConfirmationWindowBits && (_readbackBits & (1UL << (int)offset)) != 0;
+    }
+
+    private bool IsEndConfirmed(long frameIndex) =>
+        _options.DeliveryConfirmation == PlaybackDeliveryConfirmation.Presented ? IsPresented(frameIndex) : IsReadback(frameIndex);
+
+    private static ulong ShiftOut(ulong bits, int shift) => shift >= ConfirmationWindowBits ? 0 : bits >> shift;
+
+    private long MediaNow(long now) => _suspended ? _suspendClockTicks - _originClockTicks : now - _originClockTicks;
+}
