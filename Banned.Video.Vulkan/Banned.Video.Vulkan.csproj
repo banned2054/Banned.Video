@@ -24,6 +24,7 @@
     而不是把实现细节提升为公开契约。
   -->
 	<ItemGroup>
+		<InternalsVisibleTo Include="Banned.Video.Sandbox.Android" />
 		<AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
 			<_Parameter1>Banned.Video.Tests</_Parameter1>
 		</AssemblyAttribute>

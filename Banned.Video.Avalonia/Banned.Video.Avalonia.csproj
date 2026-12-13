@@ -12,6 +12,7 @@
 
 	<ItemGroup>
 		<PackageReference Include="Avalonia" Version="[12.2.1,13.0.0)" />
+		<InternalsVisibleTo Include="Banned.Video.Sandbox.Android" />
 		<InternalsVisibleTo Include="Banned.Video.Consumer" />
 	</ItemGroup>
 

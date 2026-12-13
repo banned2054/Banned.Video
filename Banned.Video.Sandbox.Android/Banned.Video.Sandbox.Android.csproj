@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<TargetFramework>net10.0-android</TargetFramework>
+		<RuntimeIdentifier>android-arm64</RuntimeIdentifier>
+		<OutputType>Exe</OutputType>
+		<ApplicationId>org.banned.video.m8sandbox</ApplicationId>
+		<SupportedOSPlatformVersion>29</SupportedOSPlatformVersion>
+		<AndroidPackageFormats>apk</AndroidPackageFormats>
+		<ImplicitUsings>disable</ImplicitUsings>
+		<IsPackable>false</IsPackable>
+	</PropertyGroup>
+	<ItemGroup>
+		<ProjectReference Include="../Banned.Video.Playback/Banned.Video.Playback.csproj" />
+		<ProjectReference Include="../Banned.Video.Vulkan/Banned.Video.Vulkan.csproj" />
+		<ProjectReference Include="../Banned.Video.Avalonia/Banned.Video.Avalonia.csproj" />
+		<PackageReference Include="Avalonia.Android" Version="12.2.1" />
+		<PackageReference Include="DevEnvy.FFmpeg.Binaries.LGPLv3.Runtime.android-arm64" Version="[9.0.2.1800]" GeneratePathProperty="true" />
+	</ItemGroup>
+	<ItemGroup>
+		<AndroidAsset Include="../Banned.Video.FFmpeg/Notices/FFmpeg.txt" LogicalName="Notices/FFmpeg.txt" />
+		<AndroidAsset Include="$(PkgDevEnvy_FFmpeg_Binaries_LGPLv3_Runtime_android-arm64)/THIRD-PARTY-NOTICES.txt"
+		              LogicalName="Notices/FFmpeg-THIRD-PARTY-NOTICES.txt" />
+		<AndroidAsset Include="$(M8Sample)" LogicalName="sample.mkv" Condition="'$(M8Sample)' != ''" />
+	</ItemGroup>
+	<Target Name="RequireSample" BeforeTargets="PrepareForBuild">
+		<Error Condition="'$(M8Sample)' == '' or !Exists('$(M8Sample)')" Text="Set M8Sample to a local MKV file." />
+	</Target>
+</Project>
