@@ -14,8 +14,8 @@ layout(set = 0, binding = 2) uniform sampler2D uPlane2;
 layout(push_constant) uniform YuvToRgbPushConstants
 {
     vec4  row0AndScale; // xyz = 矩阵第 0 行，w = 样本缩放系数
-    vec4  row1;         // xyz = 矩阵第 1 行，w 保留为 0
-    vec4  row2;         // xyz = 矩阵第 2 行，w 保留为 0
+    vec4  row1;         // xyz = 矩阵第 1 行，w = 色度 U 坐标修正
+    vec4  row2;         // xyz = 矩阵第 2 行，w = 色度 V 坐标修正
     vec4  yuvOffset;    // xyz = (yOffset, cOffset, cOffset)，w 保留为 0
     ivec4 planeSizes;   // xy = 亮度平面宽高，zw = 色度平面宽高
     // x: 0=三平面 planar / 1=双平面 semi-planar；y: 0=原生 / 1=R8G8 回退；
@@ -76,22 +76,23 @@ void main()
         }
     }
 
+    vec2 chromaUv = vUv + vec2(pc.row1.w, pc.row2.w);
     vec2 cbCr;
     if (pc.formatFlags.y == 0 && pc.formatFlags.z == 0)
     {
         if (pc.formatFlags.x == 0)
         {
-            cbCr = vec2(texture(uPlane1, vUv).r, texture(uPlane2, vUv).r) * pc.row0AndScale.w;
+            cbCr = vec2(texture(uPlane1, chromaUv).r, texture(uPlane2, chromaUv).r) * pc.row0AndScale.w;
         }
         else
         {
-            cbCr = texture(uPlane1, vUv).rg * pc.row0AndScale.w;
+            cbCr = texture(uPlane1, chromaUv).rg * pc.row0AndScale.w;
         }
     }
     else
     {
         // 回退路径或设备缺失 16-bit 硬件线性过滤时，先逐点解包再在浮点域手动双线性插值。
-        vec2 chromaPos = vUv * vec2(pc.planeSizes.zw) - vec2(0.5);
+        vec2 chromaPos = chromaUv * vec2(pc.planeSizes.zw) - vec2(0.5);
         ivec2 base = ivec2(floor(chromaPos));
         vec2 frac = chromaPos - vec2(base);
 

@@ -430,9 +430,9 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     public void SubmitFrame(VideoFrameData frame)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var ratio = _nextFrameSampleAspectRatio;
-        _nextFrameSampleAspectRatio = default;
-        _uploader.SubmitFrame(frame, ratio);
+        var (ratio, chromaLocation) = _nextFrameMetadata;
+        _nextFrameMetadata = default;
+        _uploader.SubmitFrame(frame, ratio, chromaLocation);
         _waitingForNewFrame = false;
     }
 
@@ -453,11 +453,11 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     /// </remarks>
     internal (int Numerator, int Denominator) SampleAspectRatio => _uploader.SampleAspectRatio;
 
-    private (int Numerator, int Denominator) _nextFrameSampleAspectRatio;
+    private ((int Numerator, int Denominator) Ratio, string? ChromaLocation) _nextFrameMetadata;
 
     /// <summary>
-    ///     <para>仅为下一次提交设置样本宽高比，提交失败也会消耗设置。</para>
-    ///     <para>Sets the sample aspect ratio for one submission attempt, even if it fails.</para>
+    ///     <para>仅为下一次提交设置样本宽高比与色度位置，提交失败也会消耗设置。</para>
+    ///     <para>Sets the sample aspect ratio and chroma location for one submission attempt, even if it fails.</para>
     /// </summary>
     /// <param name="numerator">
     ///     <para>样本宽高比的分子。</para>
@@ -467,12 +467,16 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
     ///     <para>样本宽高比的分母。</para>
     ///     <para>Denominator of the sample aspect ratio.</para>
     /// </param>
+    /// <param name="chromaLocation">
+    ///     <para>色度采样位置，缺失时按居中处理。</para>
+    ///     <para>Chroma sample location, defaulting to centered sampling.</para>
+    /// </param>
     /// <exception cref="ArgumentOutOfRangeException">
     ///     <para><paramref name="numerator" /> 与 <paramref name="denominator" /> 既不同时为 0，也不同时为正数。</para>
     ///     <para><paramref name="numerator" /> and <paramref name="denominator" /> are neither both 0 nor both positive.</para>
     /// </exception>
-    internal void SetSampleAspectRatio(int numerator, int denominator) =>
-        _nextFrameSampleAspectRatio = DisplayAspectMath.Normalize(numerator, denominator);
+    internal void SetSampleAspectRatio(int numerator, int denominator, string? chromaLocation = null) =>
+        _nextFrameMetadata = (DisplayAspectMath.Normalize(numerator, denominator), chromaLocation);
 
     /// <summary>
     ///     <para>在设备与呈现目标均就绪时推进一帧；尚未就绪时静默返回；致命错误记录诊断后抛出，由宿主停止帧调度。</para>

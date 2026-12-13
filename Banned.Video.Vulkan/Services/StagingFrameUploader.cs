@@ -2,6 +2,7 @@ using Banned.Video.Core.Models;
 using Banned.Video.Core.Utils;
 using Banned.Video.Vulkan.Models;
 using Banned.Video.Vulkan.Utils;
+using System.Numerics;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
@@ -77,6 +78,7 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
         internal byte[] Buffer = [];
         internal VideoFrameDescriptor Descriptor;
         internal (int Numerator, int Denominator) SampleAspectRatio;
+        internal Vector2 ChromaOffsetUv;
         internal YuvToRgbTransform Transform;
         internal int TotalBytes;
     }
@@ -152,7 +154,11 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
     ///     <para>本帧已约分的样本宽高比，默认按方形像素布局。</para>
     ///     <para>Reduced sample aspect ratio for this frame, defaulting to square pixels.</para>
     /// </param>
-    internal void SubmitFrame(VideoFrameData frame, (int Numerator, int Denominator) sampleAspectRatio = default)
+    /// <param name="chromaLocation">
+    ///     <para>当前帧的色度采样位置，默认居中。</para>
+    ///     <para>Chroma sample location for this frame, centered by default.</para>
+    /// </param>
+    internal void SubmitFrame(VideoFrameData frame, (int Numerator, int Denominator) sampleAspectRatio = default, string? chromaLocation = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         frame.Validate();
@@ -197,6 +203,15 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
         _pending.Transform = ColorPipelineMath.ComputeYuvToRgbMatrix(
             descriptor.ColorMatrix, descriptor.ColorRange, descriptor.BitDepth);
         _pending.SampleAspectRatio = sampleAspectRatio;
+        // 采样点靠左或靠上时，查询坐标反向补偿半个亮度像素。
+        _pending.ChromaOffsetUv = new Vector2(
+            chromaLocation is "left" or "topleft" or "bottomleft" ? 0.5f / descriptor.Width : 0f,
+            chromaLocation switch
+            {
+                "top" or "topleft"       => 0.5f / descriptor.Height,
+                "bottom" or "bottomleft" => -0.5f / descriptor.Height,
+                _                        => 0f
+            });
         _pending.TotalBytes = totalBytes;
         _submittedGeneration++;
     }
@@ -478,7 +493,8 @@ internal sealed unsafe class StagingFrameUploader : IDisposable
             frame.Transform,
             _gpuPackedFallback,
             _gpuManualChroma,
-            sampleScale);
+            sampleScale,
+            frame.ChromaOffsetUv);
     }
 
     /// <summary>

@@ -499,8 +499,8 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
         YuvToRgbPushConstants yuvConstants = new()
         {
             Row0AndScale = new Vector4(frame.Transform.Row0, frame.SampleScale),
-            Row1 = new Vector4(frame.Transform.Row1, 0f),
-            Row2 = new Vector4(frame.Transform.Row2, 0f),
+            Row1 = new Vector4(frame.Transform.Row1, frame.ChromaOffsetUv.X),
+            Row2 = new Vector4(frame.Transform.Row2, frame.ChromaOffsetUv.Y),
             YuvOffset = new Vector4(frame.Transform.Offset, 0f),
             LumaWidth = desc.Width,
             LumaHeight = desc.Height,
@@ -1100,8 +1100,8 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     private struct YuvToRgbPushConstants
     {
         public Vector4 Row0AndScale;    // xyz = 矩阵第 0 行，w = 样本缩放系数
-        public Vector4 Row1;            // xyz = 矩阵第 1 行，w 保留为 0
-        public Vector4 Row2;            // xyz = 矩阵第 2 行，w 保留为 0
+        public Vector4 Row1;            // xyz = 矩阵第 1 行，w = 色度 U 坐标修正
+        public Vector4 Row2;            // xyz = 矩阵第 2 行，w = 色度 V 坐标修正
         public Vector4 YuvOffset;       // xyz = (yOffset, cOffset, cOffset)，w 保留为 0
         public int LumaWidth;           // 亮度平面宽度（像素）
         public int LumaHeight;          // 亮度平面高度（像素）

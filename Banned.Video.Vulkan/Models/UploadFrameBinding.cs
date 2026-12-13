@@ -1,4 +1,5 @@
 using Banned.Video.Core.Models;
+using System.Numerics;
 using Vortice.Vulkan;
 
 namespace Banned.Video.Vulkan.Models;
@@ -31,10 +32,15 @@ namespace Banned.Video.Vulkan.Models;
 ///     <para>着色器将纹理采样值归一化到 <c>[0, 1]</c> 有效范围所需乘以的缩放系数。</para>
 ///     <para>Scale factor applied in the shader to normalize texture samples into the active <c>[0, 1]</c> range.</para>
 /// </param>
+/// <param name="ChromaOffsetUv">
+///     <para>相对于居中采样的归一化色度坐标修正。</para>
+///     <para>Normalized chroma coordinate correction relative to centered sampling.</para>
+/// </param>
 internal readonly record struct UploadFrameBinding(
     VkDescriptorSet      DescriptorSet,
     VideoFrameDescriptor Descriptor,
     YuvToRgbTransform    Transform,
     bool                 UsePackedFallback,
     bool                 UseManualChroma,
-    float                SampleScale);
+    float                SampleScale,
+    Vector2              ChromaOffsetUv);
