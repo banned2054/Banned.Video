@@ -36,6 +36,18 @@
 		<Compile Include="..\Banned.Video.Consumer\Presentation\Controls\CompositionEvidence.cs" Link="Consumer\CompositionEvidence.cs" />
 		<Compile Include="..\Banned.Video.Consumer\Utils\MediaSample.cs" Link="Consumer\MediaSample.cs" />
 		<Compile Include="..\Banned.Video.Sandbox\Utils\HookArguments.cs" Link="Sandbox\HookArguments.cs" />
+		<!-- M8 验收工具中不依赖 Avalonia 的纯逻辑：参数解析、报告模型与写入器、decode 运行器及无窗口入口。 -->
+		<Compile Include="..\Banned.Video.Sandbox\Services\M8\M8DecodeRunner.cs" Link="Sandbox\M8DecodeRunner.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Services\M8\M8EntryPoint.cs" Link="Sandbox\M8EntryPoint.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Services\M8\M8ReadbackReport.cs" Link="Sandbox\M8ReadbackReport.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Services\M8\M8ReadbackRunner.cs" Link="Sandbox\M8ReadbackRunner.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Services\M8\M8Report.cs" Link="Sandbox\M8Report.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Services\M8\M8ReportWriter.cs" Link="Sandbox\M8ReportWriter.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Utils\M8Arguments.cs" Link="Sandbox\M8Arguments.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Utils\M8PixelChecks.cs" Link="Sandbox\M8PixelChecks.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Utils\M8PixelHash.cs" Link="Sandbox\M8PixelHash.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Utils\M8PixelReference.cs" Link="Sandbox\M8PixelReference.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Utils\M8TimeMath.cs" Link="Sandbox\M8TimeMath.cs" />
 		<Using Include="NUnit.Framework" />
 	</ItemGroup>
 
