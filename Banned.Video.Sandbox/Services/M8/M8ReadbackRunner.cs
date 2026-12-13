@@ -1,4 +1,3 @@
-#if false
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Services;
 using Banned.Video.FFmpeg;
@@ -897,4 +896,933 @@ internal static class M8ReadbackRunner
         if (frame.Hdr.MasteringDisplayMaxLuminance > 0) return $"masteringDisplayMaxLuminance/{frame.Hdr.MasteringDisplayMaxLuminanceSource}";
         return "optionsFallback";
     }
-#endif
+
+    /// <summary>
+    ///     <para>仅依据样本定义建立独立参考，实际解码字段另记在帧报告中。</para>
+    ///     <para>Builds the reference from the sample definition alone. Frame records carry the decoded fields.</para>
+    /// </summary>
+    private static void ResolveReference(string expect, RunState state)
+    {
+        state.ReferenceColor = M8PixelReference.ForSample(expect);
+        if (state.ReferenceColor is not { } reference) return;
+
+        static M8ColorFieldInfo Field(string value) => new(value, null, "SampleDefinition", null);
+        state.ReferenceColorFields = new M8SampleColor(Field(reference.Matrix.ToString()), Field(reference.Primaries.ToString()),
+                                                       Field(reference.Transfer.ToString()), Field(reference.Range.ToString()), null);
+        state.ReferenceChain = M8PixelReference.DescribeChain(reference);
+    }
+
+    // 逐帧检查项按名称汇总到这一遍的过程状态；布局实测取首个有内容的帧作为代表，并记录首个不满足的帧。
+    private static void Accumulate(PassContext context, M8FrameEvaluation evaluation, long frameIndex)
+    {
+        PassState pass = context.Pass;
+        string expect = context.Request.Expect;
+        bool declared = expect != M8Arguments.NoExpect;
+        pass.MeasuredFrames++;
+        M8LayoutMeasurement layout = evaluation.Layout;
+        if (layout.Found)
+        {
+            pass.FirstBox ??= (layout.Left, layout.Top, layout.Right - layout.Left, layout.Bottom - layout.Top);
+            if (declared)
+            {
+                int deviation = M8PixelChecks.EdgeDeviation(in layout, M8PixelChecks.ExpectedBox(expect));
+                pass.MaxEdgeDeviation = Math.Max(pass.MaxEdgeDeviation, deviation);
+                if (deviation <= M8PixelChecks.LayoutTolerancePixels) pass.LayoutWithin++;
+                else pass.FirstLayoutMismatch ??= frameIndex;
+            }
+        }
+        else if (declared)
+        {
+            pass.BoxMissing++;
+            pass.FirstLayoutMismatch ??= frameIndex;
+        }
+
+        if (layout.NonBlackBarPixels > 0)
+        {
+            pass.FirstBarsFrame ??= frameIndex;
+            pass.FirstBarsPixel ??= $"({layout.FirstNonBlackBarX}, {layout.FirstNonBlackBarY})";
+        }
+
+        if (layout.NonOpaquePixels > 0)
+        {
+            pass.FirstAlphaFrame ??= frameIndex;
+            pass.FirstAlphaPixel ??= $"({layout.FirstNonOpaqueX}, {layout.FirstNonOpaqueY})";
+        }
+
+        foreach (M8Check check in evaluation.Checks)
+        {
+            if (!pass.Tallies.TryGetValue(check.Name, out Tally? tally))
+            {
+                tally = new Tally();
+                pass.Tallies[check.Name] = tally;
+            }
+
+            tally.Add(check);
+        }
+    }
+
+    private static M8GpuSection DescribeGpu(IReadbackRenderEngine engine, M8ReadbackRequest request)
+    {
+        VulkanDiagnostics? diagnostics = ReadDiagnostics(engine);
+        bool known = diagnostics.HasValue;
+        VulkanDiagnostics value = diagnostics.GetValueOrDefault();
+        VideoRenderOptions options = engine.RenderOptions;
+        return new M8GpuSection(
+            engine.BackendName, engine.AdapterName,
+            known ? FormatApiVersion(value.InstanceApiVersion) : null,
+            known ? FormatApiVersion(value.DeviceApiVersion) : null,
+            known ? value.DriverVersion.ToString(CultureInfo.InvariantCulture) : null,
+            request.Width, request.Height, null, TargetFormatNote,
+            known ? value.NativeR16UnormTextureSupported : null,
+            known ? value.NativeR16G16UnormTextureSupported : null,
+            known ? value.ActiveUploadPath : null,
+            new M8RenderOptionsInfo(options.ScalingFilter.ToString(), options.PeakNits, options.TargetNits, options.TargetTransfer.ToString(),
+                                    options.ToneMappingEnabled, options.DebandEnabled, options.DitherEnabled),
+            DescribeValidation(engine),
+            null, null, null, null, null, null, null, null, null);
+    }
+
+    // 非 Vulkan 引擎（测试替身）没有验证层读数，返回 null。
+    private static VulkanDiagnostics? ReadDiagnostics(IReadbackRenderEngine engine)
+    {
+        if (engine is not VulkanRenderEngine vulkan) return null;
+        try
+        {
+            return vulkan.Diagnostics;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return null;
+        }
+    }
+
+    private static M8ValidationCounts? DescribeValidation(IReadbackRenderEngine engine)
+    {
+        VulkanDiagnostics? diagnostics = ReadDiagnostics(engine);
+        if (!diagnostics.HasValue) return null;
+        VulkanDiagnostics value = diagnostics.GetValueOrDefault();
+        return new M8ValidationCounts(value.ValidationEnabled, value.ValidationErrorCount, value.ValidationWarningCount, value.LastError);
+    }
+
+    private static EngineCounters DescribeCounters(IReadbackRenderEngine engine)
+    {
+        long? submitted = null, uploads = null, readbacks = null;
+        if (engine is VulkanRenderEngine vulkan)
+        {
+            (long frameSubmissions, long planeUploads, long imageReadbacks, _) = vulkan.TransferCounts;
+            submitted = frameSubmissions;
+            uploads = planeUploads;
+            readbacks = imageReadbacks;
+        }
+
+        double? latencyMs = engine.ReadbackFrameCount > 0 ? engine.LastReadbackLatency.TotalMilliseconds : null;
+        return new EngineCounters(submitted, uploads, readbacks, engine.ReadbackFrameCount, engine.ReadbackBytes, latencyMs, engine.IsDeviceUnusable);
+    }
+
+    private static string FormatApiVersion(uint version) => $"{version >> 22}.{(version >> 12) & 0x3FF}.{version & 0xFFF}";
+
+    private static void ThrowIfExpired(M8Watchdog watchdog)
+    {
+        if (watchdog.HasExpired) throw new RunTimeoutException();
+    }
+
+    // 异常的归类：看门狗信号记为超时；引擎附着前的异常是环境（适配器、验证层）故障，附着后的是运行器或引擎故障。
+    private static void RecordException(Exception exception, RunState state, M8Watchdog watchdog)
+    {
+        if (exception is RunTimeoutException || watchdog.HasExpired)
+        {
+            state.TimedOut = true;
+            if (exception is not RunTimeoutException) state.RunnerFault ??= Describe(exception);
+        }
+        else if (state.TargetAttached) state.RunnerFault ??= Describe(exception);
+        else state.EngineFault ??= Describe(exception);
+    }
+
+    private static string Describe(Exception exception) => M8DecodeRunner.DescribeException(exception);
+
+    // 由过程状态得出报告的各段：图形、播放统计、回读汇总、布局实测、独立参考与带填充行距比对。
+    private static M8Report BuildReport(M8Report report, M8ReadbackRequest request, RunState state)
+    {
+        PassState compact = state.Compact;
+        PassState? padded = state.Padded;
+        PlaybackStatistics statistics = compact.Statistics;
+        state.RunnerFault ??= compact.Failure ?? padded?.Failure ?? padded?.OpenFault ?? padded?.PlaybackFault;
+        if (state.CountersAfter is { DeviceUnusable: true })
+            state.RunnerFault ??= "设备不可用。 / Device unusable.";
+        string endState = compact.StatisticsTaken ? compact.EndState : NotRunState;
+
+        report.Input = state.Input;
+        report.VideoTrack = state.VideoTrack;
+        report.Gpu = state.Gpu;
+        if (state.Gpu is { } gpu && state.CountersAfter is { } counters && state.ValidationAfter is { } validation)
+        {
+            report.Gpu = gpu with
+            {
+                ValidationAfter = validation,
+                EngineSubmittedFrames = counters.Submitted,
+                EnginePlaneUploads = counters.Uploads,
+                EngineReadbackCommands = counters.ReadbackCommands,
+                EngineReadbackFrames = counters.FramesDelivered,
+                EngineReadbackBytes = counters.Bytes,
+                LastReadbackLatencyMs = counters.LatencyMs,
+                DeviceUnusable = counters.DeviceUnusable,
+                TargetAttachedAtEnd = state.TargetAttachedAtEnd,
+            };
+        }
+
+        string note = padded is null
+            ? string.Empty
+            : $"带填充行距的一遍是另一个会话：终态 {padded.EndState}，提交 {padded.FramesSubmitted} 帧，回读 {padded.FramesReadBack} 帧。 / " +
+              $"The padded-stride pass ran as a second session: end state {padded.EndState}, {padded.FramesSubmitted} frames submitted, {padded.FramesReadBack} read back.";
+        report.Playback = new M8PlaybackSection(endState, compact.SessionId, ControlledClockName, QueueCapacity, statistics, note);
+        report.Readback = new M8ReadbackSummary
+        {
+            FramesSubmitted = compact.FramesSubmitted,
+            FramesReadBack = compact.FramesReadBack,
+            RenderRefusedFrames = compact.RenderRefusals,
+            EndState = endState,
+            Fault = compact.PlaybackFault ?? compact.Failure,
+            CleanupFault = statistics.CleanupFault is { } cleanup ? $"{cleanup.Stage}: {cleanup.Message}" : compact.ReaderCleanupFault,
+            TimedOut = state.TimedOut || state.DetachTimedOut,
+            RunnerFault = state.RunnerFault,
+            DisposeFault = state.DisposeFault,
+            OpenElapsedMicroseconds = compact.OpenElapsed,
+            AttachElapsedMicroseconds = state.AttachElapsed,
+            RenderElapsedMicroseconds = compact.RenderElapsed,
+            DetachElapsedMicroseconds = state.DetachElapsed,
+            DisposeElapsedMicroseconds = state.DisposeElapsed,
+            TotalElapsedMicroseconds = state.TotalElapsed,
+            NativeObjectsLive = new M8NativeObjectCounts(state.LiveBeforeOpen, state.LiveAfterRun, state.LiveAfterDispose),
+            OutstandingReferences = compact.OutstandingReferences >= 0 ? compact.OutstandingReferences : padded is { OutstandingReferences: >= 0 } second ? second.OutstandingReferences : 0,
+            WarmUpFrames = WarmUpFrames,
+            HotPathMeasuredFrames = compact.HotPathMeasuredFrames,
+            HotPathMaxAllocatedBytes = compact.HotPathMaxAllocatedBytes,
+            HotPathTotalAllocatedBytes = compact.HotPathTotalAllocatedBytes,
+            HotPathNonZeroFrames = compact.HotPathNonZeroFrames,
+            CopyAllocatedBytesTotal = compact.CopyAllocatedBytesTotal,
+            FirstFrameLatencyMs = compact.FirstLatencyMs,
+            LastFrameLatencyMs = compact.LastLatencyMs,
+            PaddedPassFramesReadBack = padded?.FramesReadBack,
+        };
+        report.Layout = BuildLayout(request.Expect, compact);
+        report.Reference = BuildReference(request.Expect, state);
+        report.PaddedStridePass = BuildPaddedSection(request, state);
+        ApplyChecks(report, request, state);
+        return report;
+    }
+
+    private static M8LayoutSection BuildLayout(string expect, PassState compact)
+    {
+        bool declared = expect != M8Arguments.NoExpect;
+        int? left = null, top = null, width = null, height = null;
+        if (compact.FirstBox is { } box) (left, top, width, height) = (box.Left, box.Top, box.Width, box.Height);
+        M8PixelRect expected = declared ? M8PixelChecks.ExpectedBox(expect) : default;
+        return new M8LayoutSection(
+            M8PixelChecks.ContentCriterionText, left, top, width, height,
+            declared ? (int?)expected.Left : null, declared ? (int?)expected.Top : null, declared ? (int?)expected.Width : null, declared ? (int?)expected.Height : null,
+            declared ? M8PixelChecks.LayoutBasis(expect) : null,
+            compact.MeasuredFrames,
+            declared ? compact.LayoutWithin : null,
+            declared && compact.FirstBox is not null ? (int?)compact.MaxEdgeDeviation : null,
+            declared ? compact.FirstLayoutMismatch : null,
+            declared ? compact.MeasuredFrames > 0 && compact.FirstBarsFrame is null : null,
+            compact.FirstBarsFrame, compact.FirstBarsPixel,
+            compact.FirstAlphaFrame is null, compact.FirstAlphaFrame, compact.FirstAlphaPixel);
+    }
+
+    private static M8ReferenceSection BuildReference(string expect, RunState state)
+    {
+        M8ReferenceColor? color = state.ReferenceColor;
+        bool resolved = color.HasValue;
+        M8ReferenceColor value = color.GetValueOrDefault();
+        return new M8ReferenceSection(
+            expect, M8PixelReference.SourceDescription, state.ReferenceColorFields,
+            resolved ? (int?)value.BitDepth : null,
+            resolved ? value.SourcePeakNits : (double?)null,
+            resolved ? value.TargetPeakNits : (double?)null,
+            state.ReferenceChain,
+            M8PixelChecks.ChannelTolerance(expect), M8PixelChecks.LayoutTolerancePixels);
+    }
+
+    private static M8PaddedStrideSection BuildPaddedSection(M8ReadbackRequest request, RunState state)
+    {
+        int compactRowBytes = checked(request.Width * BytesPerPixel);
+        if (state.Padded is not { } padded)
+        {
+            return new M8PaddedStrideSection(0, compactRowBytes, PaddingSentinel, 0, 0, null, null, 0, null,
+                                             state.PaddedSkipped ?? "带填充行距的一遍没有执行。 / The padded-stride pass did not run.");
+        }
+
+        return new M8PaddedStrideSection(padded.RowBytes, compactRowBytes, PaddingSentinel, padded.FramesCompared, padded.FramesComparedByteWise,
+                                         padded.FramesCompared > 0 ? (bool?)(padded.PixelMismatches == 0) : null,
+                                         padded.PaddingChecked > 0 ? (bool?)(padded.ChangedPaddingBytes == 0) : null,
+                                         padded.ChangedPaddingBytes, padded.FirstMismatchFrame, padded.FirstPaddingChange);
+    }
+
+    // 检查项表：流程检查按「前序步骤是否到达」记 Pass / Fail / NotRun；只对特定样本适用的检查项在不适用时记 NotRun 且不算失败。
+    private static void ApplyChecks(M8Report report, M8ReadbackRequest request, RunState state)
+    {
+        PassState compact = state.Compact;
+        PassState? padded = state.Padded;
+        PlaybackStatistics statistics = compact.Statistics;
+        string expect = request.Expect;
+        bool declared = expect != M8Arguments.NoExpect;
+        bool submitted = compact.FramesSubmitted > 0;
+
+        if (declared)
+        {
+            bool complete = M8PixelChecks.MatchesFrameCount(expect, compact.FramesReadBack);
+            report.SetCheck("SampleFrameCount", complete ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            $"样本 {expect} 回读 {compact.FramesReadBack} 帧。 / Sample {expect}: {compact.FramesReadBack} frames read back.");
+        }
+
+        string causeZh, causeEn;
+        if (state.TimedOut) (causeZh, causeEn) = ($"看门狗触发，运行停在阶段「{state.Phase}」", $"the watchdog fired and the run stopped in phase \"{state.Phase}\"");
+        else if (state.EngineFault is { } engineFault) (causeZh, causeEn) = ($"引擎建立失败：{engineFault}", $"establishing the engine failed: {engineFault}");
+        else if (state.RunnerFault is { } runnerFault) (causeZh, causeEn) = ($"运行器或引擎异常：{runnerFault}", $"a runner or engine exception occurred: {runnerFault}");
+        else (causeZh, causeEn) = ("前序步骤失败", "an earlier step failed");
+
+        report.SetCheck(M8CheckNames.InputOpened, compact.Opened ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                        compact.Opened
+                            ? "输入已打开并建立持续解码状态。 / The input was opened and the continuous decode state was established."
+                            : $"输入没有打开：{causeZh}。 / The input was not opened: {causeEn}.");
+
+        bool adapterReady = state.TargetAttached && !string.IsNullOrEmpty(state.Gpu?.AdapterName);
+        report.SetCheck(M8CheckNames.GpuAdapterReady, adapterReady ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                        adapterReady
+                            ? $"图形适配器与离屏目标就绪：{state.Gpu!.AdapterName}（{state.Gpu.BackendName}）。 / The graphics adapter and offscreen target are ready: {state.Gpu.AdapterName} ({state.Gpu.BackendName})."
+                            : $"图形适配器没有就绪：{causeZh}。 / The graphics adapter is not ready: {causeEn}.");
+
+        report.SetCheck(M8CheckNames.ReadbackTargetAttached, state.TargetAttached ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                        state.TargetAttached
+                            ? $"离屏目标已附着，尺寸 {request.Width}×{request.Height}。 / The offscreen target was attached at {request.Width}×{request.Height}."
+                            : $"离屏目标没有附着：{causeZh}。 / The offscreen target was not attached: {causeEn}.");
+
+        if (compact.FramesReadBack > 0)
+        {
+            report.SetCheck(M8CheckNames.FirstCopySucceeded, M8CheckStatus.Pass,
+                            "首个回读帧已复制到宿主缓冲。 / The first read-back frame was copied to the host buffer.");
+        }
+        else if (submitted)
+        {
+            string failure = FirstFrameFailure(report) ?? compact.Failure ?? "首帧没有被取回。 / The first frame was not retrieved.";
+            report.SetCheck(M8CheckNames.FirstCopySucceeded, M8CheckStatus.Fail, failure);
+        }
+        else
+        {
+            NotRunAfterFailure(report, M8CheckNames.FirstCopySucceeded);
+        }
+
+        if (!submitted)
+        {
+            NotRunAfterFailure(report, M8CheckNames.FrameIndexesContinuous);
+            NotRunAfterFailure(report, M8CheckNames.NoLateSkips);
+            NotRunAfterFailure(report, M8CheckNames.NoRejectedFrames);
+            NotRunAfterFailure(report, M8CheckNames.EverySubmittedFrameReadBack);
+            NotRunAfterFailure(report, M8CheckNames.LastFrameMatched);
+            NotRunAfterFailure(report, M8CheckNames.EndedExactlyOnce);
+        }
+        else
+        {
+            static bool Continuous(PassState pass) => pass.FirstIndex == 0 && pass.IndexBreaks == 0;
+            static bool AllReadBack(PassState pass) =>
+                pass.FramesSubmitted == pass.Statistics.FramesRead &&
+                pass.FramesSubmitted == pass.Statistics.FramesEnqueued &&
+                pass.FramesSubmitted == pass.FramesReadBack &&
+                pass.FramesSubmitted == pass.Statistics.SubmittedFrames &&
+                pass.FramesSubmitted == pass.Statistics.ReadbackFrames && pass.FramesSubmitted == pass.EngineDelivered &&
+                pass.UnexpectedCopies == 0 && pass.StaleCopies == 0 && pass.RenderRefusals == 0;
+            static bool LastMatched(PassState pass) =>
+                pass.StatisticsTaken && pass.Statistics.LastFrameIndex == pass.FramesSubmitted - 1 && pass.Statistics.LastFrameSubmitted && pass.Statistics.LastFrameConfirmed;
+            static bool EndedOnce(PassState pass) => pass.EndState == nameof(PlaybackState.Ended) && pass.Statistics.TerminalNotifications == 1;
+
+            long late = compact.Statistics.LateSkippedFrames + compact.Statistics.UnpresentedReplacedFrames + (padded?.Statistics.LateSkippedFrames ?? 0) + (padded?.Statistics.UnpresentedReplacedFrames ?? 0);
+            long rejected = compact.Statistics.RejectedFrames + compact.SourceRejections +
+                            (padded?.Statistics.RejectedFrames ?? 0) + (padded?.SourceRejections ?? 0);
+            bool continuous = Continuous(compact) && (padded is null || Continuous(padded));
+            bool allReadBack = AllReadBack(compact) && (padded is null || AllReadBack(padded));
+            bool lastMatched = LastMatched(compact) && (padded is null || LastMatched(padded));
+            bool endedOnce = EndedOnce(compact) && (padded is null || EndedOnce(padded));
+
+            report.SetCheck(M8CheckNames.FrameIndexesContinuous, continuous ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            continuous
+                                ? $"帧号从 0 起逐帧连续，没有断号；紧凑一遍 {compact.FramesSubmitted} 帧，带填充一遍 {padded?.FramesSubmitted ?? 0} 帧。 / Frame indexes run continuously from 0 with no gap; {compact.FramesSubmitted} frames in the compact pass and {padded?.FramesSubmitted ?? 0} in the padded pass."
+                                : $"出现断号或首帧号不是 0：断号 {compact.IndexBreaks + (padded?.IndexBreaks ?? 0)} 处，首帧号 {(compact.FirstIndex < 0 ? "none" : compact.FirstIndex.ToString(CultureInfo.InvariantCulture))}。 / A gap was found or the first index is not 0: {compact.IndexBreaks + (padded?.IndexBreaks ?? 0)} gaps, first index {(compact.FirstIndex < 0 ? "none" : compact.FirstIndex.ToString(CultureInfo.InvariantCulture))}.");
+
+            report.SetCheck(M8CheckNames.NoLateSkips, late == 0 ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            late == 0
+                                ? "没有帧因迟到被跳过或被未确认的替换覆盖。 / No frame was skipped as late or replaced before its confirmation."
+                                : $"{late} 帧被迟到跳过或替换（LateSkippedFrames + UnpresentedReplacedFrames，两遍合计）。 / {late} frames were skipped as late or replaced (LateSkippedFrames + UnpresentedReplacedFrames over both passes).");
+
+            report.SetCheck(M8CheckNames.NoRejectedFrames, rejected == 0 ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            rejected == 0
+                                ? "没有源帧被拒绝。 / No source frame was rejected."
+                                : $"两遍共拒绝 {rejected} 个源帧。 / {rejected} source frames rejected across both passes.");
+
+            report.SetCheck(M8CheckNames.EverySubmittedFrameReadBack, allReadBack ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            allReadBack
+                                ? $"每一帧提交都对应一次渲染接受与一次宿主复制：紧凑一遍 {compact.FramesSubmitted} 帧，带填充一遍 {padded?.FramesSubmitted ?? 0} 帧；引擎计数与宿主计数一致。 / Every submitted frame has exactly one accepted render and one host copy: {compact.FramesSubmitted} frames in the compact pass and {padded?.FramesSubmitted ?? 0} in the padded pass; engine counters match the host counters."
+                                : $"提交、回读与引擎计数不一致：紧凑一遍 提交 {compact.FramesSubmitted} / 回读 {compact.FramesReadBack} / 引擎交付 {compact.EngineDelivered}，渲染被拒 {compact.RenderRefusals}，滞留消费 {compact.UnexpectedCopies}，残留消费 {compact.StaleCopies}；带填充一遍 提交 {padded?.FramesSubmitted ?? 0} / 回读 {padded?.FramesReadBack ?? 0} / 引擎交付 {padded?.EngineDelivered ?? 0}。 / " +
+                                  $"Submission, read-back and engine counters disagree: compact pass submitted {compact.FramesSubmitted} / read back {compact.FramesReadBack} / engine delivered {compact.EngineDelivered}, refusals {compact.RenderRefusals}, unexpected copies {compact.UnexpectedCopies}, stale copies {compact.StaleCopies}; padded pass submitted {padded?.FramesSubmitted ?? 0} / read back {padded?.FramesReadBack ?? 0} / engine delivered {padded?.EngineDelivered ?? 0}.");
+
+            report.SetCheck(M8CheckNames.LastFrameMatched, lastMatched ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            lastMatched
+                                ? $"末帧已提交且交付已确认：末帧号 {statistics.LastFrameIndex}。 / The last frame was submitted and its delivery was confirmed: last frame index {statistics.LastFrameIndex}."
+                                : $"末帧没有匹配：末帧号 {statistics.LastFrameIndex}，已提交={statistics.LastFrameSubmitted}，已确认={statistics.LastFrameConfirmed}，本遍回读 {compact.FramesReadBack} 帧。 / The last frame did not match: last frame index {statistics.LastFrameIndex}, submitted={statistics.LastFrameSubmitted}, confirmed={statistics.LastFrameConfirmed}, {compact.FramesReadBack} frames read back in this pass.");
+
+            report.SetCheck(M8CheckNames.EndedExactlyOnce, endedOnce ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            endedOnce
+                                ? $"会话自然结束，终态通知恰好一次。 / The session ended naturally with exactly one terminal notification."
+                                : $"会话没有恰好一次地自然结束：终态 {compact.EndState}，通知 {statistics.TerminalNotifications} 次{(padded is null ? "" : $"；带填充一遍终态 {padded.EndState}")}。 / The session did not end naturally exactly once: end state {compact.EndState}, {statistics.TerminalNotifications} notifications{(padded is null ? "" : $"; padded pass end state {padded.EndState}")}.");
+        }
+
+        // 样本检查项：只对特定样本适用的项在不适用时记 NotRun 且不算失败。
+        if (expect == S01 && compact.FramesReadBack > 1)
+            SetTally(report, M8PixelChecks.FrameMarkerIncreasingCheck, compact.Tallies.GetValueOrDefault(M8PixelChecks.FrameMarkerIncreasingCheck),
+                     "角标逐帧递增。 / The marker increases in every frame.");
+
+        Tally? tolerance = compact.Tallies.GetValueOrDefault(M8PixelChecks.FrameWithinToleranceCheck);
+        if (expect is S03a or S06a or S06b)
+        {
+            string why = expect == S03a
+                ? "样本 s03a 按定义只做通道排序：色块超出 BT.709 色域，数值由引擎的去饱和决定，没有数值参考。 / Sample s03a is defined for channel order only: its patches exceed the BT.709 gamut and their values come from the engine's desaturation, so there is no numeric reference."
+                : $"样本 {expect} 按定义只做布局（SAR 处理），没有数值参考块。 / Sample {expect} is defined for layout only (SAR handling) and has no numeric reference block.";
+            report.SetCheck(M8CheckNames.AllFramesWithinTolerance, M8CheckStatus.NotRun, why, notRunIsFailure: false);
+        }
+        else if (!declared)
+        {
+            report.SetCheck(M8CheckNames.AllFramesWithinTolerance, M8CheckStatus.NotRun,
+                            "--m8-expect=none：没有声明受控样本，数值比对按请求没有执行。 / --m8-expect=none: no controlled sample is declared, so the numeric comparison was not run by request.",
+                            notRunIsFailure: false);
+        }
+        else if (tolerance is not null && tolerance.Failed == 0 && tolerance.NotRun == 0)
+        {
+            report.SetCheck(M8CheckNames.AllFramesWithinTolerance, M8CheckStatus.Pass,
+                            $"全部 {tolerance.Passed} 个已回读帧的采样点都与独立参考逐通道相差不超过 {M8PixelChecks.ChannelTolerance(expect)} 码。 / Every sample block of all {tolerance.Passed} read-back frames stays within {M8PixelChecks.ChannelTolerance(expect)} codes per channel of the independent reference.");
+        }
+        else
+        {
+            SetTally(report, M8CheckNames.AllFramesWithinTolerance, tolerance, string.Empty);
+        }
+
+        if (expect != S03a)
+        {
+            report.SetCheck(M8CheckNames.ChannelOrderCorrect, M8CheckStatus.NotRun,
+                            "只有 s03a 声明了通道排序采样块，该项对其他样本不适用。 / Only s03a declares channel-order sample blocks, so this check does not apply to other samples.",
+                            notRunIsFailure: false);
+        }
+        else
+        {
+            SetTally(report, M8CheckNames.ChannelOrderCorrect, compact.Tallies.GetValueOrDefault(M8PixelChecks.FrameChannelOrderCheck),
+                     $"全部已回读帧的左块都明显偏红、右块都明显偏蓝（差值不小于 {M8PixelChecks.ChannelOrderDominance}），通道顺序正确。 / In every read-back frame the left block is clearly red-dominant and the right block blue-dominant (difference at least {M8PixelChecks.ChannelOrderDominance}), so the channel order is correct.");
+        }
+
+        if (!declared)
+        {
+            report.SetCheck(M8CheckNames.LayoutWithinOnePixel, M8CheckStatus.NotRun,
+                            "--m8-expect=none：没有期望矩形，布局比对按请求没有执行。 / --m8-expect=none: there is no expected rectangle, so the layout comparison was not run by request.",
+                            notRunIsFailure: false);
+            report.SetCheck(M8CheckNames.BarsPureBlack, M8CheckStatus.NotRun,
+                            "--m8-expect=none：没有期望内容矩形，留黑检查按请求没有执行。 / --m8-expect=none: there is no expected content rectangle, so the black-bar check was not run by request.",
+                            notRunIsFailure: false);
+        }
+        else if (compact.MeasuredFrames == 0)
+        {
+            NotRunAfterFailure(report, M8CheckNames.LayoutWithinOnePixel);
+            NotRunAfterFailure(report, M8CheckNames.BarsPureBlack);
+        }
+        else
+        {
+            long within = compact.LayoutWithin;
+            bool layout = within == compact.MeasuredFrames;
+            report.SetCheck(M8CheckNames.LayoutWithinOnePixel, layout ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            layout
+                                ? $"{within} 帧的非黑包围盒四条边偏差都不超过 {M8PixelChecks.LayoutTolerancePixels} 像素，最大 {compact.MaxEdgeDeviation} 像素。 / The four edges of the non-black bounding box deviate by at most {M8PixelChecks.LayoutTolerancePixels} pixel in all {within} frames; the largest deviation is {compact.MaxEdgeDeviation} pixel."
+                                : $"{within} / {compact.MeasuredFrames} 帧的包围盒在容差内，其中 {compact.BoxMissing} 帧没有找到内容像素，最大边偏差 {compact.MaxEdgeDeviation} 像素，首个不符的帧号 {compact.FirstLayoutMismatch}。 / The bounding box is within tolerance in {within} of {compact.MeasuredFrames} frames; {compact.BoxMissing} frames had no content pixel, the largest edge deviation is {compact.MaxEdgeDeviation} pixel and the first mismatching frame is {compact.FirstLayoutMismatch}.");
+            SetTally(report, M8CheckNames.BarsPureBlack, compact.Tallies.GetValueOrDefault(M8PixelChecks.FrameBarsPureBlackCheck),
+                     "全部已回读帧在期望内容矩形之外都是纯黑不透明 (0,0,0,255)。 / Every read-back frame is pure black and opaque (0,0,0,255) outside the expected content rectangle.");
+        }
+
+        SetTally(report, M8CheckNames.AlphaOpaque, compact.Tallies.GetValueOrDefault(M8PixelChecks.FrameAlphaOpaqueCheck),
+                 "全部已回读帧的每个像素 alpha 都是 255。 / Every pixel of every read-back frame has alpha 255.");
+
+        if (!declared)
+        {
+            report.SetCheck(M8CheckNames.PaddedStridePreserved, M8CheckStatus.NotRun,
+                            "带填充行距的一遍只在声明受控样本时执行，该项不适用。 / The padded-stride pass runs only with a declared controlled sample, so this check does not apply.",
+                            notRunIsFailure: false);
+        }
+        else if (padded is null)
+        {
+            report.SetCheck(M8CheckNames.PaddedStridePreserved, M8CheckStatus.NotRun,
+                            state.PaddedSkipped ?? "带填充行距的一遍没有执行。 / The padded-stride pass did not run.");
+        }
+        else if (padded.FramesCompared == 0)
+        {
+            NotRunAfterFailure(report, M8CheckNames.PaddedStridePreserved);
+        }
+        else
+        {
+            bool preserved = padded.PixelMismatches == 0 && padded.ChangedPaddingBytes == 0 && padded.FramesCompared == compact.FramesReadBack;
+            string shape = $"行距 {padded.RowBytes} 字节（像素区 {padded.CompactRowBytes} + 填充 {PaddingBytes}），比对 {padded.FramesCompared} 帧，其中 {padded.FramesComparedByteWise} 帧直接逐字节比对 / row stride {padded.RowBytes} bytes (pixel region {padded.CompactRowBytes} + padding {PaddingBytes}), {padded.FramesCompared} frames compared, {padded.FramesComparedByteWise} of them byte by byte";
+            report.SetCheck(M8CheckNames.PaddedStridePreserved, preserved ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            preserved
+                                ? $"{shape}：像素区与紧凑一遍逐帧相同，填充区全部保持 0xA5。 / {shape}: the pixel region matches the compact pass frame by frame and the padding kept 0xA5 everywhere."
+                                : $"{shape}：像素区不同的帧 {padded.PixelMismatches} 个（首个帧号 {padded.FirstMismatchFrame}），被改动的填充字节 {padded.ChangedPaddingBytes} 个（{padded.FirstPaddingChange ?? "none"}）；紧凑一遍回读 {compact.FramesReadBack} 帧。 / {shape}: {padded.PixelMismatches} frames differ in the pixel region (first frame {padded.FirstMismatchFrame}), {padded.ChangedPaddingBytes} padding bytes were changed ({padded.FirstPaddingChange ?? "none"}); the compact pass read back {compact.FramesReadBack} frames.");
+        }
+
+        // 验证层：Debug 构建启用时必须零 Error / 零 Warning；未启用（Release / NativeAOT）或引擎不是 Vulkan 后端时记 NotRun 且不算失败。
+        M8ValidationCounts? validation = state.ValidationAfter ?? state.Gpu?.ValidationBefore;
+        if (validation is null)
+        {
+            const string noCounters = "引擎不是 VulkanRenderEngine（测试替身），没有验证层读数。 / The engine is not a VulkanRenderEngine (test double), so there are no validation counters.";
+            report.SetCheck(M8CheckNames.ValidationLayerZeroErrors, M8CheckStatus.NotRun, noCounters, notRunIsFailure: false);
+            report.SetCheck(M8CheckNames.ValidationLayerZeroWarnings, M8CheckStatus.NotRun, noCounters, notRunIsFailure: false);
+        }
+        else if (!validation.Value.ValidationEnabled)
+        {
+            const string disabled = "本构建没有启用验证层（validationEnabled=false），该项不参与判定。 / The validation layer is not enabled in this build (validationEnabled=false), so this check takes no part in the outcome.";
+            report.SetCheck(M8CheckNames.ValidationLayerZeroErrors, M8CheckStatus.NotRun, disabled, notRunIsFailure: false);
+            report.SetCheck(M8CheckNames.ValidationLayerZeroWarnings, M8CheckStatus.NotRun, disabled, notRunIsFailure: false);
+        }
+        else
+        {
+            M8ValidationCounts counts = validation.Value;
+            report.SetCheck(M8CheckNames.ValidationLayerZeroErrors, counts.Errors == 0 ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            counts.Errors == 0
+                                ? "验证层 Error 计数为 0。 / The validation layer reported zero errors."
+                                : $"验证层 Error 计数为 {counts.Errors}，最后一条：{counts.LastError ?? "none"} / The validation layer reported {counts.Errors} errors; the last one: {counts.LastError ?? "none"}.");
+            report.SetCheck(M8CheckNames.ValidationLayerZeroWarnings, counts.Warnings == 0 ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            counts.Warnings == 0
+                                ? "验证层 Warning 计数为 0。 / The validation layer reported zero warnings."
+                                : $"验证层 Warning 计数为 {counts.Warnings}，最后一条：{counts.LastError ?? "none"} / The validation layer reported {counts.Warnings} warnings; the last message: {counts.LastError ?? "none"}.");
+        }
+
+        int expectedDetaches = state.TargetAttached ? (padded is null ? 1 : 2) : 0;
+        if (expectedDetaches == 0)
+        {
+            NotRunAfterFailure(report, M8CheckNames.DetachReadbackCompleted);
+        }
+        else if (state.DetachCompleted == expectedDetaches && state.DetachFault is null && !state.DetachTimedOut)
+        {
+            report.SetCheck(M8CheckNames.DetachReadbackCompleted, M8CheckStatus.Pass,
+                            $"离屏目标分离 {expectedDetaches} 次，均成功完成，合计 {state.DetachElapsed} µs。 / The offscreen target was detached {expectedDetaches} time(s), each completed successfully, {state.DetachElapsed} µs in total.");
+        }
+        else
+        {
+            report.SetCheck(M8CheckNames.DetachReadbackCompleted, M8CheckStatus.Fail,
+                            $"离屏目标应分离 {expectedDetaches} 次，成功 {state.DetachCompleted} 次：{state.DetachFault ?? "unknown / 未知"} / The offscreen target should have been detached {expectedDetaches} time(s) and {state.DetachCompleted} completed: {state.DetachFault ?? "unknown / 未知"}.");
+        }
+
+        bool sessions = compact.Session is not null;
+        if (!sessions)
+        {
+            NotRunAfterFailure(report, M8CheckNames.NoOutstandingReferences);
+            NotRunAfterFailure(report, M8CheckNames.NativeObjectsReleased);
+        }
+        else
+        {
+            string? referenceProblem = state.DisposeFault;
+            foreach (PassState pass in state.Passes())
+            {
+                if (pass.Session is null) continue;
+                if (pass.OutstandingReferences != 0 || pass.OutstandingFrames != 0)
+                {
+                    referenceProblem ??= $"会话剩余引用 {pass.OutstandingReferences}，解码会话未归还帧 {pass.OutstandingFrames} / {pass.OutstandingReferences} references remain in the session and {pass.OutstandingFrames} frames are unreturned in the decode session";
+                }
+                else if (pass.Statistics.CleanupFault is { } cleanupFault)
+                    referenceProblem ??= $"{cleanupFault.Stage}: {cleanupFault.Message}";
+                else if (pass.ReaderDisposeCount != 1 || pass.ReaderCleanupFault is not null || pass.QuiesceTimedOut)
+                {
+                    referenceProblem ??= $"解码会话没有完整释放（DisposeCount={pass.ReaderDisposeCount}）：{pass.ReaderCleanupFault ?? "cleanup did not complete in time / 清理超时"} / The decode session was not fully released (DisposeCount={pass.ReaderDisposeCount}): {pass.ReaderCleanupFault ?? "cleanup did not complete in time"}";
+                }
+            }
+
+            report.SetCheck(M8CheckNames.NoOutstandingReferences, referenceProblem is null ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            referenceProblem is null
+                                ? "释放后未归还的帧引用与剩余引用都是 0，解码会话已完整释放。 / Zero frame references and zero outstanding references remain after release, and the decode session was fully released."
+                                : referenceProblem);
+            report.SetCheck(M8CheckNames.NativeObjectsReleased, state.LiveAfterDispose == state.LiveBeforeOpen ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            state.LiveAfterDispose == state.LiveBeforeOpen
+                                ? $"原生对象净存活数：运行前 {state.LiveBeforeOpen}，释放后 {state.LiveAfterDispose}。 / Native objects alive: {state.LiveBeforeOpen} before the run, {state.LiveAfterDispose} after release."
+                                : $"原生对象净存活数没有回到运行前的值：运行前 {state.LiveBeforeOpen}，释放后 {state.LiveAfterDispose}。 / Native objects alive did not return to the pre-run value: {state.LiveBeforeOpen} before the run, {state.LiveAfterDispose} after release.");
+        }
+
+        if (compact.HotPathMeasuredFrames == 0)
+        {
+            report.SetCheck(M8CheckNames.RenderHotPathZeroAllocSteady, M8CheckStatus.NotRun,
+                            $"只提交了 {compact.FramesSubmitted} 帧，预热 {WarmUpFrames} 帧后没有可测的稳态帧，该项没有执行（逐帧分配仍记录在 frames[]）。 / Only {compact.FramesSubmitted} frames were submitted, leaving no steady-state frame after the {WarmUpFrames} warm-up frames, so this check did not run (per-frame allocations are still recorded in frames[]).",
+                            notRunIsFailure: false);
+        }
+        else
+        {
+            report.SetCheck(M8CheckNames.RenderHotPathZeroAllocSteady, compact.HotPathMaxAllocatedBytes == 0 ? M8CheckStatus.Pass : M8CheckStatus.Fail,
+                            compact.HotPathMaxAllocatedBytes == 0
+                                ? $"预热 {WarmUpFrames} 帧后 {compact.HotPathMeasuredFrames} 帧的「Tick 内 SubmitFrame + RenderReadbackFrame」都是零堆分配。 / All {compact.HotPathMeasuredFrames} steady-state frames after the {WarmUpFrames} warm-up frames allocated zero bytes in \"SubmitFrame inside Tick + RenderReadbackFrame\"."
+                                : $"预热 {WarmUpFrames} 帧后 {compact.HotPathMeasuredFrames} 帧里有 {compact.HotPathNonZeroFrames} 帧发生堆分配，单帧最大 {compact.HotPathMaxAllocatedBytes} 字节，合计 {compact.HotPathTotalAllocatedBytes} 字节。 / {compact.HotPathNonZeroFrames} of the {compact.HotPathMeasuredFrames} steady-state frames after the {WarmUpFrames} warm-up frames allocated; the largest per-frame figure is {compact.HotPathMaxAllocatedBytes} bytes, {compact.HotPathTotalAllocatedBytes} bytes in total.");
+        }
+
+        if (state.TimedOut)
+        {
+            string timeout = request.Timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture);
+            report.SetCheck(M8CheckNames.RunTimedOut, M8CheckStatus.Fail,
+                            $"看门狗触发：运行超过 {timeout} s 的时限，渲染线程停在阶段「{state.Phase}」；已提交 {compact.FramesSubmitted} 帧，已回读 {compact.FramesReadBack} 帧，队列深度 {statistics.QueueDepth}，剩余引用 {statistics.OutstandingReferences}。 / " +
+                            $"The watchdog fired: the run exceeded the {timeout} s limit and the render thread stopped in phase \"{state.Phase}\"; {compact.FramesSubmitted} frames submitted, {compact.FramesReadBack} read back, queue depth {statistics.QueueDepth}, {statistics.OutstandingReferences} references outstanding.");
+        }
+
+        if (state.RunnerFault is { } fault)
+        {
+            report.SetCheck(M8CheckNames.RunnerFault, M8CheckStatus.Fail,
+                            $"运行器或引擎发生未预期异常：{fault} / The runner or the engine hit an unexpected exception: {fault}");
+        }
+    }
+
+    // 把逐帧检查项的汇总写成报告级检查项：有失败记 Fail 并带首个失败的帧号与明细。
+    private static void SetTally(M8Report report, string name, Tally? tally, string passedDetail)
+    {
+        if (tally is null)
+        {
+            NotRunAfterFailure(report, name);
+        }
+        else if (tally.Failed > 0)
+        {
+            report.SetCheck(name, M8CheckStatus.Fail, $"{Counts(tally)}；第一个失败帧的明细：{tally.FirstDetail}");
+        }
+        else if (tally.NotRun > 0)
+        {
+            report.SetCheck(name, M8CheckStatus.NotRun, $"{Counts(tally)}；{tally.FirstDetail}");
+        }
+        else
+        {
+            report.SetCheck(name, M8CheckStatus.Pass, passedDetail);
+        }
+    }
+
+    private static string Counts(Tally tally) =>
+        $"{tally.Passed} 帧通过 / {tally.Failed} 帧失败 / {tally.NotRun} 帧未运行（{tally.Passed} passed / {tally.Failed} failed / {tally.NotRun} not run）；";
+
+    // 前序步骤失败后的检查项：原因取检查项表里第一个失败的明细。
+    private static void NotRunAfterFailure(M8Report report, string name)
+    {
+        string cause = "unknown / 未知";
+        foreach (M8Check check in report.Checks)
+        {
+            if (check.Status != M8CheckStatus.Fail) continue;
+            cause = check.Detail;
+            break;
+        }
+
+        report.SetCheck(name, M8CheckStatus.NotRun, $"前序步骤没有成功完成，该项没有执行：{cause} / An earlier step did not complete successfully, so this check did not run: (see the zh half)");
+    }
+
+    // 首个没有被取回的帧在逐帧记录里的失败明细。
+    private static string? FirstFrameFailure(M8Report report)
+    {
+        foreach (M8FrameRecord record in report.Frames.Records)
+        {
+            if (record.Readback is { Copied: false, Checks.Count: > 0 } readback) return readback.Checks![0].Detail;
+        }
+
+        return null;
+    }
+
+    private const string S01 = "s01";
+    private const string S03a = "s03a";
+    private const string S06a = "s06a";
+    private const string S06b = "s06b";
+    private const string AbortedState = "Aborted";
+
+    // 队列为空而生产端未完成时的最长等待；到期按失败处理，不等到看门狗。
+    private static readonly TimeSpan MaxIdle = TimeSpan.FromSeconds(30);
+
+    private static readonly long DeliveryTimeoutTicks = new PlaybackCoreOptions().DeliveryTimeoutTicks;
+
+    // 一次运行的过程状态：渲染线程写入，报告段与检查项从中得出。
+    private sealed class RunState(M8Report report, Action<string, RunState> publish)
+    {
+        /// <summary>
+        ///     <para>发布当前遍次的进度快照。</para>
+        ///     <para>Publishes a progress snapshot for the current pass.</para>
+        /// </summary>
+        public void PublishProgress() => publish(Phase, this);
+
+        public M8Report Report { get; } = report;
+
+        public PassState Compact { get; } = new();
+
+        public PassState? Padded { get; set; }
+
+        public string Phase = "starting";
+
+        public int LiveBeforeOpen;
+        public int LiveAfterRun;
+        public int LiveAfterDispose;
+        public M8InputSection? Input;
+        public M8VideoTrackSection? VideoTrack;
+        public string? PaddedSkipped;
+        public bool TargetAttached;
+        public bool TargetAttachedAtEnd;
+        public long AttachElapsed;
+        public long DetachElapsed;
+        public long DisposeElapsed;
+        public long TotalElapsed;
+        public int DetachCompleted;
+        public bool DetachTimedOut;
+        public string? DetachFault;
+        public Task? DetachTask;
+        public (Task Drain, IReadbackRenderEngine Engine)? DeferredRelease;
+        public M8GpuSection? Gpu;
+        public M8ValidationCounts? ValidationAfter;
+        public EngineCounters? CountersAfter;
+        public string? EngineFault;
+        public string? RunnerFault;
+        public string? DisposeFault;
+        public bool TimedOut;
+        public M8ReferenceColor? ReferenceColor;
+        public M8SampleColor? ReferenceColorFields;
+        public string? ReferenceChain;
+
+
+        public IEnumerable<PassState> Passes()
+        {
+            yield return Compact;
+            if (Padded is not null) yield return Padded;
+        }
+    }
+
+    // 一遍（紧凑行距或带填充行距）的过程状态。
+    private sealed class PassState
+    {
+        public bool Padded;
+        public int RowBytes;
+        public int CompactRowBytes;
+        public bool Opened;
+        public string? OpenFault;
+        public long OpenElapsed;
+        public long RenderElapsed;
+        public long SessionId;
+        public VideoPlaybackSession? Session;
+        public MediaVideoReader? Reader;
+        public PlaybackStatistics Statistics;
+        public bool StatisticsTaken;
+        public string EndState = NotRunState;
+        public string? PlaybackFault;
+        public string? Failure;
+        public long FramesSubmitted;
+        public long FramesReadBack;
+        public long RenderRefusals;
+        public long SourceRejections;
+        public long UnexpectedCopies;
+        public long StaleCopies;
+        public long EngineDelivered;
+        public long FirstIndex = -1;
+        public long NextExpectedIndex;
+        public long IndexBreaks;
+        public long? OriginClockTicks;
+        public long LastSubmittedMediaTicks;
+        public long HotPathMeasuredFrames;
+        public long HotPathMaxAllocatedBytes;
+        public long HotPathTotalAllocatedBytes;
+        public long HotPathNonZeroFrames;
+        public long CopyAllocatedBytesTotal;
+        public double? FirstLatencyMs;
+        public double? LastLatencyMs;
+        public bool QuiesceTimedOut;
+        public int OutstandingReferences = -1;
+        public int OutstandingFrames = -1;
+        public int ReaderDisposeCount;
+        public string? ReaderCleanupFault;
+        public long MeasuredFrames;
+        public (int Left, int Top, int Width, int Height)? FirstBox;
+        public long BoxMissing;
+        public long LayoutWithin;
+        public int MaxEdgeDeviation;
+        public long? FirstLayoutMismatch;
+        public long? FirstBarsFrame;
+        public string? FirstBarsPixel;
+        public long? FirstAlphaFrame;
+        public string? FirstAlphaPixel;
+        public M8SampleResult? PreviousMarker;
+        public Dictionary<string, Tally> Tallies { get; } = new(StringComparer.Ordinal);
+
+        public List<byte[]> Retained { get; } = new();
+        public long FramesCompared;
+        public long FramesComparedByteWise;
+        public long PixelMismatches;
+        public long? FirstMismatchFrame;
+        public long PaddingChecked;
+        public long ChangedPaddingBytes;
+        public string? FirstPaddingChange;
+    }
+
+    // 逐帧检查项按名称的汇总。
+    private sealed class Tally
+    {
+        public long Passed;
+        public long Failed;
+        public long NotRun;
+        public string? FirstDetail;
+
+        /// <summary>
+        ///     <para>累计检查结果并保留首条未通过的明细。</para>
+        ///     <para>Counts check results and keeps the first non-passing detail.</para>
+        /// </summary>
+        public void Add(M8Check check)
+        {
+            if (check.Status == M8CheckStatus.Pass)
+            {
+                Passed++;
+                return;
+            }
+
+            if (check.Status == M8CheckStatus.Fail) Failed++;
+            else NotRun++;
+            FirstDetail ??= check.Detail;
+        }
+    }
+
+    private readonly record struct EngineCounters(long? Submitted, long? Uploads, long? ReadbackCommands, long FramesDelivered, long Bytes, double? LatencyMs, bool DeviceUnusable);
+
+    // 一遍的逐帧上下文：引擎、会话、可控时钟、回调状态与宿主缓冲。
+    private sealed class PassContext
+    {
+        public PassContext(M8ReadbackRequest request, IReadbackRenderEngine engine, M8Watchdog watchdog, TimeSpan copyWaitLimit, RunState state, PassState pass,
+                           byte[] buffer, int rowBytes, nint destination)
+        {
+            Request = request;
+            Engine = engine;
+            Watchdog = watchdog;
+            CopyWaitLimit = copyWaitLimit;
+            State = state;
+            Pass = pass;
+            Buffer = buffer;
+            RowBytes = rowBytes;
+            Destination = destination;
+            Reader = new MediaVideoReader();
+            Capture = new FrameCapture(engine as VulkanRenderEngine);
+        }
+
+        public M8ReadbackRequest Request { get; }
+        public IReadbackRenderEngine Engine { get; }
+        public M8Watchdog Watchdog { get; }
+        public TimeSpan CopyWaitLimit { get; }
+        public RunState State { get; }
+        public PassState Pass { get; }
+        public byte[] Buffer { get; }
+        public int RowBytes { get; }
+        public nint Destination { get; }
+        public MediaVideoReader Reader { get; }
+        public FrameCapture Capture { get; }
+        public ControlledClock Clock { get; } = new();
+        public VideoPlaybackSession? Session { get; set; }
+        public long? OriginRawPts { get; set; }
+        public MediaColorInfo? PreviousColor { get; set; }
+        public MediaHdrMetadata? PreviousHdr { get; set; }
+    }
+
+    // 由运行器手动推进的单调时钟：媒体时间与真实耗时无关，帧一到就「到期」。
+    private sealed class ControlledClock : IPlaybackClock
+    {
+        private long _now;
+
+        public long Now => _now;
+
+        public void AdvanceTo(long ticks)
+        {
+            if (ticks > _now) _now = ticks;
+        }
+    }
+
+    // beforeSubmit 回调的状态：回调在稳态分配测量区间内同步执行，必须零堆分配，只把值复制进字段，哈希写入预分配的缓冲。
+    private sealed class FrameCapture : IDisposable
+    {
+        private readonly M8PixelHasher _hasher = new();
+        private readonly VulkanRenderEngine? _vulkan;
+
+        internal FrameCapture(VulkanRenderEngine? vulkan) => _vulkan = vulkan;
+
+        public byte[] Digest { get; } = new byte[M8PixelHasher.DigestBytes];
+
+
+        public bool Hashed { get; private set; }
+
+        public int SarRejected { get; private set; }
+
+        /// <summary>
+        ///     <para>源帧像素宽高比分子。</para>
+        ///     <para>Source sample aspect ratio numerator.</para>
+        /// </summary>
+        public int SarNumerator { get; private set; }
+
+        /// <summary>
+        ///     <para>源帧像素宽高比分母。</para>
+        ///     <para>Source sample aspect ratio denominator.</para>
+        /// </summary>
+        public int SarDenominator { get; private set; }
+
+        public long RawPts { get; private set; } = long.MinValue;
+
+        public int TimeBaseNumerator { get; private set; }
+
+        public int TimeBaseDenominator { get; private set; }
+
+        public long Duration { get; private set; }
+
+        public int Width { get; private set; }
+
+        public int Height { get; private set; }
+
+        public long TotalBytes { get; private set; }
+
+        public MediaPixelFormat PixelFormat { get; private set; }
+
+        public MediaHdrMetadata Hdr { get; private set; }
+
+        public MediaColorInfo Color { get; private set; }
+
+        public string? Diagnostic { get; private set; }
+
+        public void BeforeSubmit(DecodedVideoFrame frame)
+        {
+            RawPts = frame.RawPts;
+            TimeBaseNumerator = frame.TimeBaseNumerator;
+            TimeBaseDenominator = frame.TimeBaseDenominator;
+            Duration = frame.Duration;
+            Width = frame.Width;
+            Height = frame.Height;
+            SarNumerator = frame.SarNumerator;
+            SarDenominator = frame.SarDenominator;
+            TotalBytes = frame.TotalBytes;
+            PixelFormat = frame.PixelFormat;
+            Hdr = frame.Hdr;
+            Color = frame.Color;
+            Diagnostic = frame.Diagnostic;
+
+            // 样本宽高比在 SubmitFrame 之前交给引擎；解码层以 (0,0) 表示未指定，原样传入。
+            if (_vulkan is not null)
+            {
+                try
+                {
+                    _vulkan.SetSampleAspectRatio(frame.SarNumerator, frame.SarDenominator, frame.Color.ChromaLocation);
+                }
+                catch (Exception exception) when (exception is ArgumentException or OverflowException)
+                {
+                    SarRejected++;
+                }
+            }
+
+            try
+            {
+                // 有效像素哈希与 decode 报告同一算法；可复用哈希器只在首次创建时分配，不进入稳态测量。
+                _hasher.ComputeDigest(frame, Digest);
+                Hashed = true;
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                Hashed = false;
+            }
+        }
+
+        public void Dispose() => _hasher.Dispose();
+    }
+}

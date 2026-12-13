@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("Banned.Video.Avalonia")]
 [assembly: InternalsVisibleTo("Banned.Video.Tests")]
 [assembly: InternalsVisibleTo("Banned.Video.Vulkan")]
+[assembly: InternalsVisibleTo("Banned.Video.Sandbox")]
 
 namespace Banned.Video.Core.Services;
 

@@ -121,7 +121,7 @@ internal static class M8DecodeRunner
         {
             using (watchdog) return decode(path, watchdog);
         });
-        if (worker.Wait(timeout + TimeSpan.FromSeconds(5))) return worker.Result;
+        if (worker.Wait(timeout + M8ReadbackRunner.GraceAfterTimeout)) return worker.Result;
 
         var report = new M8Report
         {
