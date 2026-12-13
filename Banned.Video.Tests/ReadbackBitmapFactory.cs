@@ -3,15 +3,22 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Media.TextFormatting;
 using Avalonia.Platform;
+using System.Runtime.InteropServices;
 
 namespace Banned.Video.Tests;
 
 /// <summary>
-///     <para>为无窗口控件测试提供可追踪释放次数的位图。模拟引擎只检查行距，不访问像素地址。</para>
-///     <para>Supplies tracked bitmaps for windowless control tests. The simulated engine checks the stride without accessing pixel addresses.</para>
+///     <para>为无窗口控件测试提供可追踪释放次数及可选像素存储的位图。</para>
+///     <para>Supplies tracked bitmaps with optional pixel storage for windowless control tests.</para>
 /// </summary>
 internal sealed class ReadbackBitmapFactory : IPlatformRenderInterface
 {
+    /// <summary>
+    ///     <para>为需要检查复制结果的测试分配固定像素存储。</para>
+    ///     <para>Allocates pinned pixel storage for tests that inspect copy results.</para>
+    /// </summary>
+    internal bool StorePixels { get; init; }
+
     /// <summary>
     ///     <para>按创建顺序保存各目标的位图。</para>
     ///     <para>Tracks each target's bitmap in creation order.</para>
@@ -24,7 +31,7 @@ internal sealed class ReadbackBitmapFactory : IPlatformRenderInterface
     /// <inheritdoc />
     public IWriteableBitmapImpl CreateWriteableBitmap(PixelSize size, Vector dpi, PixelFormat format, AlphaFormat alphaFormat)
     {
-        var bitmap = new TrackedBitmap(size, dpi, format, alphaFormat);
+        var bitmap = new TrackedBitmap(size, dpi, format, alphaFormat, StorePixels);
         Bitmaps.Add(bitmap);
         return bitmap;
     }
@@ -33,8 +40,11 @@ internal sealed class ReadbackBitmapFactory : IPlatformRenderInterface
     ///     <para>模拟锁定带行尾填充的回读位图。</para>
     ///     <para>Simulates locking a readback bitmap with padded rows.</para>
     /// </summary>
-    internal sealed class TrackedBitmap(PixelSize size, Vector dpi, PixelFormat format, AlphaFormat alphaFormat) : IWriteableBitmapImpl
+    internal sealed class TrackedBitmap(
+        PixelSize size, Vector dpi, PixelFormat format, AlphaFormat alphaFormat, bool storePixels) : IWriteableBitmapImpl
     {
+        private readonly byte[]? _pixels = storePixels ? GC.AllocateArray<byte>((size.Width * 4 + 16) * size.Height, pinned: true) : null;
+
         /// <summary>
         ///     <para>平台位图的释放次数。</para>
         ///     <para>Number of times the platform bitmap was disposed.</para>
@@ -59,7 +69,8 @@ internal sealed class ReadbackBitmapFactory : IPlatformRenderInterface
         public ILockedFramebuffer Lock()
         {
             ObjectDisposedException.ThrowIf(DisposeCalls != 0, this);
-            return new LockedFramebuffer(0, size, size.Width * 4 + 16, dpi, format, alphaFormat, null);
+            nint address = _pixels is null ? 0 : Marshal.UnsafeAddrOfPinnedArrayElement(_pixels, 0);
+            return new LockedFramebuffer(address, size, size.Width * 4 + 16, dpi, format, alphaFormat, null);
         }
     }
 

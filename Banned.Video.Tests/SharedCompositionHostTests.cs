@@ -10,6 +10,7 @@ using Banned.Video.Core.Services;
 using Banned.Video.Vulkan.Services;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
@@ -131,24 +132,45 @@ public sealed class SharedCompositionHostTests
     ///     <para>直出只跳过引擎明确拒绝的源帧，其他渲染异常仍停止调度。</para>
     ///     <para>Direct rendering skips only explicit source frame rejections. Other rendering failures still stop scheduling.</para>
     /// </summary>
-    [TestCase(true)]
-    [TestCase(false)]
+    [TestCase(true, false)]
+    [TestCase(false, false)]
+    [TestCase(true, true)]
+    [TestCase(false, true)]
     [Platform("Win")]
-    public void DirectTick_OnlyFrameRejectionKeepsScheduling(bool rejected)
+    public void DirectTick_OnlyFrameRejectionKeepsScheduling(bool rejected, bool useFrameTick)
     {
         var cause = new NotSupportedException("Unsupported frame or target");
         var engine = new MeasuredDirectEngine { Failure = rejected ? new FrameRejectedException(cause) : cause };
-        var view = new VideoView { Engine = engine, PresentationMode = VideoPresentationMode.DirectSwapchain };
+        var tick = useFrameTick ? new RecoveringTickRecorder() : null;
+        var view = new VideoView { Engine = engine, PresentationMode = VideoPresentationMode.DirectSwapchain, FrameTick = tick };
         SetHostHandle((DirectSwapchainHost)view.Children.Single(), 1);
         DirectTick(view, engine, 640, 360);
         Assert.That(engine.RenderCalls, Is.EqualTo(1));
+        Assert.That(view.PendingFrame, Is.Null);
+        Assert.That(engine.PresentedFrameCount, Is.Zero);
         Assert.That(ScheduleFailed(view), Is.EqualTo(!rejected));
+        if (tick is not null)
+            Assert.That(tick.Events, Is.EqualTo(new[]
+            {
+                (rejected ? "reject" : "fail", new VideoFrameStamp(7, 1), VideoPresentationPath.None)
+            }));
+
         if (rejected)
         {
             engine.Failure = null;
             DirectTick(view, engine, 640, 360);
             Assert.That(engine.RenderCalls, Is.EqualTo(2));
             Assert.That(view.LastPresentationError, Is.Null);
+            Assert.That(engine.PresentedFrameCount, Is.EqualTo(1));
+            if (tick is not null)
+            {
+                var next = new VideoFrameStamp(7, 2);
+                const VideoPresentationPath path = VideoPresentationPath.DirectSwapchain;
+                Assert.That(tick.Events, Is.EqualTo(new[]
+                {
+                    ("reject", new VideoFrameStamp(7, 1), VideoPresentationPath.None), ("submit", next, path), ("deliver", next, path)
+                }));
+            }
         }
         else Assert.That(view.LastPresentationError, Does.Contain(cause.Message));
 
@@ -233,6 +255,487 @@ public sealed class SharedCompositionHostTests
         Assert.That(view.SteadyStateFrames, Is.EqualTo(80));
         Assert.That(view.MaxAllocatedBytesSteadyState, Is.Zero);
         CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>共享缩放等待暂忙帧提交并被消费，再分离旧目标。</para>
+    ///     <para>Shared resize waits for a busy frame to submit and drain before detaching.</para>
+    /// </summary>
+    [Test]
+    public void SharedResize_WaitsForBusyFrameAndConsumption()
+    {
+        var tick = new TickRecorder();
+        var engine = new FencedEngine { NextToken = new SharedTextureFrameToken(42, 0), BusySlot = 0 };
+        var view = new VideoView { Engine = engine, FrameTick = tick };
+        var update = new TaskCompletionSource();
+        var import = new TaskCompletionSource();
+        BeginImport(GetSharedHost(view), engine, InitialRequest, import.Task, update.Task);
+        import.SetResult();
+        SharedTick(view, engine, 640, 360);
+        SharedTick(view, engine, 800, 450);
+        SharedTick(view, engine, 800, 450);
+        Assert.That(tick.Events, Is.Empty);
+        engine.BusySlot = null;
+        SharedTick(view, engine, 800, 450);
+        SharedTick(view, engine, 800, 450);
+        Assert.That(tick.Events, Has.Count.EqualTo(1));
+        Assert.That(GetSharedHost(view).IsAttached, Is.True);
+        update.SetResult();
+        SharedTick(view, engine, 800, 450);
+        Assert.That(GetSharedHost(view).IsAttached, Is.False);
+        Assert.That(tick.Requests, Is.EqualTo(1));
+        var stamp = new VideoFrameStamp(7, 1);
+        const VideoPresentationPath path = VideoPresentationPath.GpuShared;
+        Assert.That(tick.Events, Is.EqualTo(new[] { ("submit", stamp, path), ("deliver", stamp, path) }));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>重挂优先使用新帧，仅为原会话重绘一次，重绘只归还令牌。</para>
+    ///     <para>Resize prefers new input and redraws only once for the same session, returning just the token.</para>
+    /// </summary>
+    [TestCase(false, false, false)]
+    [TestCase(false, false, true)]
+    [TestCase(false, true, false)]
+    [TestCase(true, false, false)]
+    public void SharedResize_RedrawsOnlyRetainedFrame(bool replaceTick, bool due, bool busy)
+    {
+        var tick = new TickRecorder();
+        var engine = new FencedEngine { NextToken = new SharedTextureFrameToken(42, 0) };
+        var view = new VideoView { Engine = engine, FrameTick = tick };
+        SharedCompositionHost host = GetSharedHost(view);
+        var import = new TaskCompletionSource();
+        BeginImport(host, engine, InitialRequest, import.Task, Task.CompletedTask);
+        import.SetResult();
+        SharedTick(view, engine, 640, 360);
+        tick.Due = false;
+        SharedTick(view, engine, 800, 450);
+        SharedTick(view, engine, 800, 450);
+        Assert.That(host.IsAttached, Is.False);
+        CompleteDrain(host.Detach());
+        Assert.That(tick.Events, Has.Count.EqualTo(2));
+
+        var replacement = new TickRecorder { Due = false };
+        if (replaceTick) view.FrameTick = replacement;
+        tick.Due = due;
+        var token = new SharedTextureFrameToken(43, 0);
+        engine.NextToken = token;
+        if (busy) engine.BusySlot = 0;
+        import = new TaskCompletionSource();
+        var resized = InitialRequest with { PixelWidth = 800, PixelHeight = 450 };
+        BeginImport(host, engine, resized, import.Task, Task.CompletedTask);
+        import.SetResult();
+        SharedTick(view, engine, 800, 450);
+        tick.Due = false;
+        engine.BusySlot = null;
+        for (int i = 0; i < 10; i++) SharedTick(view, engine, 800, 450);
+
+        Assert.That(host.IsAttached, Is.True);
+        Assert.That(engine.RenderAttempts, Is.EqualTo(replaceTick ? 1 : busy ? 3 : 2));
+        Assert.That(engine.Returns, Has.Count.EqualTo(replaceTick ? 1 : 2));
+        if (!replaceTick) Assert.That(engine.Returns[1], Is.EqualTo((token, true)));
+        Assert.That(host.FramesDelivered, Is.EqualTo(due ? 2 : 1));
+        Assert.That(tick.Events, Has.Count.EqualTo(due ? 4 : 2));
+        Assert.That(replacement.Events, Is.Empty);
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>拒绝新帧后，尺寸重建仍能重绘上一帧，且只归还共享令牌。</para>
+    ///     <para>After rejecting new input, resize can still redraw the last frame and only return its shared token.</para>
+    /// </summary>
+    [Test]
+    public void SharedResize_RedrawsDeliveredFrameAfterRejectingNextInput()
+    {
+        var tick = new RecoveringTickRecorder();
+        var engine = new FencedEngine { NextToken = new SharedTextureFrameToken(42, 0) };
+        var view = new VideoView { Engine = engine, FrameTick = tick };
+        SharedCompositionHost host = GetSharedHost(view);
+        var import = new TaskCompletionSource();
+        BeginImport(host, engine, InitialRequest, import.Task, Task.CompletedTask);
+        import.SetResult();
+        SharedTick(view, engine, 640, 360);
+
+        engine.FrameRejected = true;
+        SharedTick(view, engine, 640, 360);
+        engine.FrameRejected = false;
+        tick.Due = false;
+        SharedTick(view, engine, 800, 450);
+        SharedTick(view, engine, 800, 450);
+        Assert.That(host.IsAttached, Is.False);
+        CompleteDrain(host.Detach());
+
+        var token = new SharedTextureFrameToken(43, 0);
+        engine.NextToken = token;
+        var resized = InitialRequest with { PixelWidth = 800, PixelHeight = 450 };
+        import = new TaskCompletionSource();
+        BeginImport(host, engine, resized, import.Task, Task.CompletedTask);
+        import.SetResult();
+        for (int i = 0; i < 3; i++) SharedTick(view, engine, 800, 450);
+
+        const VideoPresentationPath path = VideoPresentationPath.GpuShared;
+        var delivered = new VideoFrameStamp(7, 1);
+        Assert.That(tick.Events, Is.EqualTo(new[]
+        {
+            ("submit", delivered, path), ("deliver", delivered, path),
+            ("reject", new VideoFrameStamp(7, 2), VideoPresentationPath.None)
+        }));
+        Assert.That(view.PendingFrame, Is.Null);
+        Assert.That(host.FramesDelivered, Is.EqualTo(1));
+        Assert.That(engine.RenderAttempts, Is.EqualTo(3));
+        Assert.That(engine.Returns, Has.Count.EqualTo(2));
+        Assert.That(engine.Returns[1], Is.EqualTo((token, true)));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>连续拖动时两条合成路径都在旧目标持续取帧。</para>
+    ///     <para>Both composition paths keep consuming input on the old target during continuous resize.</para>
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ContinuousResize_KeepsPlayingUntilStable(bool readback)
+    {
+        using var scope = AvaloniaLocator.EnterScope();
+        AvaloniaLocator.CurrentMutable.Bind<IPlatformRenderInterface>().ToConstant(new ReadbackBitmapFactory());
+        var tick = new TickRecorder();
+        var engine = new SlowReadbackEngine { NextToken = new SharedTextureFrameToken(42, 0) };
+        var view = new VideoView { Engine = engine, FrameTick = tick, ForceCompatibility = readback };
+        if (!readback)
+        {
+            var import = new TaskCompletionSource();
+            BeginImport(GetSharedHost(view), engine, InitialRequest, import.Task, Task.CompletedTask);
+            import.SetResult();
+        }
+
+        for (int width = 640; width <= 655; width++) SharedTick(view, engine, width, 360);
+        Assert.That(view.PresentationDiagnostics.PixelWidth, Is.EqualTo(640));
+        Assert.That(view.PresentationDiagnostics.FramesDelivered, Is.EqualTo(readback ? 3 : 16));
+        Assert.That(tick.Requests, Is.EqualTo(readback ? 4 : 16));
+        for (int i = 0; i < 5 && view.IsCompositionAttached; i++) SharedTick(view, engine, 655, 360);
+        Assert.That(view.IsCompositionAttached, Is.False);
+        Assert.That(tick.Events, Has.Count.EqualTo(readback ? 8 : 32));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>异步导入回滚后回读重试重绘，换会话时不得发布旧画面。</para>
+    ///     <para>Retries a redraw after asynchronous import rollback without publishing across sessions.</para>
+    /// </summary>
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public void SharedResize_ReadbackAfterRollback(bool due, bool replaceDuringCopy)
+    {
+        using var scope = AvaloniaLocator.EnterScope();
+        AvaloniaLocator.CurrentMutable.Bind<IPlatformRenderInterface>().ToConstant(new ReadbackBitmapFactory());
+        var tick = new TickRecorder();
+        var engine = new SlowReadbackEngine { NextToken = new SharedTextureFrameToken(42, 0) };
+        var view = new VideoView { Engine = engine, FrameTick = tick };
+        var host = GetSharedHost(view);
+        CachedInterop(host) = new ControlledInterop();
+        var import = new TaskCompletionSource();
+        BeginImport(host, engine, InitialRequest, import.Task, Task.CompletedTask);
+        import.SetResult();
+        SharedTick(view, engine, 640, 360);
+        tick.Due = false;
+        SharedTick(view, engine, 800, 450);
+        SharedTick(view, engine, 800, 450);
+        CompleteDrain(host.DrainAsync());
+
+        var failed = new TaskCompletionSource();
+        var image = new ControlledImage { ImportCompleted = failed.Task };
+        var resized = InitialRequest with { PixelWidth = 800, PixelHeight = 450 };
+        var ready = new ControlledImage();
+        ready.CompleteRelease();
+        Assert.That(host.TryAttachTarget(engine, resized, slot => slot.SlotIndex == 0 ? image : ready), Is.False);
+        failed.SetException(new NotSupportedException("Import unsupported"));
+        SharedTick(view, engine, 800, 450);
+        Assert.That(host.DrainAsync().IsCompleted, Is.False);
+        Assert.That(view.IsCompositionAttached, Is.False);
+        image.CompleteRelease();
+        CompleteDrain(host.DrainAsync());
+
+        engine.Busy = true;
+        SharedTick(view, engine, 800, 450);
+        Assert.That(view.PresentationDiagnostics.Path, Is.EqualTo(VideoPresentationPath.CpuReadback));
+        Assert.That(tick.Events, Has.Count.EqualTo(2));
+        engine.Busy = false;
+        tick.Due = due;
+        SharedTick(view, engine, 800, 450);
+        Assert.That(tick.Events, Has.Count.EqualTo(due ? 3 : 2));
+        tick.Due = false;
+        if (replaceDuringCopy) view.FrameTick = new TickRecorder { Due = false };
+        for (int i = 0; i < 12; i++) SharedTick(view, engine, 800, 450);
+
+        Assert.That(engine.DeliveredBytes, Is.EqualTo(800 * 450 * 4));
+        Assert.That(view.PresentationDiagnostics.ReadbackBytes, Is.EqualTo(replaceDuringCopy ? 0 : engine.DeliveredBytes));
+        Assert.That(view.PresentationDiagnostics.FramesDelivered, Is.EqualTo(due ? 2 : 1));
+        Assert.That(tick.Events, Has.Count.EqualTo(due ? 4 : 2));
+        Assert.That(view.Children.Count, Is.EqualTo(replaceDuringCopy ? 0 : 1));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>回读拒帧后重试暂忙的新帧，缩放和恢复只重绘同一会话的画面。</para>
+    ///     <para>Retries busy input after rejection and redraws only within the same session on resize and recovery.</para>
+    /// </summary>
+    [Test]
+    public void ReadbackResize_RetriesOnlyBusyInput()
+    {
+        using var scope = AvaloniaLocator.EnterScope();
+        AvaloniaLocator.CurrentMutable.Bind<IPlatformRenderInterface>().ToConstant(new ReadbackBitmapFactory());
+        var tick = new RecoveringTickRecorder();
+        var engine = new SlowReadbackEngine { RejectInput = true };
+        var view = new VideoView { Engine = engine, ForceCompatibility = true, FrameTick = tick };
+        SharedTick(view, engine, 640, 360);
+        Assert.That(view.PendingFrame, Is.Null);
+        engine.RejectInput = false;
+        engine.Busy = true;
+        SharedTick(view, engine, 640, 360);
+        SharedTick(view, engine, 800, 450);
+        SharedTick(view, engine, 800, 450);
+        Assert.That(engine.ReadbackDetachCalls, Is.Zero);
+        engine.Busy = false;
+        for (int i = 0; i < 5; i++) SharedTick(view, engine, 800, 450);
+        Assert.That(engine.ReadbackDetachCalls, Is.Zero);
+        SharedTick(view, engine, 800, 450);
+        Assert.That(engine.ReadbackDetachCalls, Is.EqualTo(1));
+        Assert.That(tick.Requests, Is.EqualTo(2));
+        tick.Due = false;
+        for (int i = 0; i < 12; i++) SharedTick(view, engine, 800, 360);
+        Assert.That(engine.LastDeliveredSize, Is.EqualTo(new PixelSize(800, 360)));
+        view.SimulateContextLoss();
+        for (int i = 0; i < 72; i++) SharedTick(view, engine, 800, 360);
+        view.FrameTick = new TickRecorder { Due = false };
+        for (int i = 0; i < 12; i++) SharedTick(view, engine, 640, 360);
+        Assert.That(engine.DeliveredBytes, Is.EqualTo((640 + 2 * 800) * 360 * 4));
+        Assert.That(view.PresentationDiagnostics.FramesDelivered, Is.EqualTo(1));
+
+        var stamp = new VideoFrameStamp(7, 2);
+        const VideoPresentationPath path = VideoPresentationPath.CpuReadback;
+        Assert.That(tick.Events, Is.EqualTo(new[]
+        {
+            ("reject", new VideoFrameStamp(7, 1), VideoPresentationPath.None), ("submit", stamp, path), ("deliver", stamp, path)
+        }));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>记录单帧通知的顺序及标识。</para>
+    ///     <para>Records the order and identity of frame notifications.</para>
+    /// </summary>
+    private class TickRecorder : IVideoFrameTick
+    {
+        internal readonly List<(string Event, VideoFrameStamp Stamp, VideoPresentationPath Path)> Events = [];
+        internal int Requests;
+        internal bool Due = true;
+
+        /// <inheritdoc />
+        public void OnTickSkipped(VideoTickSkipReason reason) { }
+
+        /// <inheritdoc />
+        public bool BeforeRender(out VideoFrameStamp stamp)
+        {
+            stamp = new VideoFrameStamp(7, ++Requests);
+            return Due;
+        }
+
+        /// <inheritdoc />
+        public void OnSubmitted(VideoFrameStamp stamp, VideoPresentationPath path) => Events.Add(("submit", stamp, path));
+
+        /// <inheritdoc />
+        public void OnDelivered(VideoFrameStamp stamp, VideoPresentationPath path) => Events.Add(("deliver", stamp, path));
+
+        /// <inheritdoc />
+        public void OnFailed(VideoFrameStamp stamp, string reason) => Events.Add(("fail", stamp, VideoPresentationPath.None));
+    }
+
+    /// <summary>
+    ///     <para>显式记录可恢复的源帧拒绝。</para>
+    ///     <para>Explicitly records recoverable source frame rejections.</para>
+    /// </summary>
+    private sealed class RecoveringTickRecorder : TickRecorder, IVideoFrameTick
+    {
+        /// <inheritdoc />
+        void IVideoFrameTick.OnRejected(VideoFrameStamp stamp, string reason) => Events.Add(("reject", stamp, VideoPresentationPath.None));
+    }
+
+    /// <summary>
+    ///     <para>未实现拒帧回调的节拍仍收到原失败通知。</para>
+    ///     <para>Ticks that omit the rejection callback still receive the original failure notification.</para>
+    /// </summary>
+    [Test]
+    public void FrameTick_DefaultRejectionDispatchesToFailure()
+    {
+        var tick = new TickRecorder();
+        var stamp = new VideoFrameStamp(7, 1);
+        ((IVideoFrameTick)tick).OnRejected(stamp, "Source rejected.");
+        Assert.That(tick.Events, Is.EqualTo(new[] { ("fail", stamp, VideoPresentationPath.None) }));
+    }
+
+    /// <summary>
+    ///     <para>直出须等呈现计数增加，空拍不重复渲染。</para>
+    ///     <para>Direct delivery requires a count increase and idle ticks do not redraw.</para>
+    /// </summary>
+    [Test]
+    public void DirectTick_ConfirmsOnlyAnActualPresentation()
+    {
+        var tick = new TickRecorder();
+        var engine = new MeasuredDirectEngine { WaitingForInput = true };
+        var view = new VideoView { Engine = engine, PresentationMode = VideoPresentationMode.DirectSwapchain, FrameTick = tick };
+        SetHostHandle((DirectSwapchainHost)view.Children.Single(), 1);
+        DirectTick(view, engine, 640, 360);
+        Assert.That(tick.Events, Is.Empty);
+        engine.WaitingForInput = false;
+        DirectTick(view, engine, 640, 360);
+        Assert.That(tick.Requests, Is.EqualTo(1));
+        tick.Due = false;
+        DirectTick(view, engine, 640, 360);
+        Assert.That(engine.PresentedFrameCount, Is.EqualTo(1));
+        var stamp = new VideoFrameStamp(7, 1);
+        const VideoPresentationPath path = VideoPresentationPath.DirectSwapchain;
+        Assert.That(tick.Events, Is.EqualTo(new[] { ("submit", stamp, path), ("deliver", stamp, path) }));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>导入完成后才取帧，忙时保留帧，消费完成后再确认并处理同槽拒帧。</para>
+    ///     <para>Waits for import, retries busy frames and confirms consumption before handling rejection on the same slot.</para>
+    /// </summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    public void SharedTick_TracksConsumptionAcrossRetries(bool synchronous)
+    {
+        var tick = new RecoveringTickRecorder();
+        var engine = new FencedEngine { NextToken = new SharedTextureFrameToken(42, 0), BusySlot = 0 };
+        var view = new VideoView { Engine = engine, FrameTick = tick };
+        var import = new TaskCompletionSource();
+        var update = new TaskCompletionSource();
+        BeginImport(GetSharedHost(view), engine, InitialRequest, import.Task, update.Task);
+        SharedTick(view, engine, 640, 360);
+        Assert.That(tick.Requests, Is.Zero);
+        import.SetResult();
+        SharedTick(view, engine, 640, 360);
+        Assert.That(tick.Events, Is.Empty);
+        engine.BusySlot = null;
+        if (synchronous) update.SetResult();
+        SharedTick(view, engine, 640, 360);
+        if (!synchronous)
+        {
+            SharedTick(view, engine, 640, 360);
+            Assert.That(tick.Events, Has.Count.EqualTo(1));
+            Assert.That(tick.Requests, Is.EqualTo(1));
+            update.SetResult();
+        }
+        engine.FrameRejected = true;
+        SharedTick(view, engine, 640, 360);
+        var stamp = new VideoFrameStamp(7, 1);
+        const VideoPresentationPath path = VideoPresentationPath.GpuShared;
+        Assert.That(tick.Events, Is.EqualTo(new[]
+        {
+            ("submit", stamp, path), ("deliver", stamp, path), ("reject", new VideoFrameStamp(7, 2), VideoPresentationPath.None)
+        }));
+        Assert.That(view.PendingFrame, Is.Null);
+        Assert.That(view.LastPresentationError, Is.Null);
+        engine.FrameRejected = false;
+        engine.NextToken = new SharedTextureFrameToken(43, 0);
+        SharedTick(view, engine, 640, 360);
+        Assert.That(tick.Events, Does.Contain(("submit", new VideoFrameStamp(7, 3), path)));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>旧消费完成不能确认新钩子在同一槽位提交的帧。</para>
+    ///     <para>A late completion cannot confirm the replacement hook's frame on the same slot.</para>
+    /// </summary>
+    [Test]
+    public void SharedTick_LateReturnDoesNotConfirmReplacement()
+    {
+        var old = new TickRecorder();
+        var current = new TickRecorder();
+        var engine = new FencedEngine { NextToken = new SharedTextureFrameToken(42, 0) };
+        var view = new VideoView { Engine = engine, FrameTick = old };
+        var import = new TaskCompletionSource();
+        var update = new TaskCompletionSource();
+        BeginImport(GetSharedHost(view), engine, InitialRequest, import.Task, update.Task);
+        import.SetResult();
+        SharedTick(view, engine, 640, 360);
+        view.FrameTick = current;
+        update.SetResult();
+        engine.NextToken = new SharedTextureFrameToken(43, 0);
+        SharedTick(view, engine, 640, 360);
+        var stamp = new VideoFrameStamp(7, 1);
+        const VideoPresentationPath path = VideoPresentationPath.GpuShared;
+        Assert.That(old.Events, Is.EqualTo(new[] { ("submit", stamp, path), ("fail", stamp, VideoPresentationPath.None) }));
+        Assert.That(current.Events, Is.EqualTo(new[] { ("submit", stamp, path), ("deliver", stamp, path) }));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>回读在复制完成后确认，等待时不取新帧。</para>
+    ///     <para>Readback confirms only after copying and requests no frame while waiting.</para>
+    /// </summary>
+    [Test]
+    public void ReadbackTick_WaitsForPresenter()
+    {
+        using var scope = AvaloniaLocator.EnterScope();
+        AvaloniaLocator.CurrentMutable.Bind<IPlatformRenderInterface>().ToConstant(new ReadbackBitmapFactory());
+        var tick = new TickRecorder();
+        var engine = new SlowReadbackEngine();
+        var view = new VideoView { Engine = engine, ForceCompatibility = true, FrameTick = tick };
+        for (int i = 0; i < 5; i++) SharedTick(view, engine, 640, 360);
+        Assert.That(tick.Events, Has.Count.EqualTo(1));
+        Assert.That(tick.Requests, Is.EqualTo(1));
+        tick.Due = false;
+        SharedTick(view, engine, 640, 360);
+        var stamp = new VideoFrameStamp(7, 1);
+        const VideoPresentationPath path = VideoPresentationPath.CpuReadback;
+        Assert.That(tick.Events, Is.EqualTo(new[] { ("submit", stamp, path), ("deliver", stamp, path) }));
+        CompleteDrain(view.DetachEngineAsync());
+    }
+
+    /// <summary>
+    ///     <para>更换节拍时用独立位图排空旧帧，保留已经显示的位图。</para>
+    ///     <para>Drains a stale frame into a separate bitmap and retains the displayed bitmap when the tick changes.</para>
+    /// </summary>
+    [Test]
+    public void ReadbackTick_ReplacementDrainsIntoUnpublishedBitmap()
+    {
+        using var scope = AvaloniaLocator.EnterScope();
+        var factory = new ReadbackBitmapFactory { StorePixels = true };
+        AvaloniaLocator.CurrentMutable.Bind<IPlatformRenderInterface>().ToConstant(factory);
+        var tick = new TickRecorder();
+        var engine = new SlowReadbackEngine { WritePixelMarkers = true };
+        var view = new VideoView { Engine = engine, ForceCompatibility = true, FrameTick = tick };
+        for (int i = 0; i < 6; i++) SharedTick(view, engine, 640, 360);
+
+        var displayed = factory.Bitmaps.Single();
+        var presenter = view.Children.Single();
+        long displayedBytes = view.PresentationDiagnostics.ReadbackBytes;
+        Assert.That(displayedBytes, Is.Positive);
+        Assert.That(view.PendingFrame, Is.EqualTo(new VideoFrameStamp(7, 2)));
+        using (ILockedFramebuffer pixels = displayed.Lock())
+            Assert.That(Marshal.ReadInt32(pixels.Address), Is.EqualTo(1));
+
+        var replacement = new TickRecorder { Due = false };
+        view.FrameTick = replacement;
+        for (int i = 0; i < 5; i++) SharedTick(view, engine, 640, 360);
+
+        Assert.That(engine.DeliveredBytes, Is.EqualTo(2 * displayedBytes));
+        Assert.That(view.PresentationDiagnostics.ReadbackBytes, Is.EqualTo(displayedBytes));
+        Assert.That(view.PresentationDiagnostics.FramesDelivered, Is.EqualTo(1));
+        Assert.That(view.Children.Single(), Is.SameAs(presenter));
+        Assert.That(factory.Bitmaps, Has.Count.EqualTo(2));
+        Assert.That(displayed.DisposeCalls, Is.Zero);
+        Assert.That(replacement.Events, Is.Empty);
+        using (ILockedFramebuffer pixels = displayed.Lock())
+            Assert.That(Marshal.ReadInt32(pixels.Address), Is.EqualTo(1));
+        using (ILockedFramebuffer pixels = factory.Bitmaps[1].Lock())
+            Assert.That(Marshal.ReadInt32(pixels.Address), Is.EqualTo(2));
+
+        CompleteDrain(view.DetachEngineAsync());
+        Assert.That(factory.Bitmaps.Select(bitmap => bitmap.DisposeCalls), Is.All.EqualTo(1));
     }
 
     /// <summary>
@@ -1578,6 +2081,8 @@ public sealed class SharedCompositionHostTests
     /// </summary>
     private sealed class FencedEngine() : FakeEngine(() => true), ISharedFrameSubmission
     {
+        internal int RenderAttempts;
+
         /// <summary>
         ///     <para>尚未收到完成信号的上传槽位。</para>
         ///     <para>Upload slot whose completion signal is pending.</para>
@@ -1593,6 +2098,7 @@ public sealed class SharedCompositionHostTests
         /// <inheritdoc />
         SharedTextureFrameToken ISharedFrameSubmission.RenderSharedFrame(out SharedFrameSkipReason skipReason)
         {
+            RenderAttempts++;
             SharedTextureFrameToken token = ((ISharedTextureRenderEngine)this).RenderSharedFrame();
             bool busy = token.IsValid && BusySlot is int slot && (slot & 1) == (token.SlotIndex & 1);
             skipReason = FrameRejected ? SharedFrameSkipReason.FrameRejected :
@@ -1666,6 +2172,12 @@ public sealed class SharedCompositionHostTests
     {
         private PixelSize _size;
         private int _polls;
+        internal bool RejectInput;
+        internal bool Busy;
+        internal bool WritePixelMarkers;
+
+        /// <inheritdoc />
+        bool IReadbackRenderEngine.LastReadbackFrameRejected => RejectInput;
 
         /// <summary>
         ///     <para>设置下一次附着是否失败。</para>
@@ -1700,7 +2212,7 @@ public sealed class SharedCompositionHostTests
         /// <inheritdoc />
         bool IReadbackRenderEngine.RenderReadbackFrame()
         {
-            if (_polls != 0) return false;
+            if (RejectInput || Busy || _polls != 0) return false;
             _polls = 5;
             return true;
         }
@@ -1710,6 +2222,11 @@ public sealed class SharedCompositionHostTests
         {
             if (_polls == 0 || --_polls != 0) return false;
             Assert.That(rowBytes, Is.EqualTo(_size.Width * 4 + 16));
+            if (WritePixelMarkers)
+            {
+                Assert.That(destination, Is.Not.EqualTo(nint.Zero));
+                Marshal.WriteInt32(destination, DeliveredBytes == 0 ? 1 : 2);
+            }
             LastDeliveredSize = _size;
             DeliveredBytes += (long)_size.Width * _size.Height * 4;
             return true;
