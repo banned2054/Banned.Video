@@ -1,4 +1,5 @@
 using Avalonia;
+using Banned.Video.Sandbox.Services.M8;
 using Banned.Video.Sandbox.Utils;
 using System;
 
@@ -10,6 +11,12 @@ namespace Banned.Video.Sandbox;
 /// </summary>
 internal static class Program
 {
+    /// <summary>
+    ///     <para>已通过校验的窗口播放参数。</para>
+    ///     <para>Validated window playback arguments.</para>
+    /// </summary>
+    internal static M8RunArguments? WindowArguments { get; private set; }
+
     /// <summary>
     ///     <para>获取命令行指定的自动化验收报告输出路径；未启用自检模式时为 <see langword="null" />。</para>
     ///     <para>Gets the automated self-test report output path specified on the command line, or <see langword="null" /> when self-test mode is not enabled.</para>
@@ -53,20 +60,31 @@ internal static class Program
     internal static int SelfTestExitCode { get; set; }
 
     /// <summary>
-    ///     <para>以命令行参数启动桌面应用；支持可选的 <c>--selftest &lt;reportPath&gt;</c> 自动化验收模式及其 <c>--selftest-screen &lt;selector&gt;</c> 选屏参数，以及可选的 <c>--hook &lt;path&gt;</c> 外部 mpv 着色器，并返回进程退出码。</para>
-    ///     <para>Starts the desktop application with the given command-line arguments; supports an optional <c>--selftest &lt;reportPath&gt;</c> automated verification mode with its optional <c>--selftest-screen &lt;selector&gt;</c> display selector and an optional <c>--hook &lt;path&gt;</c> external mpv shader, and returns the process exit code.</para>
+    ///     <para>以命令行参数启动桌面应用；先处理 <c>--m8*</c> M8 验收请求（无窗口模式在 Avalonia 生命周期之前分流并直接返回），再支持可选的 <c>--selftest &lt;reportPath&gt;</c> 自动化验收模式及其 <c>--selftest-screen &lt;selector&gt;</c> 选屏参数，以及可选的 <c>--hook &lt;path&gt;</c> 外部 mpv 着色器，并返回进程退出码。</para>
+    ///     <para>Starts the desktop application with the given command-line arguments; it first handles an <c>--m8*</c> M8 verification request (windowless modes branch off before the Avalonia lifetime and return directly), then supports an optional <c>--selftest &lt;reportPath&gt;</c> automated verification mode with its optional <c>--selftest-screen &lt;selector&gt;</c> display selector and an optional <c>--hook &lt;path&gt;</c> external mpv shader, and returns the process exit code.</para>
     /// </summary>
     /// <param name="args">
-    ///     <para>命令行参数；非自检、非 hook 参数原样转交 Avalonia 生命周期。</para>
-    ///     <para>Command-line arguments; arguments that are neither self-test nor hook switches are forwarded to the Avalonia lifetime.</para>
+    ///     <para>命令行参数；M8 参数由专用校验处理，其余非自检、非 hook 参数原样转交 Avalonia 生命周期。</para>
+    ///     <para>Command-line arguments; M8 switches go through their dedicated validation and the other arguments that are neither self-test nor hook switches are forwarded to the Avalonia lifetime.</para>
     /// </param>
     /// <returns>
-    ///     <para>常规模式或自检通过返回 <c>0</c>。自检失败或仅合成自检请求外部 Hook 时返回 <c>1</c>。</para>
-    ///     <para>Returns <c>0</c> for interactive use or a passed test, and <c>1</c> for failed tests or external hooks requested in composition-only mode.</para>
+    ///     <para>常规模式或验收成功返回 <c>0</c>，运行或验收失败返回 <c>1</c>，M8 参数或环境不满足返回 <c>2</c>。</para>
+    ///     <para>Returns <c>0</c> for interactive use or success, <c>1</c> for run or verification failure and <c>2</c> for invalid M8 arguments or environment.</para>
     /// </returns>
     [STAThread]
     public static int Main(string[] args)
     {
+        if (M8Arguments.IsRequested(args))
+        {
+            return M8EntryPoint.Run(args, arguments =>
+            {
+                WindowArguments = arguments;
+                SelfTestExitCode = M8EntryPoint.RunFailedExitCode;
+                int exitCode = BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+                return exitCode == 0 ? SelfTestExitCode : exitCode;
+            });
+        }
+
         SelfTestReportPath     = ParseSelfTestReportPath(args);
         // 选屏参数只在自检模式下有意义，其余情况一律忽略。
         SelfTestScreenSelector = SelfTestReportPath is null ? null : ParseSelfTestScreenSelector(args);

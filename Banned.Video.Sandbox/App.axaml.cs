@@ -26,6 +26,18 @@ public sealed partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
+            if (Program.WindowArguments is { } arguments)
+            {
+                var playback = new M8Window(arguments);
+                if (playback.TryPrepare())
+                    desktop.MainWindow = playback;
+                else
+                    Dispatcher.UIThread.Post(() => desktop.Shutdown(Program.SelfTestExitCode));
+
+                base.OnFrameworkInitializationCompleted();
+                return;
+            }
+
             var window = new MainWindow(
                 Program.SelfTestReportPath,
                 Program.SelfTestScreenSelector,
