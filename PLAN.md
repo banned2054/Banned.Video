@@ -10,7 +10,7 @@
 
 **`Banned.Video`** 的目标是面向 .NET 开发者的跨平台嵌入式媒体播放引擎。应用只需引用对应 GUI 框架的一个 NuGet 包（首个为 `Banned.Video.Avalonia`），即可通过普通控件播放视频，在同一窗口叠加半透明控制栏、字幕和弹幕。项目原创代码采用 Apache-2.0，第三方依赖保留各自许可。
 
-**当前进度**　M1～M7 主线已完成。Windows 已验证渲染、普通控件合成与独立消费者。Android ARM64 已验证打包、回读合成和文件首帧，回读性能受限，详见[逐平台验收](Docs/Archive/M7-CrossPlatformComposition.md#m7-results)。下一阶段 M8 接入持续解复用与视频软解。M10 交付本地音视频播放与 Avalonia 单包接入，M17 按已验证的支持范围准备稳定版 NuGet。
+**当前进度**　M1～M8 主线已完成。[M8 验收归档](Docs/Archive/M8-VideoDecoding.md) 记录持续解复用与视频软解、Windows 后台与窗口回归，以及 Android ARM64 最终包检查和较早 APK 的真机验证。下一阶段 M9 接入音频解码与输出。M10 交付本地音视频播放与 Avalonia 单包接入，M17 按已验证的支持范围准备稳定版 NuGet。
 
 核心定位：
 
@@ -46,6 +46,20 @@
 - **主线完成**：阶段交付、通用回归及适用的 Windows 实机、Android 打包必验项通过后，可标记 `[x]`、归档并进入下一阶段。缺少外部环境的工作按平台转入 §5。已知缺陷保留失败记录，不能以缺设备为由跳过必验项。
 - **平台支持**：分开记录尚未实现、已实现待验、编译、打包、模拟器与实机结果。归档时注明具体能力、证据和复测条件。M17 的支持清单只列有相应验证证据的能力，不能从里程碑勾选推断五端均已可用。
 - **平台专项目标**：M18 Metal 仍优先于 M19 Direct3D。缺少 Apple 环境时保留 M18 未完成，允许推进互不依赖的 Windows 工作。各专用后端都须在对应平台实测后才能完成。
+
+<a id="acceptance-isolation"></a>
+
+### 1.2 播放验收与日常使用（M8 起）
+
+默认运行后台验收。真实设备与前台专项分开启动，运行前说明占用的屏幕、音频设备及预计时长。各组独立报告，阶段完成仍须满足 §1.1 和既有真窗口回归要求。
+
+| 验收组 | 边界与证据 |
+| --- | --- |
+| 后台 | 不抢焦点、不开可见窗口、不截桌面、不打开音频设备。用帧数据、可控时钟、离屏回读，以及 M9 起的 PCM 和模拟设备验证功能，允许用户切屏、截图和播放其他媒体。 |
+| 真实设备 | 单独验证实际呈现和设备时钟。M9 起 Windows 默认用 WASAPI 共享模式，不改系统音量、默认设备或其他应用会话。静音测试只验证实际经过的输出路径，不能证明声音正确。 |
+| 前台专项 | 最终窗口像素、实际听感、回环测量与设备切换单独安排。先告知影响，确认用户方便再运行。系统混音录音不作为本应用音频正确性的默认依据。 |
+
+性能与功能分开报告。仅在有证据表明取证受干扰时将对应项记为「受干扰，待复验」，保留原始结果并单独复验。未运行或受干扰的必验项均不能算通过。
 
 ---
 
@@ -246,7 +260,7 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
   - [x] M7.6 生命周期。验证异步排空、异常回滚与模拟上下文恢复。
   - [x] M7.7 原生依赖。验证 FFmpeg 文件首帧和错误诊断，完成音频与字幕选型。
   - [x] M7.8 独立消费。通过单一 Avalonia 入口包还原并验证 Windows 与 Android 产物。
-- [ ] **M8　解复用与视频软解**。读取本地媒体和轨道，按时间戳调度有界帧队列，将真实 8/10-bit 视频帧、色彩及 HDR 元数据接入现有渲染管线，验证变帧率、宽高比和播放结束。
+- [x] **[M8　解复用与视频软解](Docs/Archive/M8-VideoDecoding.md)**。读取本地媒体和轨道，只播放视频，不打开音频设备。按时间戳调度有界帧队列，将真实 8/10-bit 视频帧、色彩及 HDR 元数据接入现有渲染管线，验证变帧率、宽高比和播放结束。
 - [ ] **M9　音频与音画同步**。完成音频解码、重采样、设备输出、音量与静音，以音频时钟同步视频，覆盖无音轨、设备切换、系统中断及恢复。
 - [ ] **M10　播放控制与 Avalonia 单包接入**。统一异步打开、取消、播放、暂停、停止、定位、变速、循环和状态通知。独立应用只引用 `Banned.Video.Avalonia` 即可通过可绑定的 `VideoView` 播放本地音视频，按平台记录接入结果。
 
@@ -273,20 +287,26 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
 
 <a id="deferred"></a>
 
+<a id="deferred-items"></a>
+
 ## 5. 延后项清单（Explicitly Deferred）
 
 - 高级画质与播放：ICC 3D LUT、Lanczos / EWA、更多 mpv Hook 指令、插帧、音频滤镜、逐帧后退、缩略图与离屏输出。
 - OpenGL / GLES 自研后端仅在出现明确的设备或宿主兼容需求时评估，暂不排期。
 - 非默认 FFmpeg 构建（如 LGPLv2.1）按实际分发需求评估。
+- Android 渲染输出经 AHardwareBuffer 共享给 Avalonia 合成的路径延后，M8 使用 CPU 回读合成。M14 的 AHardwareBuffer 项覆盖另一方向，即硬件解码帧输入渲染引擎。
+- 共享合成中，在呈现目标仍附着时切换内部 `FrameTick` 可能短暂显示旧帧。现有 Windows 与 Android 播放宿主均在会话交替前排空。支持同一附件内切换时补齐帧隔离。
+- 可恢复拒帧已有计数，部分路径未保留逐帧原因和索引。逐帧诊断留待后续完善。
 
 **M7 起跨阶段的平台补验**　[平台边界与复测条件](Docs/Archive/M7-CrossPlatformComposition.md#51-平台代码边界与复测顺序) · [逐平台结果与证据](Docs/Archive/M7-CrossPlatformComposition.md#m7-results)
 
-- Windows 的上下文失效采用模拟与注入，物理设备故障和跨屏 DPI 切换仍待实测。补验全新无 Vulkan SDK 环境部署。保留 [Catmull-Rom 严格纯色对照失败](Docs/Archive/M7-CrossPlatformComposition.md#79-外部-hook-缺库与补充对照)，复测缩放、半精度和抖动组合。
+- Windows 的上下文失效采用模拟与注入，物理设备故障仍待实测。M8 已实测共享播放窗口跨屏 DPI 切换。补验全新无 Vulkan SDK 环境部署。保留 [Catmull-Rom 严格纯色对照失败](Docs/Archive/M7-CrossPlatformComposition.md#79-外部-hook-缺库与补充对照)，复测缩放、半精度和抖动组合。
+- Windows 后台解码已通过受控 CPU 负载共存检查。真实游戏、并行音频及长时间 GPU 争用留待专项补验。
 - Linux x64 与 macOS ARM64 交叉构建仅覆盖 `a6`，未验证原生运行。iOS 应用尚未构建。非 Windows GPU 共享均未实现。
 
 | 平台 | 补验条件 | 优先次序 |
 | --- | --- | --- |
-| Android | ARM64 真机，16 KB 页设备单列 | [K Pad 实测](Docs/Archive/M7-CrossPlatformComposition.md#710-android-运行记录)在 3008×1880 回读约 5.17 交付帧/秒。优化回读性能，补验屏幕像素、持续负载多轮生命周期、16 KB 真机与 AHardwareBuffer 共享 → M8～M10 本地音视频 → 后续对应功能 |
+| Android | ARM64 真机，16 KB 页设备单列 | [M8 回读性能复测](Docs/Archive/M8-VideoDecoding.md#android-readback-performance) → 最终 APK 真机复验，覆盖屏幕像素、持续负载多轮生命周期及 16 KB 页设备 → 后续对应功能 |
 | Linux | Linux 构建环境及 X11、原生 Wayland 会话 | 对应 RID 的 FFmpeg 与单包还原 → 分宿主验证离屏合成、外部 FD 和同步，XWayland 单列 → 播放与 VAAPI |
 | macOS | Apple 工具链、Apple Silicon 与签名环境 | MoltenVK 和 FFmpeg 加载 → Retina 合成、IOSurface 同步与窗口重建 → 播放与 VideoToolbox → Metal 专项 |
 | iOS | iOS workload、Xcode、签名与 ARM64 真机 | 移动宿主与 Framework 嵌入 → MoltenVK、FFmpeg、合成与挂起恢复 → 播放与 VideoToolbox → Metal 专项 |
