@@ -22,6 +22,10 @@
 	<ItemGroup>
 		<ProjectReference Include="..\Banned.Video.Avalonia\Banned.Video.Avalonia.csproj" />
 		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
+		<!-- M8 无窗口验收入口（m8 mode 参数取 decode）直接使用 FFmpeg 内部的持续解码会话。 -->
+		<ProjectReference Include="..\Banned.Video.FFmpeg\Banned.Video.FFmpeg.csproj" />
+		<!-- M8 回读与窗口验收经播放会话（解码帧源、调度核心与提交端）驱动引擎。 -->
+		<ProjectReference Include="..\Banned.Video.Playback\Banned.Video.Playback.csproj" />
 		<ProjectReference Include="..\Banned.Video.Vulkan\Banned.Video.Vulkan.csproj" />
 	</ItemGroup>
 
