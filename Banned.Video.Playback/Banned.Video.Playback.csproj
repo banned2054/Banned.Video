@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+    Banned.Video.Playback — 播放调度核心，以及把真实解码会话接到渲染引擎的播放链路集成。
+    约束：调度核心（PlaybackCore 及其契约）与 FFmpeg、GPU、UI 完全解耦，只面向可注入的时钟、帧源与提交结果（见 Docs/M8-VideoDecoding.md §2、§7.2）。
+    本项目另含真实链路的适配：以 FFmpeg 层的解码会话为帧源、以 IVideoRenderEngine 为同步提交端，因此引用 Core 与 FFmpeg；
+    不引用 Vulkan 或任何 UI 框架，FFmpeg 不得反向引用本项目。
+    内部类型不进入公开 API：NUnit 与沙盒通过程序集属性授予访问权限，而不是把实现细节提升为公开契约。
+  -->
+	<ItemGroup>
+		<InternalsVisibleTo Include="Banned.Video.Sandbox.Android" />
+		<InternalsVisibleTo Include="Banned.Video.Sandbox" />
+		<InternalsVisibleTo Include="Banned.Video.Tests" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\Banned.Video.Core\Banned.Video.Core.csproj" />
+		<ProjectReference Include="..\Banned.Video.FFmpeg\Banned.Video.FFmpeg.csproj" />
+	</ItemGroup>
+
+</Project>
