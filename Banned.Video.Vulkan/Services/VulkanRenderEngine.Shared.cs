@@ -52,16 +52,16 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
     ///     <para>Queries whether the current platform and driver support the specified shared handle and sync kind combination; the query neither throws nor allocates large objects.</para>
     /// </summary>
     /// <param name="handleKind">
-    ///     <para>待查询的共享句柄类型；<see cref="SharedTextureHandleKind.None" /> 表示默认的 D3D11 NT 句柄。</para>
-    ///     <para>Shared handle kind to query; <see cref="SharedTextureHandleKind.None" /> means the default D3D11 NT handle.</para>
+    ///     <para>待查询的共享句柄类型；<see cref="SharedTextureHandleKind.None" /> 使用平台默认值。</para>
+    ///     <para>Shared handle kind to query. <see cref="SharedTextureHandleKind.None" /> uses the platform default.</para>
     /// </param>
     /// <param name="syncKind">
-    ///     <para>待查询的同步类型；<see cref="SharedTextureSyncKind.None" /> 表示默认的 Win32 Keyed Mutex。</para>
-    ///     <para>Synchronization kind to query; <see cref="SharedTextureSyncKind.None" /> means the default Win32 keyed mutex.</para>
+    ///     <para>待查询的同步类型；<see cref="SharedTextureSyncKind.None" /> 使用平台默认值。</para>
+    ///     <para>Synchronization kind to query. <see cref="SharedTextureSyncKind.None" /> uses the platform default.</para>
     /// </param>
     /// <returns>
-    ///     <para>存在同时具备图形队列与外部内存、Keyed Mutex 扩展的候选物理设备，且本平台可加载 D3D11/DXGI 时为 <see langword="true" />。</para>
-    ///     <para><see langword="true" /> when a candidate physical device provides a graphics queue plus the external memory and keyed mutex extensions and D3D11/DXGI are loadable on this platform.</para>
+    ///     <para>存在支持所请求共享方式和同步能力的图形设备时为 <see langword="true" />。</para>
+    ///     <para><see langword="true" /> when a graphics device supports the requested sharing and synchronization capabilities.</para>
     /// </returns>
     public bool IsSharedTextureSupported(SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind) =>
         ProbeSharedTexture(handleKind, syncKind, out _);
@@ -78,12 +78,14 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
     {
         error = null;
         if (_disposed) return false;
-        if (handleKind is not (SharedTextureHandleKind.None or SharedTextureHandleKind.D3D11NtHandle)) return false;
-        if (syncKind is not (SharedTextureSyncKind.None or SharedTextureSyncKind.Win32KeyedMutex)) return false;
+        bool supportedKinds = VulkanSharedTextureTarget.SupportsKinds(handleKind, syncKind) ||
+                              (_probeSharedExtensions is not null && VulkanSharedTextureTarget.IsKeyedMutexKindPair(handleKind, syncKind));
+        if (!supportedKinds) return false;
 
         try
         {
-            return _probeSharedExtensions?.Invoke() ?? (D3D11TextureSharing.IsAvailable && _context.CanUseSharedTextures);
+            return _probeSharedExtensions?.Invoke() ??
+                   ((VulkanContext.SupportsPosixFdSharing || D3D11TextureSharing.IsAvailable) && _context.CanUseSharedTextures);
         }
         catch (VkException exception)
         {
@@ -123,11 +125,17 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
     ///     <para>当前平台、驱动或适配器无法满足请求的句柄与同步组合。</para>
     ///     <para>The current platform, driver, or adapter cannot satisfy the requested handle and sync combination.</para>
     /// </exception>
-    public void AttachSharedTarget(SharedTextureTargetRequest request)
+    public void AttachSharedTarget(SharedTextureTargetRequest request) => AttachSharedTargetCore(request, android: false);
+
+    /// <summary>
+    ///     <para>为公开共享请求或内部 Android 目标建立呈现资源。</para>
+    ///     <para>Creates presentation resources for public sharing requests or internal Android targets.</para>
+    /// </summary>
+    private void AttachSharedTargetCore(SharedTextureTargetRequest request, bool android)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ThrowIfOffscreenDetachPending();
-        request.Validate();
+        if (!android) request.Validate();
 
         if (HasOffscreenTarget)
             throw new InvalidOperationException("离屏呈现目标已附着，请先分离。");
@@ -135,7 +143,20 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
         if (_surface.IsNotNull)
             throw new InvalidOperationException("直出表面仍处于附着状态，请先调用 DetachSurface 再附着共享纹理目标。");
 
-        EnsureInitializedForShared(request.PreferredAdapter);
+        if (!android && !VulkanSharedTextureTarget.SupportsKinds(request.PreferredHandleKind, request.PreferredSyncKind))
+            throw new NotSupportedException($"当前平台不支持共享组合 {request.PreferredHandleKind} / {request.PreferredSyncKind}。");
+
+        if (android)
+        {
+            Initialize();
+            if (_context.HasDevice)
+            {
+                ReleasePresentationResources();
+                _context.DestroyDevice();
+            }
+            _context.InitializeDeviceWithoutSurface(default, shared: false, android: true);
+        }
+        else EnsureInitializedForShared(request.PreferredAdapter);
 
         // 请求未指定适配器时由上下文报告当前物理设备，再作为合成器侧同一适配器的校验输入。
         GpuAdapterIdentity targetAdapter = request.PreferredAdapter.IsAny
@@ -151,7 +172,8 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
 
             // 世代号跨目标单调递增：上一个环可能在途持有旧令牌，新环必须从更大的世代起步才不会撞号。
             long initialGeneration = Math.Max(1, Interlocked.Increment(ref _sharedGenerationSeed));
-            target.Create(request, targetAdapter, initialGeneration);
+            if (android) target.CreateAndroid(request, initialGeneration);
+            else target.Create(request, targetAdapter, initialGeneration);
 
             VkImageView[] views = new VkImageView[target.SlotCount];
             for (int i = 0; i < views.Length; i++) views[i] = target.GetSlotView(i);
@@ -240,6 +262,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
 
         VulkanSharedTextureTarget target = _sharedTarget!;
         if ((uint)pixelWidth == target.Width && (uint)pixelHeight == target.Height) return;
+        if (target.UsesAndroid) throw new InvalidOperationException("Android 共享目标须分离后重新附着。");
 
         VulkanRenderer renderer = _renderer ?? throw new InvalidOperationException("共享渲染器尚未建立，不能调整共享目标尺寸。");
         RequireSharedConsumersReturned();
@@ -303,7 +326,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
         if (_sharedTarget is null) return;
 
         BeginOffscreenDetach();
-        FinishOffscreenDetach(WaitForOffscreenSubmissions());
+        FinishOffscreenDetach(WaitForOffscreenDetach());
     }
 
     /// <summary>
@@ -330,7 +353,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
             ? TaskScheduler.Default
             : TaskScheduler.FromCurrentSynchronizationContext();
 
-        _offscreenDetachTask = Task.Run(WaitForOffscreenSubmissions).ContinueWith(
+        _offscreenDetachTask = Task.Run(WaitForOffscreenDetach).ContinueWith(
             wait => FinishOffscreenDetach(wait.GetAwaiter().GetResult()), CancellationToken.None, TaskContinuationOptions.None, scheduler);
         return _offscreenDetachTask;
     }
@@ -343,6 +366,10 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
     ///     <para>按槽位索引排列的导出槽位只读列表。</para>
     ///     <para>A read-only list of exported slots ordered by slot index.</para>
     /// </returns>
+    /// <remarks>
+    ///     <para>每次调用导出独立的 POSIX FD。调用方须关闭未通过成功导入移交给消费者的 FD。</para>
+    ///     <para>Each call exports independent POSIX FDs. The caller must close any FDs not transferred by successful import.</para>
+    /// </remarks>
     public IReadOnlyList<SharedTextureSlotExport> GetSharedTextureSlots()
     {
         ThrowIfOffscreenDetachPending();
@@ -360,11 +387,11 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
     /// </returns>
     /// <remarks>
     ///     <para>
-    ///         稳态零托管堆分配：命令缓冲、槽位 Fence 与 Keyed Mutex 键全部来自预分配对象或栈上局部变量。帧资源维护
+    ///         稳态零托管堆分配：命令缓冲、槽位 Fence 与提交同步参数全部来自预分配对象或栈上局部变量。帧资源维护
     ///         （上传器重建、hook 建图）若需重建会等待设备空闲，属于非稳态路径。
     ///     </para>
     ///     <para>
-    ///         Steady state allocates nothing on the managed heap: command buffers, slot fences, and keyed mutex keys come from preallocated
+    ///         Steady state allocates nothing on the managed heap: command buffers, slot fences, and submission synchronization arguments come from preallocated
     ///         objects or stack locals. Frame-resource maintenance (uploader rebuild, hook graph build) waits for device idle when a rebuild is
     ///         needed and belongs to non-steady paths.
     ///     </para>
@@ -415,22 +442,31 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
         // 外部着色器快照在这里交给渲染器：只比较引用，世代未变时不触发任何重建。
         renderer.SetHookShaders(Volatile.Read(ref _hookSnapshot));
 
-        SharedTextureFrameToken token = target.TryAcquireFreeSlot();
-        if (!token.IsValid) return SharedTextureFrameToken.Invalid;
-
-        int slot = token.SlotIndex;
-
-        // 空闲槽位理论上对应已完成的 GPU 工作，仍做非阻塞复核：消费者归还早于驱动发信号时不得覆写在途图像。
-        VkResult status = GetSharedSlotGpuStatus(slot);
-        if (status != VkResult.Success)
+        SharedTextureFrameToken token;
+        int attempts = target.UsesAndroid ? target.SlotCount : 1;
+        while (true)
         {
+            token = target.TryAcquireFreeSlot();
+            if (!token.IsValid)
+            {
+                if (target.UsesAndroid && !target.HasConsumerFailure) skipReason = SharedFrameSkipReason.GpuBusy;
+                return SharedTextureFrameToken.Invalid;
+            }
+
+            // 三个输出槽共用两套上传资源。消费者可能提前归还，轮转时尝试另一套空闲资源。
+            VkResult status = GetSharedSlotGpuStatus(token.SlotIndex);
+            if (status == VkResult.Success) break;
+
             target.AbandonAcquire(token);
+            if (status == VkResult.NotReady && --attempts > 0) continue;
             if (status == VkResult.NotReady) skipReason = SharedFrameSkipReason.GpuBusy;
             else FailFrame(status, "查询共享槽位 Fence 状态");
             return SharedTextureFrameToken.Invalid;
         }
 
+        int slot = token.SlotIndex;
         bool firstUse = !_sharedSlotSubmitted[slot];
+        bool usesPosixFd = target.UsesPosixFd;
 
         try
         {
@@ -472,8 +508,21 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
 
         try
         {
-            // 在 RenderPass 外执行队列族所有权移交。
-            renderer.RecordExternalAcquireBarrier(commandBuffer, slotImage, firstUse);
+            if (usesPosixFd)
+            {
+                if (!firstUse) RecordPosixFdOwnershipBarrier(deviceApi, commandBuffer, slotImage, acquire: true);
+
+                VulkanImageOperations.RecordImageBarrier(deviceApi, commandBuffer, slotImage,
+                                                         firstUse ? VkPipelineStageFlags.TopOfPipe : VkPipelineStageFlags.AllCommands,
+                                                         VkAccessFlags.None,
+                                                         VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
+                                                         firstUse ? VkImageLayout.Undefined : VulkanSharedTextureTarget.PosixFdImageLayout,
+                                                         VkImageLayout.General);
+            }
+            else
+            {
+                renderer.RecordExternalAcquireBarrier(commandBuffer, slotImage, firstUse, target.UsesAndroid);
+            }
 
             if (_uploader.HasSubmittedFrame)
             {
@@ -486,7 +535,19 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
                 renderer.RenderEmpty(commandBuffer, extent, (uint)slot);
             }
 
-            renderer.RecordExternalReleaseBarrier(commandBuffer, slotImage);
+            if (usesPosixFd)
+            {
+                // 外部渲染通道结束于 General，先在本队列转换，再按导出布局移交所有权。
+                VulkanImageOperations.RecordImageBarrier(deviceApi, commandBuffer, slotImage,
+                                                         VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
+                                                         VkPipelineStageFlags.AllCommands, VkAccessFlags.None,
+                                                         VkImageLayout.General, VulkanSharedTextureTarget.PosixFdImageLayout);
+                RecordPosixFdOwnershipBarrier(deviceApi, commandBuffer, slotImage, acquire: false);
+            }
+            else
+            {
+                renderer.RecordExternalReleaseBarrier(commandBuffer, slotImage, target.UsesAndroid);
+            }
         }
         catch (Exception exception)
         {
@@ -519,9 +580,97 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
             return SharedTextureFrameToken.Invalid;
         }
 
-        VkDeviceMemory slotMemory = target.GetSlotMemory(slot);
+        if (target.UsesAndroid)
+        {
+            VkResult import = target.ImportDoneFence(slot, out firstUse);
+            if (import != VkResult.Success)
+            {
+                target.AbandonAcquire(token);
+                FailFrame(import, "导入 Android 消费栅栏");
+                return SharedTextureFrameToken.Invalid;
+            }
+        }
 
-        // 引擎侧键值与消费者侧相反：获取 0 等待消费者归还，释放 1 移交给下一方；全部取自栈上局部变量，不产生托管分配。
+        VkResult submitResult = usesPosixFd || target.UsesAndroid
+            ? SubmitPosixFdFrame(deviceApi, commandBuffer, fence, target, slot, firstUse)
+            : SubmitKeyedMutexFrame(deviceApi, commandBuffer, fence, target.GetSlotMemory(slot));
+
+        if (submitResult != VkResult.Success)
+        {
+            // 内存分配失败保证提交不改变资源状态。其他未知结果须保留 Fence 供分离确认。
+            if (submitResult is not (VkResult.ErrorOutOfHostMemory or VkResult.ErrorOutOfDeviceMemory or VkResult.ErrorDeviceLost))
+                _offscreenLastSubmittedFence = fence;
+
+            target.AbandonAcquire(token);
+            FailFrame(submitResult, "提交共享呈现命令");
+            return SharedTextureFrameToken.Invalid;
+        }
+
+        RecordSubmittedCopies(uploadCopies, 0);
+        _offscreenLastSubmittedFence = fence;
+        target.MarkSubmitted(token);
+        if (target.UsesAndroid) target.PublishAndroid(slot);
+        _sharedSlotSubmitted[slot] = true;
+        RecordSuccessfulFrame(renderer.HookCompilerError);
+        Interlocked.Increment(ref _sharedFrameCount);
+        return token;
+    }
+
+    /// <summary>
+    ///     <para>在导出布局下移交 POSIX FD 图像的队列族所有权。</para>
+    ///     <para>Transfers queue family ownership of a POSIX FD image in its exported layout.</para>
+    /// </summary>
+    private void RecordPosixFdOwnershipBarrier(VkDeviceApi deviceApi, VkCommandBuffer commandBuffer, VkImage image, bool acquire)
+    {
+        Span<VkImageMemoryBarrier> barriers = stackalloc VkImageMemoryBarrier[1];
+        barriers[0] = new VkImageMemoryBarrier
+        {
+            srcAccessMask = acquire ? VkAccessFlags.None : VkAccessFlags.MemoryWrite,
+            dstAccessMask = acquire ? VkAccessFlags.MemoryRead | VkAccessFlags.MemoryWrite : VkAccessFlags.None,
+            oldLayout = VulkanSharedTextureTarget.PosixFdImageLayout,
+            newLayout = VulkanSharedTextureTarget.PosixFdImageLayout,
+            srcQueueFamilyIndex = acquire ? VulkanApi.VK_QUEUE_FAMILY_EXTERNAL : _context.GraphicsQueueFamily,
+            dstQueueFamilyIndex = acquire ? _context.GraphicsQueueFamily : VulkanApi.VK_QUEUE_FAMILY_EXTERNAL,
+            image = image,
+            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1),
+        };
+
+        deviceApi.vkCmdPipelineBarrier(commandBuffer,
+                                       acquire ? VkPipelineStageFlags.TopOfPipe : VkPipelineStageFlags.AllCommands,
+                                       acquire ? VkPipelineStageFlags.AllCommands : VkPipelineStageFlags.BottomOfPipe,
+                                       VkDependencyFlags.None, Span<VkMemoryBarrier>.Empty, Span<VkBufferMemoryBarrier>.Empty, barriers);
+    }
+
+    /// <summary>
+    ///     <para>提交 POSIX FD 槽位，首轮只发出渲染完成信号，复用时先等待消费者归还。</para>
+    ///     <para>Submits a POSIX FD slot, signaling render completion and waiting for consumer return on reuse.</para>
+    /// </summary>
+    private VkResult SubmitPosixFdFrame(
+        VkDeviceApi deviceApi, VkCommandBuffer commandBuffer, VkFence fence, VulkanSharedTextureTarget target, int slot, bool firstUse)
+    {
+        target.GetSlotSemaphores(slot, out VkSemaphore renderComplete, out VkSemaphore consumerDone);
+        VkPipelineStageFlags waitStage = VkPipelineStageFlags.AllCommands;
+        VkSubmitInfo submitInfo = new()
+        {
+            waitSemaphoreCount = firstUse ? 0u : 1u,
+            pWaitSemaphores = firstUse ? null : &consumerDone,
+            pWaitDstStageMask = firstUse ? null : &waitStage,
+            commandBufferCount = 1,
+            pCommandBuffers = &commandBuffer,
+            signalSemaphoreCount = 1,
+            pSignalSemaphores = &renderComplete,
+        };
+
+        return deviceApi.vkQueueSubmit(_context.GraphicsQueue, submitInfo, fence);
+    }
+
+    /// <summary>
+    ///     <para>通过 Keyed Mutex 获取并交还 Windows 共享槽位。</para>
+    ///     <para>Acquires and returns the Windows shared slot through its keyed mutex.</para>
+    /// </summary>
+    private VkResult SubmitKeyedMutexFrame(VkDeviceApi deviceApi, VkCommandBuffer commandBuffer, VkFence fence, VkDeviceMemory slotMemory)
+    {
+        // 获取键 0 等待消费者归还，释放键 1 移交给消费者。
         ulong acquireKey = VulkanSharedTextureTarget.EngineAcquireKey;
         ulong releaseKey = VulkanSharedTextureTarget.EngineReleaseKey;
         uint acquireTimeout = SharedMutexTimeoutMilliseconds;
@@ -544,25 +693,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
             pCommandBuffers = &commandBuffer,
         };
 
-        VkResult submitResult = deviceApi.vkQueueSubmit(_context.GraphicsQueue, submitInfo, fence);
-        if (submitResult != VkResult.Success)
-        {
-            // 内存分配失败保证提交不改变资源状态。其他未知结果须保留 Fence 供分离确认。
-            if (submitResult is not (VkResult.ErrorOutOfHostMemory or VkResult.ErrorOutOfDeviceMemory or VkResult.ErrorDeviceLost))
-                _offscreenLastSubmittedFence = fence;
-
-            target.AbandonAcquire(token);
-            FailFrame(submitResult, "提交共享呈现命令");
-            return SharedTextureFrameToken.Invalid;
-        }
-
-        RecordSubmittedCopies(uploadCopies, 0);
-        _offscreenLastSubmittedFence = fence;
-        target.MarkSubmitted(token);
-        _sharedSlotSubmitted[slot] = true;
-        RecordSuccessfulFrame(renderer.HookCompilerError);
-        Interlocked.Increment(ref _sharedFrameCount);
-        return token;
+        return deviceApi.vkQueueSubmit(_context.GraphicsQueue, submitInfo, fence);
     }
 
     /// <summary>
@@ -580,7 +711,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
     public void CompleteSharedFrame(SharedTextureFrameToken token, bool succeeded)
     {
         VulkanSharedTextureTarget? target = _sharedTarget;
-        if (target is null || !token.IsValid) return;
+        if (target is null || target.UsesAndroid || !token.IsValid) return;
 
         // 消费失败只隔离所属纹理环的槽位，旧回调不得覆盖新目标或设备的诊断。
         target.CompleteFrame(token, succeeded);
@@ -590,7 +721,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
     {
         Initialize();
 
-        // 已有逻辑设备不满足共享要求（缺扩展、LUID 不匹配或已不可用）时必须先释放设备侧资源再整体重建。
+        // 扩展、适配器或设备状态不满足共享要求时，先释放设备侧资源再重建。
         if (_context.HasDevice && !_context.IsDeviceCompatibleForShared(preferredAdapter))
         {
             ReleasePresentationResources();
@@ -623,6 +754,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
     private void BeginOffscreenDetach()
     {
         _frameFailed = true;
+        if (_sharedTarget is { UsesAndroid: true } target) target.RevokeAndroid();
         RequireSharedConsumersReturned();
     }
 
@@ -632,6 +764,16 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureProbe, ISh
 
         _frameError = "仍有消费者持有共享纹理帧令牌。";
         throw new InvalidOperationException(_frameError);
+    }
+
+    /// <summary>
+    ///     <para>仅分离时排空外部消费者。即使 Vulkan 设备丢失也须确认消费完成。</para>
+    ///     <para>Drains external consumers only on detach, even if the Vulkan device was lost.</para>
+    /// </summary>
+    private VkResult WaitForOffscreenDetach()
+    {
+        if (_sharedTarget is { UsesAndroid: true } target) target.DrainAndroid();
+        return WaitForOffscreenSubmissions();
     }
 
     /// <summary>

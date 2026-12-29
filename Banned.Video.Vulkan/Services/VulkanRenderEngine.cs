@@ -722,7 +722,7 @@ public sealed unsafe partial class VulkanRenderEngine : ISharedTextureRenderEngi
         if (HasOffscreenTarget)
         {
             BeginOffscreenDetach();
-            FinishOffscreenDetach(WaitForOffscreenSubmissions(), disposing: true);
+            FinishOffscreenDetach(WaitForOffscreenDetach(), disposing: true);
         }
         else if (_context.HasDevice) _context.DeviceApi.vkDeviceWaitIdle();
 
