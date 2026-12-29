@@ -8,10 +8,13 @@
 	<PropertyGroup>
 		<RootNamespace>Banned.Video.Avalonia</RootNamespace>
 		<AssemblyName>Banned.Video.Avalonia</AssemblyName>
+		<!-- 仅用于 AndroidSkiaVisual 的 [LibraryImport] 源生成，控件层不编写手动 unsafe 或指针代码。 -->
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<PackageReference Include="Avalonia" Version="[12.2.1,13.0.0)" />
+		<PackageReference Include="Avalonia.Skia" Version="[12.2.1,13.0.0)" />
 		<InternalsVisibleTo Include="Banned.Video.Sandbox.Android" />
 		<InternalsVisibleTo Include="Banned.Video.Consumer" />
 	</ItemGroup>
