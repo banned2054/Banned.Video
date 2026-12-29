@@ -8,7 +8,15 @@
 		<AndroidPackageFormats>apk</AndroidPackageFormats>
 		<ImplicitUsings>disable</ImplicitUsings>
 		<IsPackable>false</IsPackable>
+		<DefineConstants Condition="'$(M85Probe)' == 'true'">$(DefineConstants);ANDROID_EGL_PROBE</DefineConstants>
+		<DefineConstants Condition="'$(M85SkiaProbe)' == 'true'">$(DefineConstants);ANDROID_EGL_PROBE;ANDROID_SKIA_PROBE</DefineConstants>
 	</PropertyGroup>
+	<PropertyGroup Condition="'$(M85Acceptance)' == 'true'">
+		<DefineConstants>$(DefineConstants);M85_ACCEPTANCE</DefineConstants>
+	</PropertyGroup>
+	<ItemGroup Condition="'$(M85Acceptance)' == 'true'">
+		<AndroidAsset Include="../artifacts/m85-grid/grid.mkv" LogicalName="grid.mkv" />
+	</ItemGroup>
 	<ItemGroup>
 		<ProjectReference Include="../Banned.Video.Playback/Banned.Video.Playback.csproj" />
 		<ProjectReference Include="../Banned.Video.Vulkan/Banned.Video.Vulkan.csproj" />

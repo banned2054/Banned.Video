@@ -3,8 +3,10 @@ using Avalonia.Controls;
 using Avalonia.Threading;
 using Banned.Video.Avalonia.Models;
 using Banned.Video.Avalonia.Presentation.Controls;
+using Banned.Video.Core.Utils;
 using Banned.Video.Playback;
 using Banned.Video.Playback.Services;
+using Banned.Video.Sandbox.Android.Services;
 using Banned.Video.Vulkan.Services;
 using System;
 using System.Diagnostics;
@@ -17,11 +19,17 @@ namespace Banned.Video.Sandbox.Android.Presentation.Controls;
 ///     <para>仅在已附着且位于前台时播放本地样本。</para>
 ///     <para>Plays the local sample only while attached and in the foreground.</para>
 /// </summary>
-internal sealed class PlaybackPage : Border, IVideoFrameTick
+internal sealed partial class PlaybackPage : Border, IVideoFrameTick
 {
     private const string LogTag = "BannedM8";
     private static readonly object SampleLock = new();
     private static Task<string>? _sample;
+    private static readonly Task NoisePreparation = Task.Run(static () =>
+    {
+        long start = Stopwatch.GetTimestamp();
+        _ = BlueNoiseLut.CenteredOffsets64x64.Length;
+        Log.Info(LogTag, $"Blue noise prepared ms={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2}");
+    });
     private readonly VideoView _view = new();
     private readonly PlaybackCoreOptions _options = new() { DeliveryConfirmation = PlaybackDeliveryConfirmation.Presented };
     private readonly Stopwatch _clock = new();
@@ -32,6 +40,9 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
     private Task _drain = Task.CompletedTask;
     private bool _cleanupFailed;
     private TaskCompletionSource<string>? _stop;
+#if M85_ACCEPTANCE
+    private volatile bool _soakStopRequested;
+#endif
     private VideoPlaybackSession? _session;
     private VideoFrameStamp? _pending;
     private TimeSpan _pendingSince;
@@ -45,9 +56,16 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
     ///     <para>绑定可视树生命周期和进度采样。</para>
     ///     <para>Connects visual tree lifetime and progress sampling.</para>
     /// </summary>
-    internal PlaybackPage()
+    internal PlaybackPage(PlaybackRun run)
     {
-        Child = _view;
+        // 所有组在页面创建时并行生成同一张蓝噪声表，避免首次附着阻塞 UI。
+        _ = NoisePreparation;
+        _run = run;
+        _view.ForceCompatibility = !run.Share;
+        _view.EnableAndroidSharedTexture = run.Share;
+        _view.UseAndroidLegacyComposition = run.Share && !run.Skia;
+        _view.AndroidDiagnosticCallback = static message => Log.Info(LogTag, message);
+        Child = run.Group == 'D' ? CreateOverlay() : _view;
         AttachedToVisualTree += (_, _) => UpdateActivity("Attach", attached: true);
         DetachedFromVisualTree += (_, _) => UpdateActivity("Detach", attached: false);
         _monitor.Tick += (_, _) =>
@@ -55,7 +73,7 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
             Report("Progress");
             if (_pending.HasValue && (_clock.Elapsed - _pendingSince).Ticks >= _options.DeliveryTimeoutTicks)
                 _stop?.TrySetResult($"DeliveryTimeout frame={_pending.Value.FrameIndex}");
-            else if (_clock.Elapsed >= TimeSpan.FromSeconds(120))
+            else if (!_paused && !_holding && _clock.Elapsed >= TimeSpan.FromSeconds(120))
                 _stop?.TrySetResult($"Timeout error={_view.LastPresentationError}");
             else if (_session?.Core.State == PlaybackState.Faulted)
                 _stop?.TrySetResult("Faulted");
@@ -80,8 +98,13 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
         if (!_attached || !_resumed)
         {
             // 解除 FrameTick 可能同步触发 OnFailed，先保留生命周期停止原因。
+            _animation.Stop();
             _requested?.TrySetResult(reason);
             _requested = null;
+#if M85_ACCEPTANCE
+            _soakStopRequested = true;
+            _stop?.TrySetResult(reason);
+#endif
             _view.SetRenderPaused(true);
             _view.FrameTick = null;
             return;
@@ -113,8 +136,12 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
     private static string CopySample()
     {
         var context = global::Android.App.Application.Context;
-        string path = Path.Combine(context.FilesDir!.AbsolutePath, "sample.mkv");
-        using var input = context.Assets!.Open("sample.mkv");
+        string path = Path.Combine(context.FilesDir!.AbsolutePath, global::Android.App.Application.ProcessName + ".mkv");
+        string asset = "sample.mkv";
+#if M85_ACCEPTANCE
+        if (PlaybackActivity.GridSample) asset = "grid.mkv";
+#endif
+        using var input = context.Assets!.Open(asset);
         using var output = File.Create(path);
         input.CopyTo(output);
         return path;
@@ -139,6 +166,9 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
         try
         {
             string path = await GetSampleAsync();
+            await NoisePreparation;
+            if (stop.Task.IsCompleted) return;
+            await PrepareRunAsync();
             if (stop.Task.IsCompleted) return;
             _first = _last = -1;
             _accepted = 0;
@@ -151,10 +181,63 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
             _view.Engine = engine;
             _view.SetRenderPaused(false);
             _clock.Restart();
+            if (_run.Group == 'D') _animation.Start();
             _monitor.Start();
             Log.Info(LogTag, $"Start session={_session.SessionId} file={path}");
+#if M85_ACCEPTANCE
+            _soakStopRequested = false;
+            long soakSec = PlaybackActivity.SoakSeconds;
+            if (soakSec > 0)
+            {
+                var soakClock = Stopwatch.StartNew();
+                int round = 1;
+                long totalDelivered = 0;
+                while (true)
+                {
+                    string roundReason = await stop.Task;
+                    _clock.Stop();
+                    totalDelivered += _session.Core.Statistics.PresentedFrames;
+                    Report($"SoakStop round={round} elapsedSec={soakClock.Elapsed.TotalSeconds:F1} totalDelivered={totalDelivered} reason={roundReason}");
+                    if (_soakStopRequested || roundReason != "Ended" || soakClock.Elapsed.TotalSeconds >= soakSec)
+                    {
+                        Log.Info(LogTag, $"SoakDone rounds={round} elapsedSec={soakClock.Elapsed.TotalSeconds:F1} totalDelivered={totalDelivered} " +
+                                         $"fallbacks={_view.AndroidFallbacks - _initialFallbacks} reason={roundReason} fd={CountDescriptors()} rss={Environment.WorkingSet}");
+                        break;
+                    }
+
+                    // 保持引擎和 Skia 直采三槽持续运行，仅重建已结束的解码会话以验证长期连续播放。
+                    _view.SetRenderPaused(true);
+                    await _session.DisposeAsync();
+                    var prevStats = _session.Core.Statistics;
+                    if (prevStats.OutstandingReferences != 0 || prevStats.QueueDepth != 0 || prevStats.CleanupFault is not null)
+                        throw new InvalidOperationException($"Soak round {round} incomplete cleanup refs={prevStats.OutstandingReferences} queue={prevStats.QueueDepth}");
+
+                    stop = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _stop = stop;
+                    _first = _last = -1;
+                    _accepted = 0;
+                    _pending = null;
+                    _path = VideoPresentationPath.None;
+                    _session = VideoPlaybackSession.Create(path, engine, new SystemPlaybackClock(), _options, frame =>
+                        engine.SetSampleAspectRatio(frame.SarNumerator, frame.SarDenominator, frame.Color.ChromaLocation));
+                    round++;
+                    _clock.Restart();
+                    _view.SetRenderPaused(false);
+                    Log.Info(LogTag, $"SoakRound round={round} session={_session.SessionId} elapsedSec={soakClock.Elapsed.TotalSeconds:F1} " +
+                                     $"totalDelivered={totalDelivered} fallbacks={_view.AndroidFallbacks - _initialFallbacks} fd={CountDescriptors()} rss={Environment.WorkingSet}");
+                }
+            }
+            else
+            {
+                string reason = await stop.Task;
+                _clock.Stop();
+                Report($"Stop reason={reason}");
+            }
+#else
             string reason = await stop.Task;
+            _clock.Stop();
             Report($"Stop reason={reason}");
+#endif
         }
         catch (Exception error)
         {
@@ -162,21 +245,15 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
         }
         finally
         {
+            _animation.Stop();
             _monitor.Stop();
             _view.SetRenderPaused(true);
             _view.FrameTick = null;
-            Task cleanup = CleanupAsync(engine);
-            try
+            _cleanupFailed = !await PlaybackDrain.ConfirmAsync(CleanupAsync(engine), TimeSpan.FromSeconds(15), () =>
             {
-                await cleanup.WaitAsync(TimeSpan.FromSeconds(15));
-            }
-            catch (TimeoutException error)
-            {
-                _cleanupFailed = true;
                 string stage = _session is { Completion.IsCompleted: false } ? "Session" : "Engine";
-                Log.Error(LogTag, $"{stage} cleanup failed session={_session?.SessionId} {error}");
-                await cleanup;
-            }
+                Log.Warn(LogTag, $"{stage} cleanup pending session={_session?.SessionId} resumed={_resumed}");
+            });
             _stop = null;
         }
     }
@@ -185,9 +262,10 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
     ///     <para>持有本轮资源，直至会话和呈现目标排空后释放引擎。</para>
     ///     <para>Owns the engine until the session and presentation target drain, then disposes it.</para>
     /// </summary>
-    private async Task CleanupAsync(VulkanRenderEngine engine)
+    private async Task<bool> CleanupAsync(VulkanRenderEngine engine)
     {
         string stage = "Session";
+        bool clean = true;
         try
         {
             if (_session is not null)
@@ -203,7 +281,7 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
                     stats.OutstandingReferences != 0 ||
                     stats.QueueDepth != 0)
                 {
-                    _cleanupFailed = true;
+                    clean = false;
                     Log.Error(LogTag, $"Session cleanup failed session={_session.SessionId} Session cleanup incomplete.");
                 }
             }
@@ -214,14 +292,15 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
                 throw new InvalidOperationException("Composition target still attached.");
             await Task.Run(engine.Dispose);
             if (engine.IsInitialized) throw new InvalidOperationException("Engine disposal incomplete.");
-            string result = _cleanupFailed ? "CleanupFailed" : "Drained";
-            Log.Info(LogTag, $"{result} session={_session?.SessionId} attached={_view.IsCompositionAttached} disposed={!engine.IsInitialized}");
+            string result = clean ? "Drained" : "CleanupFailed";
+            Log.Info(LogTag, $"{result} session={_session?.SessionId} attached={_view.IsCompositionAttached} disposed={!engine.IsInitialized} fd={CountDescriptors()}");
             _session = null;
+            return clean;
         }
         catch (Exception error)
         {
-            _cleanupFailed = true;
             Log.Error(LogTag, $"{stage} cleanup failed session={_session?.SessionId} {error}");
+            return false;
         }
     }
 
@@ -234,6 +313,7 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
         if (_session is null) return;
         var core = _session.Core;
         var s = core.Statistics;
+        ReportPresentation(stage);
         Log.Info(LogTag, $"{stage} session={_session.SessionId} ms={_clock.ElapsedMilliseconds} state={core.State} path={_path} " +
                       $"read={s.FramesRead} enqueued={s.FramesEnqueued} skipped={s.LateSkippedFrames} rejected={s.RejectedFrames} " +
                       $"submitted={s.SubmittedFrames} accepted={_accepted} delivered={s.PresentedFrames} readback={s.ReadbackFrames} " +
@@ -246,7 +326,7 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
     bool IVideoFrameTick.BeforeRender(out VideoFrameStamp stamp)
     {
         stamp = default;
-        if (_stop is null || _stop.Task.IsCompleted || _pending.HasValue || _session is null) return false;
+        if (_holding || _paused || _stop is null || _stop.Task.IsCompleted || _pending.HasValue || _session is null) return false;
         var tick = _session.Core.Tick();
         if (tick.Kind == PlaybackTickKind.FrameSubmitted)
         {
@@ -255,6 +335,15 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
             _pendingSince = _clock.Elapsed;
             _submittedPath = VideoPresentationPath.None;
             return true;
+        }
+
+        if (tick.Kind == PlaybackTickKind.Ended && _run.Hold)
+        {
+            _holding = true;
+            _caption.Text = "Release";
+            _clock.Stop();
+            Report("Holding");
+            return false;
         }
 
         if (tick.Kind is PlaybackTickKind.Ended or PlaybackTickKind.Canceled or PlaybackTickKind.Faulted)
@@ -286,6 +375,9 @@ internal sealed class PlaybackPage : Border, IVideoFrameTick
 
         if (_first < 0) _first = stamp.FrameIndex;
         _last = stamp.FrameIndex;
+        _series.Record(_last, _clock.Elapsed.Ticks);
+        if (path == VideoPresentationPath.GpuShared) _sharedDelivered++;
+        else _bitmapDelivered++;
         _path = path;
         _pending = null;
     }
