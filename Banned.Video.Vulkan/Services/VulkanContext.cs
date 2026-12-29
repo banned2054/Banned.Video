@@ -37,6 +37,8 @@ internal sealed unsafe class VulkanContext : IDisposable
     private const string SwapchainExtensionName = "VK_KHR_swapchain";
     private const string ExternalMemoryWin32ExtensionName = "VK_KHR_external_memory_win32";
     private const string KeyedMutexExtensionName = "VK_KHR_win32_keyed_mutex";
+    private const string ExternalMemoryFdExtensionName = "VK_KHR_external_memory_fd";
+    private const string ExternalSemaphoreFdExtensionName = "VK_KHR_external_semaphore_fd";
 
     private const string PortabilityEnumeration = "VK_KHR_portability_enumeration";
     private const string PortabilitySubset = "VK_KHR_portability_subset";
@@ -205,7 +207,7 @@ internal sealed unsafe class VulkanContext : IDisposable
     {
         get
         {
-            if (_instance.IsNull || !OperatingSystem.IsWindows()) return false;
+            if (_instance.IsNull || (!OperatingSystem.IsWindows() && !SupportsPosixFdSharing)) return false;
 
             foreach (DeviceCandidate candidate in _candidates)
             {
@@ -215,6 +217,12 @@ internal sealed unsafe class VulkanContext : IDisposable
             return false;
         }
     }
+
+    /// <summary>
+    ///     <para>获取当前系统是否属于支持 POSIX FD 共享的目标平台。</para>
+    ///     <para>Gets whether the current OS is a target platform for POSIX FD sharing.</para>
+    /// </summary>
+    internal static bool SupportsPosixFdSharing => OperatingSystem.IsAndroid() || OperatingSystem.IsLinux();
 
     /// <summary>
     ///     <para>获取图形队列。</para>
@@ -445,26 +453,66 @@ internal sealed unsafe class VulkanContext : IDisposable
     }
 
     /// <summary>
-    ///     <para>创建无表面的图形设备。仅共享目标要求 Win32 互操作扩展及适配器匹配。</para>
-    ///     <para>Creates a surfaceless graphics device. Only shared targets require Win32 interop extensions and an adapter match.</para>
+    ///     <para>Android 共享在 Vulkan 1.1 核心集之外需要的设备扩展。</para>
+    ///     <para>Device extensions required for Android sharing beyond Vulkan 1.1 core.</para>
     /// </summary>
-    internal void InitializeDeviceWithoutSurface(GpuAdapterIdentity preferredAdapter, bool shared)
+    private static readonly string[] AndroidExtensions =
+    [
+        "VK_ANDROID_external_memory_android_hardware_buffer", "VK_EXT_queue_family_foreign",
+        ExternalSemaphoreFdExtensionName,
+    ];
+
+    /// <summary>
+    ///     <para>检查 Android 外部内存扩展与双向同步能力。</para>
+    ///     <para>Checks Android external memory extensions and bidirectional synchronization.</para>
+    /// </summary>
+    private bool SupportsAndroidSharing(VkPhysicalDevice device)
+    {
+        foreach (string extension in AndroidExtensions)
+            if (!HasDeviceExtension(InstanceApi, device, extension)) return false;
+
+        VkPhysicalDeviceExternalSemaphoreInfo info = new() { handleType = VkExternalSemaphoreHandleTypeFlags.SyncFD };
+        VkExternalSemaphoreProperties properties = new();
+        InstanceApi.vkGetPhysicalDeviceExternalSemaphoreProperties(device, &info, &properties);
+        const VkExternalSemaphoreFeatureFlags required = VkExternalSemaphoreFeatureFlags.Importable | VkExternalSemaphoreFeatureFlags.Exportable;
+        return (properties.externalSemaphoreFeatures & required) == required &&
+               VulkanSharedTextureTarget.SupportsAndroidImage(InstanceApi, device);
+    }
+
+    /// <summary>
+    ///     <para>查询是否存在符合条件的 Android 图形设备。</para>
+    ///     <para>Checks for a compatible Android graphics device.</para>
+    /// </summary>
+    internal bool CanUseAndroidSharing => OperatingSystem.IsAndroid() && Array.Exists(_candidates, c => SupportsAndroidSharing(c.Device));
+
+    /// <summary>
+    ///     <para>按目标能力建立离屏逻辑设备。</para>
+    ///     <para>Creates an offscreen logical device with target-specific capabilities.</para>
+    /// </summary>
+    internal void InitializeDeviceWithoutSurface(GpuAdapterIdentity preferredAdapter, bool shared, bool android = false)
     {
         if (_instance.IsNull || HasDevice) throw new InvalidOperationException("需要已初始化且尚未创建逻辑设备的实例。");
-        if (shared && !OperatingSystem.IsWindows()) throw new NotSupportedException("当前平台不支持 D3D11 共享纹理。");
+        bool windows = OperatingSystem.IsWindows();
+        if (shared && !windows && !SupportsPosixFdSharing) throw new NotSupportedException("当前平台不支持共享纹理。");
+
+        string[] extensions = android ? AndroidExtensions : !shared ? [] : windows
+            ? [ExternalMemoryWin32ExtensionName, KeyedMutexExtensionName]
+            : [ExternalMemoryFdExtensionName, ExternalSemaphoreFdExtensionName];
 
         VkInstanceApi api = InstanceApi;
         StringBuilder failures = new();
 
         foreach (DeviceCandidate candidate in _candidates)
         {
+            if (android && !SupportsAndroidSharing(candidate.Device)) continue;
             if (shared && !TrySelectSharedDevice(api, candidate, out string reason))
             {
                 failures.AppendLine().Append("- ").Append(DescribeDevice(candidate)).Append('：').Append(reason);
                 continue;
             }
 
-            if (shared && !MatchesSharedAdapter(new GpuAdapterIdentity(candidate.Luid, candidate.Uuid), preferredAdapter))
+            GpuAdapterIdentity identity = new(candidate.LuidValid ? candidate.Luid : 0, candidate.Uuid);
+            if (shared && !MatchesSharedAdapter(identity, preferredAdapter, usePosixFd: !windows))
             {
                 failures.AppendLine().Append("- ").Append(DescribeDevice(candidate)).Append("：适配器标识不匹配");
                 continue;
@@ -473,8 +521,7 @@ internal sealed unsafe class VulkanContext : IDisposable
             uint family = FindGraphicsQueueFamily(api, candidate.Device);
             try
             {
-                CreateDevice(api, candidate, new QueueSelection(family, family, true),
-                             shared ? [ExternalMemoryWin32ExtensionName, KeyedMutexExtensionName] : []);
+                CreateDevice(api, candidate, new QueueSelection(family, family, true), extensions);
                 return;
             }
             catch (VkException exception) when (IsUnsupportedCapability(exception.Result))
@@ -490,8 +537,10 @@ internal sealed unsafe class VulkanContext : IDisposable
         }
 
         string detail = shared ? "没有可创建共享纹理逻辑设备的 Vulkan 物理设备。" : "没有可建立离屏图形设备的 Vulkan 适配器。";
-        if (shared && preferredAdapter.HasLuid)
+        if (shared && windows && preferredAdapter.HasLuid)
             detail = $"未找到 LUID 0x{preferredAdapter.Luid:X16} 的共享兼容设备。候选：" + DescribeAdapterLuids();
+        else if (shared && !windows && preferredAdapter.HasUuid)
+            detail = $"未找到 UUID 0x{preferredAdapter.Uuid:X32} 的共享兼容设备。";
 
         LastError = detail + failures;
         throw new NotSupportedException(LastError);
@@ -506,11 +555,13 @@ internal sealed unsafe class VulkanContext : IDisposable
                   VkResult.ErrorFormatNotSupported or VkResult.ErrorInvalidExternalHandle;
 
     /// <summary>
-    ///     <para>D3D11 共享必须能定位实际 LUID。请求只带 UUID 时也须匹配。</para>
-    ///     <para>D3D11 sharing requires a usable LUID. Requests specifying only a UUID must match as well.</para>
+    ///     <para>按共享方式匹配适配器。D3D11 要求设备拥有有效 LUID，POSIX FD 共享使用 UUID。</para>
+    ///     <para>Matches an adapter for the chosen sharing mode. D3D11 requires a usable device LUID, and POSIX FD sharing uses the UUID.</para>
     /// </summary>
-    internal static bool MatchesSharedAdapter(GpuAdapterIdentity device, GpuAdapterIdentity preferred) =>
-        device.HasLuid && (preferred.IsAny || device.Matches(preferred));
+    internal static bool MatchesSharedAdapter(GpuAdapterIdentity device, GpuAdapterIdentity preferred, bool usePosixFd = false) =>
+        usePosixFd
+            ? device.HasUuid && (preferred.IsAny || device.Uuid == preferred.Uuid)
+            : device.HasLuid && (preferred.IsAny || device.Matches(preferred));
 
     /// <summary>
     ///     <para>获取当前逻辑设备（尚未创建设备时为预选候选设备）的 LUID 与 UUID 标识。</para>
@@ -532,12 +583,12 @@ internal sealed unsafe class VulkanContext : IDisposable
     }
 
     /// <summary>
-    ///     <para>判断现有逻辑设备能否直接用于共享纹理：设备可用、适配器标识匹配且已启用外部内存扩展（需要时含 Keyed Mutex）。</para>
-    ///     <para>Determines whether the existing logical device can be used for shared textures directly: the device is usable, the adapter identity matches, and the external memory extensions are enabled (with keyed mutex when required).</para>
+    ///     <para>检查现有设备是否可用、匹配共享适配器并已启用平台所需的外部内存和同步扩展。</para>
+    ///     <para>Checks that the existing device is usable, matches the shared adapter, and enables the platform's external memory and synchronization extensions.</para>
     /// </summary>
     /// <param name="preferredAdapter">
-    ///     <para>目标适配器标识；携带 LUID 时要求当前设备 LUID 与之相同，<see cref="GpuAdapterIdentity.Any" /> 只检查扩展。</para>
-    ///     <para>Target adapter identity; a LUID requires the current device LUID to match, while <see cref="GpuAdapterIdentity.Any" /> checks only the extensions.</para>
+    ///     <para>目标适配器标识；<see cref="GpuAdapterIdentity.Any" /> 接受具有有效平台标识的任意共享设备。</para>
+    ///     <para>Target adapter identity. <see cref="GpuAdapterIdentity.Any" /> accepts any shared device with a valid platform identifier.</para>
     /// </param>
     /// <returns>
     ///     <para>满足共享纹理要求时为 <see langword="true" />；否则为 <see langword="false" />，调用方需销毁并重建逻辑设备。</para>
@@ -547,12 +598,13 @@ internal sealed unsafe class VulkanContext : IDisposable
     {
         if (!HasDevice || IsDeviceUnusable) return false;
 
-        if (!MatchesSharedAdapter(GetDeviceAdapterIdentity(), preferredAdapter)) return false;
+        if (!MatchesSharedAdapter(GetDeviceAdapterIdentity(), preferredAdapter, SupportsPosixFdSharing)) return false;
 
-        if (!HasEnabledDeviceExtension(ExternalMemoryWin32ExtensionName)) return false;
-
-        // 共享路径固定使用 Keyed Mutex 同步，因此设备必须已启用对应扩展。
-        return HasEnabledDeviceExtension(KeyedMutexExtensionName);
+        return OperatingSystem.IsWindows()
+            ? HasEnabledDeviceExtension(ExternalMemoryWin32ExtensionName) && HasEnabledDeviceExtension(KeyedMutexExtensionName)
+            : SupportsPosixFdSharing &&
+              HasEnabledDeviceExtension(ExternalMemoryFdExtensionName) &&
+              HasEnabledDeviceExtension(ExternalSemaphoreFdExtensionName);
     }
 
     /// <summary>
@@ -571,26 +623,29 @@ internal sealed unsafe class VulkanContext : IDisposable
         HasDevice && Array.IndexOf(_enabledDeviceExtensions, name) >= 0;
 
     /// <summary>
-    ///     <para>检查已通过基础图形筛选的候选设备能否与 D3D11 共享。</para>
-    ///     <para>Checks D3D11 sharing support for an eligible graphics device.</para>
+    ///     <para>检查图形设备是否具备当前平台共享所需的标识与扩展。</para>
+    ///     <para>Checks whether a graphics device has the identifiers and extensions needed for platform sharing.</para>
     /// </summary>
     private static bool TrySelectSharedDevice(VkInstanceApi api, in DeviceCandidate candidate, out string reason)
     {
-        if (!candidate.LuidValid || candidate.Luid == 0)
+        bool windows = OperatingSystem.IsWindows();
+        if (windows ? !candidate.LuidValid || candidate.Luid == 0 : candidate.Uuid == UInt128.Zero)
         {
-            reason = "缺少有效的 LUID";
+            reason = windows ? "缺少有效的 LUID" : "缺少有效的 UUID";
             return false;
         }
 
-        if (!HasDeviceExtension(api, candidate.Device, ExternalMemoryWin32ExtensionName))
+        string memoryExtension = windows ? ExternalMemoryWin32ExtensionName : ExternalMemoryFdExtensionName;
+        if (!HasDeviceExtension(api, candidate.Device, memoryExtension))
         {
-            reason = $"缺少设备扩展 {ExternalMemoryWin32ExtensionName}";
+            reason = $"缺少设备扩展 {memoryExtension}";
             return false;
         }
 
-        if (!HasDeviceExtension(api, candidate.Device, KeyedMutexExtensionName))
+        string syncExtension = windows ? KeyedMutexExtensionName : ExternalSemaphoreFdExtensionName;
+        if (!HasDeviceExtension(api, candidate.Device, syncExtension))
         {
-            reason = $"缺少设备扩展 {KeyedMutexExtensionName}";
+            reason = $"缺少设备扩展 {syncExtension}";
             return false;
         }
 

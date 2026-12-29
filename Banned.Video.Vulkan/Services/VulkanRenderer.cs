@@ -889,17 +889,22 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     ///     <para><see langword="true" /> on the slot's first use, with <c>UNDEFINED</c> as the source layout and no prior access to wait for; <see langword="false" /> when reusing the slot, with <c>GENERAL</c> as the source layout and a wait for the consumer's reads.</para>
     /// </param>
     /// <remarks>
-    ///     <para>调用方必须在 <c>vkQueueSubmit</c> 的 <c>pNext</c> 链挂载 <c>VkWin32KeyedMutexAcquireReleaseInfoKHR</c>，屏障本身不承担跨 API 互斥。</para>
-    ///     <para>The caller must mount <c>VkWin32KeyedMutexAcquireReleaseInfoKHR</c> on the <c>vkQueueSubmit</c> <c>pNext</c> chain; the barrier itself does not provide cross-API mutual exclusion.</para>
+    ///     <para>提交时由 Windows 键控互斥量或 Android 消费栅栏保证跨 API 同步。</para>
+    ///     <para>Queue submission synchronizes APIs through a Windows keyed mutex or Android consumer fence.</para>
     /// </remarks>
-    internal void RecordExternalAcquireBarrier(VkCommandBuffer cmd, VkImage image, bool firstUse)
+    /// <param name="android">
+    ///     <para>Android 原生缓冲区使用 FOREIGN 队列族。</para>
+    ///     <para>Android native buffers use the FOREIGN queue family.</para>
+    /// </param>
+    internal void RecordExternalAcquireBarrier(VkCommandBuffer cmd, VkImage image, bool firstUse, bool android = false)
     {
         RecordQueueFamilyBarrier(cmd, image,
-                                 firstUse ? VkPipelineStageFlags.BottomOfPipe : VkPipelineStageFlags.TopOfPipe,
-                                 firstUse ? VkAccessFlags.None : VkAccessFlags.MemoryRead,
+                                 firstUse && !android ? VkPipelineStageFlags.BottomOfPipe : VkPipelineStageFlags.TopOfPipe,
+                                 firstUse || android ? VkAccessFlags.None : VkAccessFlags.MemoryRead,
                                  VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
                                  firstUse ? VkImageLayout.Undefined : VkImageLayout.General, VkImageLayout.General,
-                                 VulkanApi.VK_QUEUE_FAMILY_EXTERNAL, _context.GraphicsQueueFamily);
+                                 android ? VulkanApi.VK_QUEUE_FAMILY_FOREIGN_EXT : VulkanApi.VK_QUEUE_FAMILY_EXTERNAL,
+                                 _context.GraphicsQueueFamily);
     }
 
     /// <summary>
@@ -914,13 +919,18 @@ internal sealed unsafe partial class VulkanRenderer : IDisposable
     ///     <para>本帧已写入完成的共享槽位图像。</para>
     ///     <para>Shared slot image already written this frame.</para>
     /// </param>
-    internal void RecordExternalReleaseBarrier(VkCommandBuffer cmd, VkImage image)
+    /// <param name="android">
+    ///     <para>Android 原生缓冲区使用 FOREIGN 队列族。</para>
+    ///     <para>Android native buffers use the FOREIGN queue family.</para>
+    /// </param>
+    internal void RecordExternalReleaseBarrier(VkCommandBuffer cmd, VkImage image, bool android = false)
     {
         RecordQueueFamilyBarrier(cmd, image,
                                  VkPipelineStageFlags.ColorAttachmentOutput, VkAccessFlags.ColorAttachmentWrite,
                                  VkPipelineStageFlags.BottomOfPipe, VkAccessFlags.None,
                                  VkImageLayout.General, VkImageLayout.General,
-                                 _context.GraphicsQueueFamily, VulkanApi.VK_QUEUE_FAMILY_EXTERNAL);
+                                 _context.GraphicsQueueFamily,
+                                 android ? VulkanApi.VK_QUEUE_FAMILY_FOREIGN_EXT : VulkanApi.VK_QUEUE_FAMILY_EXTERNAL);
     }
 
     // 队列族所有权移交屏障：与同族布局转换共用附件范围，只替换队列族索引。

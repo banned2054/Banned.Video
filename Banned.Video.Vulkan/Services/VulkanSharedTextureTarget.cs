@@ -1,32 +1,28 @@
 using Banned.Video.Core.Models;
 using Banned.Video.Core.Services;
 using Banned.Video.Vulkan.Utils;
+using System.Runtime.InteropServices;
 using Vortice.Vulkan;
 using VulkanApi = Vortice.Vulkan.Vulkan;
 
 namespace Banned.Video.Vulkan.Services;
 
 /// <summary>
-///     <para>共享呈现目标：为一组 D3D11 共享纹理创建可导入的 Vulkan 外部图像环，并导出消费者侧的 NT 句柄。</para>
-///     <para>Shared presentation target creating a ring of importable Vulkan external images over a set of D3D11 shared textures and exporting consumer-side NT handles.</para>
+///     <para>创建 Vulkan 外部图像环，供 D3D11 或 Vulkan 合成器导入。</para>
+///     <para>Creates a ring of Vulkan external images for import by a D3D11 or Vulkan compositor.</para>
 /// </summary>
 /// <remarks>
 ///     <para>
-///         必须在 <see cref="VulkanContext" /> 已创建逻辑设备、且该设备启用了 <c>VK_KHR_external_memory_win32</c> 与
-///         <c>VK_KHR_win32_keyed_mutex</c> 之后使用。释放前由调用方确认 Vulkan 提交已完成或设备已丢失，并释放所有导入图像。
-///         消费者使用 <see cref="CompleteFrame" /> 归还令牌。Keyed Mutex 键方向固定：引擎侧获取 <c>0</c>、释放 <c>1</c>，消费者侧获取
-///         <c>1</c>、释放 <c>0</c>（与引擎相反），由 <see cref="GetSlotExports" /> 原样提供给宿主。
+///         调用方须先创建启用平台共享扩展的逻辑设备。释放前须确认 Vulkan 提交已完成或设备已丢失，并释放宿主导入资源。
+///         消费者使用 <see cref="CompleteFrame" /> 归还令牌。
 ///     </para>
 ///     <para>
-///         Must be used after <see cref="VulkanContext" /> created a logical device enabling <c>VK_KHR_external_memory_win32</c>
-///         and <c>VK_KHR_win32_keyed_mutex</c>. Before release, the caller confirms Vulkan submissions completed or the device was
-///         lost and releases every imported image. Consumers return tokens through <see cref="CompleteFrame" />.
-///         Keyed mutex keys always run engine-acquire <c>0</c>,
-///         engine-release <c>1</c>, consumer-acquire <c>1</c>, consumer-release <c>0</c> (the reverse of the engine) and are handed
-///         to the host unchanged by <see cref="GetSlotExports" />.
+///         The caller must create a logical device enabling the platform sharing extensions. Before release, the caller confirms
+///         Vulkan submissions completed or the device was lost and releases host imports.
+///         Consumers return tokens through <see cref="CompleteFrame" />.
 ///     </para>
 /// </remarks>
-internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
+internal sealed unsafe partial class VulkanSharedTextureTarget : IDisposable
 {
     /// <summary>
     ///     <para>默认槽位数量。</para>
@@ -57,6 +53,12 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     ///     <para>Consumer-side keyed mutex release key, equal to the engine acquire key.</para>
     /// </summary>
     internal const int ConsumerReleaseKey = 0;
+
+    /// <summary>
+    ///     <para>POSIX FD 图像移交给消费者时的布局。</para>
+    ///     <para>Layout of a POSIX FD image at consumer handoff.</para>
+    /// </summary>
+    internal const VkImageLayout PosixFdImageLayout = VkImageLayout.TransferSrcOptimal;
 
     private readonly VulkanContext _context;
 
@@ -109,22 +111,52 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     internal uint Height => _created ? (uint)_request.PixelHeight : 0;
 
     /// <summary>
-    ///     <para>获取槽位导出的句柄类型，固定为 D3D11 NT 句柄。</para>
-    ///     <para>Gets the handle kind exported by slots, always a D3D11 NT handle.</para>
+    ///     <para>获取槽位导出的句柄类型。</para>
+    ///     <para>Gets the handle kind exported by slots.</para>
     /// </summary>
-    internal SharedTextureHandleKind HandleKind => SharedTextureHandleKind.D3D11NtHandle;
+    internal SharedTextureHandleKind HandleKind => UsesAndroid ? SharedTextureHandleKind.AHardwareBuffer : UsesPosixFd
+        ? SharedTextureHandleKind.VulkanOpaquePosixFd
+        : SharedTextureHandleKind.D3D11NtHandle;
 
     /// <summary>
-    ///     <para>按请求创建共享纹理环并导出各槽位的 NT 句柄。</para>
-    ///     <para>Creates the shared texture ring from the request and exports every slot's NT handle.</para>
+    ///     <para>获取此目标是否使用 POSIX FD 和二元信号量。</para>
+    ///     <para>Gets whether this target uses POSIX FDs and binary semaphores.</para>
+    /// </summary>
+    internal bool UsesPosixFd => !UsesAndroid && VulkanContext.SupportsPosixFdSharing;
+
+    /// <summary>
+    ///     <para>指示是否借用 Android 原生缓冲区。</para>
+    ///     <para>Indicates use of borrowed Android native buffers.</para>
+    /// </summary>
+    internal bool UsesAndroid => _request.PreferredHandleKind == SharedTextureHandleKind.AHardwareBuffer;
+
+    /// <summary>
+    ///     <para>获取用于查询和创建外部图像的内存句柄类型。</para>
+    ///     <para>Gets the memory handle type used to query and create external images.</para>
+    /// </summary>
+    private VkExternalMemoryHandleTypeFlags ExternalMemoryHandleType =>
+        UsesAndroid ? VkExternalMemoryHandleTypeFlags.AndroidHardwareBufferAndroid :
+        UsesPosixFd ? VkExternalMemoryHandleTypeFlags.OpaqueFD : VkExternalMemoryHandleTypeFlags.D3D11Texture;
+
+    /// <summary>
+    ///     <para>获取用于查询和创建外部图像的用途标志。</para>
+    ///     <para>Gets the usage flags used to query and create external images.</para>
+    /// </summary>
+    private VkImageUsageFlags ImageUsage =>
+        VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled |
+        (UsesPosixFd ? VkImageUsageFlags.TransferSrc : VkImageUsageFlags.None);
+
+    /// <summary>
+    ///     <para>按请求创建共享纹理环。</para>
+    ///     <para>Creates the shared texture ring from the request.</para>
     /// </summary>
     /// <param name="request">
     ///     <para>目标尺寸、格式、句柄与同步类型、首选适配器及槽位数量。</para>
     ///     <para>Target size, format, handle and sync kinds, preferred adapter, and slot count.</para>
     /// </param>
     /// <param name="compositorAdapter">
-    ///     <para>UI 合成器所在物理适配器的标识，其 LUID 决定 D3D11 设备与共享纹理的归属。</para>
-    ///     <para>The identity of the physical adapter hosting the UI compositor; its LUID decides which adapter owns the D3D11 device and shared textures.</para>
+    ///     <para>UI 合成器所在物理适配器的标识。Windows 使用 LUID，POSIX FD 使用 UUID。</para>
+    ///     <para>Physical adapter identity of the UI compositor. Windows uses the LUID, and POSIX FD sharing uses the UUID.</para>
     /// </param>
     /// <param name="initialGeneration">
     ///     <para>新环的起始世代号，必须为正；调用方传入比上一个目标更大的值，使跨重挂的旧令牌无法凭证归还新槽位。</para>
@@ -139,8 +171,8 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     ///     <para>A ring already exists, the logical device is missing, or the preferred adapter conflicts with the compositor adapter.</para>
     /// </exception>
     /// <exception cref="NotSupportedException">
-    ///     <para>平台、驱动或当前逻辑设备不支持 D3D11 NT 句柄与 Keyed Mutex 组合。</para>
-    ///     <para>The platform, driver, or current logical device does not support the D3D11 NT handle and keyed mutex combination.</para>
+    ///     <para>平台、驱动或当前逻辑设备不支持请求的共享方式。</para>
+    ///     <para>The platform, driver, or current logical device does not support the requested sharing mode.</para>
     /// </exception>
     internal void Create(in SharedTextureTargetRequest request, GpuAdapterIdentity compositorAdapter, long initialGeneration)
     {
@@ -148,14 +180,16 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
         if (IsCreated) throw new InvalidOperationException("共享纹理目标已创建。");
 
         request.Validate();
-        RequireSupportedKinds(request.PreferredHandleKind, request.PreferredSyncKind);
+        if (!SupportsKinds(request.PreferredHandleKind, request.PreferredSyncKind))
+            throw new NotSupportedException($"当前平台不支持共享组合 {request.PreferredHandleKind} / {request.PreferredSyncKind}。");
+
         RequireSharedDevice(compositorAdapter, request.PreferredAdapter);
 
         _request = request;
-        _targetLuid = ResolveTargetLuid(compositorAdapter);
+        if (!UsesPosixFd) _targetLuid = ResolveTargetLuid(compositorAdapter);
         _ring = SharedTextureSlotRing.StartingAt(request.BufferCount, initialGeneration);
 
-        RequireImportableFormat(ToVkFormat(request.Format));
+        RequireExternalFormat(ToVkFormat(request.Format));
 
         _slots = CreateSlots((uint)request.PixelWidth, (uint)request.PixelHeight);
         _created = true;
@@ -173,8 +207,8 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     }
 
     /// <summary>
-    ///     <para>获取各槽位的导出描述，包含 NT 句柄与消费者侧 Keyed Mutex 键；每次调用返回新数组。</para>
-    ///     <para>Gets the export description of every slot, including the NT handle and consumer-side keyed mutex keys; each call returns a new array.</para>
+    ///     <para>获取各槽位的导出描述。每次调用返回新数组，其中的 POSIX FD 独立导出并移交调用方。</para>
+    ///     <para>Gets the slot exports. Each call returns a new array whose independently exported POSIX FDs belong to the caller.</para>
     /// </summary>
     /// <returns>
     ///     <para>按槽位索引排列的导出描述数组。</para>
@@ -189,6 +223,29 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
         if (!IsCreated) throw new InvalidOperationException("尚未创建共享纹理目标，无法导出槽位。");
 
         SharedTextureSlotExport[] exports = new SharedTextureSlotExport[_slots.Length];
+        if (UsesPosixFd)
+        {
+            int exported = 0;
+            try
+            {
+                for (; exported < exports.Length; exported++)
+                    exports[exported] = ExportPosixSlot(exported, _slots[exported]);
+            }
+            catch
+            {
+                for (int i = 0; i < exported; i++)
+                {
+                    CloseFd((int)exports[i].ConsumerSignalSemaphoreHandle);
+                    CloseFd((int)exports[i].ConsumerWaitSemaphoreHandle);
+                    CloseFd((int)exports[i].TextureHandle);
+                }
+
+                throw;
+            }
+
+            return exports;
+        }
+
         for (int i = 0; i < _slots.Length; i++)
         {
             exports[i] = new SharedTextureSlotExport(i,
@@ -197,7 +254,7 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
                                                      _request.Format,
                                                      _request.PixelWidth,
                                                      _request.PixelHeight,
-                                                     ConsumerAcquireKey,
+                                                     UsesAndroid ? 0 : ConsumerAcquireKey,
                                                      ConsumerReleaseKey);
         }
 
@@ -259,6 +316,17 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     internal VkDeviceMemory GetSlotMemory(int slot) => GetSlotResources(slot).Memory;
 
     /// <summary>
+    ///     <para>获取槽位的渲染完成信号量和消费者归还信号量。</para>
+    ///     <para>Gets the slot's render completion and consumer return semaphores.</para>
+    /// </summary>
+    internal void GetSlotSemaphores(int slot, out VkSemaphore renderComplete, out VkSemaphore consumerDone)
+    {
+        SlotResources resources = GetSlotResources(slot);
+        renderComplete = resources.RenderComplete;
+        consumerDone = resources.ConsumerDone;
+    }
+
+    /// <summary>
     ///     <para>尝试获取一个空闲槽位；没有空闲槽位时返回 <see cref="SharedTextureFrameToken.Invalid" /> 而不阻塞。</para>
     ///     <para>Tries to acquire a free slot and returns <see cref="SharedTextureFrameToken.Invalid" /> without blocking when none is free.</para>
     /// </summary>
@@ -271,7 +339,9 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
         // 未创建时没有可写入的槽位，直接返回无效令牌，保持热路径无异常。
         if (!_created) return SharedTextureFrameToken.Invalid;
 
-        return _ring.TryAcquireFreeSlot(out SharedTextureFrameToken token) ? token : SharedTextureFrameToken.Invalid;
+        if (!_ring.TryAcquireFrom(_nextAndroidSlot, out SharedTextureFrameToken token)) return SharedTextureFrameToken.Invalid;
+        if (UsesAndroid) _nextAndroidSlot = (token.SlotIndex + 1) % _slots.Length;
+        return token;
     }
 
     /// <summary>
@@ -297,8 +367,8 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     ///     <para>The frame token held by the consumer.</para>
     /// </param>
     /// <param name="succeeded">
-    ///     <para>消费者是否成功归还互斥键。</para>
-    ///     <para>Whether the consumer successfully returned the mutex key.</para>
+    ///     <para>消费者是否成功完成消费并交还槽位同步。</para>
+    ///     <para>Whether the consumer completed consumption and synchronized the return of the slot.</para>
     /// </param>
     /// <returns>
     ///     <para>当前世代槽位被成功归还时为 <see langword="true" />；过期世代或未知令牌为 <see langword="false" />。</para>
@@ -361,7 +431,8 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
         {
             for (int i = 0; i < slots.Length; i++)
             {
-                slots[i] = CreateSlot(width, height);
+                slots[i] = UsesAndroid ? _android.Allocate(this, i, width, height)
+                    : UsesPosixFd ? CreatePosixSlot(width, height) : CreateSlot(width, height);
                 created++;
             }
         }
@@ -410,18 +481,154 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
         }
     }
 
+    /// <summary>
+    ///     <para>创建一个独占图像及其可导出的内存与同步对象。</para>
+    ///     <para>Creates an exclusive image with exportable memory and synchronization objects.</para>
+    /// </summary>
+    private SlotResources CreatePosixSlot(uint width, uint height)
+    {
+        VkDeviceApi deviceApi = _context.DeviceApi;
+        VkImage image = CreateExternalImage(width, height);
+        VkDeviceMemory memory = VkDeviceMemory.Null;
+        VkImageView view = VkImageView.Null;
+        VkSemaphore renderComplete = VkSemaphore.Null;
+        VkSemaphore consumerDone = VkSemaphore.Null;
+
+        try
+        {
+            deviceApi.vkGetImageMemoryRequirements(image, out VkMemoryRequirements requirements);
+            VkExportMemoryAllocateInfo exportInfo = new() { handleTypes = VkExternalMemoryHandleTypeFlags.OpaqueFD };
+            VkMemoryDedicatedAllocateInfo dedicatedInfo = new() { pNext = &exportInfo, image = image };
+            VkMemoryAllocateInfo allocateInfo = new()
+            {
+                pNext = &dedicatedInfo,
+                allocationSize = requirements.size,
+                memoryTypeIndex = FindMemoryTypeIndex(requirements.memoryTypeBits),
+            };
+
+            VulkanApi.CheckResult(deviceApi.vkAllocateMemory(&allocateInfo, out VkDeviceMemory allocatedMemory), "分配共享纹理内存失败。");
+            memory = allocatedMemory;
+            VulkanApi.CheckResult(deviceApi.vkBindImageMemory(image, memory, 0), "绑定共享纹理内存失败。");
+            view = CreateImageView(image);
+
+            VkExportSemaphoreCreateInfo exportSemaphoreInfo = new() { handleTypes = VkExternalSemaphoreHandleTypeFlags.OpaqueFD };
+            VkSemaphoreCreateInfo semaphoreInfo = new() { pNext = &exportSemaphoreInfo };
+            VulkanApi.CheckResult(deviceApi.vkCreateSemaphore(in semaphoreInfo, out VkSemaphore semaphore), "创建渲染完成信号量失败。");
+            renderComplete = semaphore;
+            VulkanApi.CheckResult(deviceApi.vkCreateSemaphore(in semaphoreInfo, out semaphore), "创建消费者归还信号量失败。");
+            consumerDone = semaphore;
+
+            return new SlotResources(image, view, memory, 0, 0, 0)
+            {
+                AllocationSize = requirements.size,
+                RenderComplete = renderComplete,
+                ConsumerDone = consumerDone,
+            };
+        }
+        catch
+        {
+            if (consumerDone.IsNotNull) deviceApi.vkDestroySemaphore(consumerDone);
+            if (renderComplete.IsNotNull) deviceApi.vkDestroySemaphore(renderComplete);
+            if (view.IsNotNull) deviceApi.vkDestroyImageView(view);
+            deviceApi.vkDestroyImage(image);
+            if (memory.IsNotNull) deviceApi.vkFreeMemory(memory);
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     <para>导出一个槽位的内存与同步 FD，失败时关闭已经导出的 FD。</para>
+    ///     <para>Exports one slot's memory and synchronization FDs, closing partial exports on failure.</para>
+    /// </summary>
+    private SharedTextureSlotExport ExportPosixSlot(int index, SlotResources slot)
+    {
+        VkDeviceApi deviceApi = _context.DeviceApi;
+        VkMemoryGetFdInfoKHR memoryInfo = new()
+        {
+            memory = slot.Memory,
+            handleType = VkExternalMemoryHandleTypeFlags.OpaqueFD,
+        };
+        int fd = -1;
+        VulkanApi.CheckResult(deviceApi.vkGetMemoryFdKHR(&memoryInfo, &fd), "导出共享纹理内存 FD 失败。");
+        int memoryFd = fd;
+        int renderCompleteFd = -1;
+
+        try
+        {
+            VkSemaphoreGetFdInfoKHR semaphoreInfo = new()
+            {
+                semaphore = slot.RenderComplete,
+                handleType = VkExternalSemaphoreHandleTypeFlags.OpaqueFD,
+            };
+            VulkanApi.CheckResult(deviceApi.vkGetSemaphoreFdKHR(&semaphoreInfo, &fd), "导出渲染完成信号量 FD 失败。");
+            renderCompleteFd = fd;
+
+            semaphoreInfo.semaphore = slot.ConsumerDone;
+            VulkanApi.CheckResult(deviceApi.vkGetSemaphoreFdKHR(&semaphoreInfo, &fd), "导出消费者归还信号量 FD 失败。");
+
+            return new SharedTextureSlotExport(index, memoryFd, HandleKind, _request.Format, _request.PixelWidth, _request.PixelHeight,
+                                               ConsumerAcquireKey: 0, ConsumerReleaseKey: 0,
+                                               MemoryAllocationSize: slot.AllocationSize, MemoryAllocationOffset: 0, IsDedicatedAllocation: true,
+                                               VulkanImageLayout: (int)PosixFdImageLayout,
+                                               ConsumerWaitSemaphoreHandle: renderCompleteFd, ConsumerSignalSemaphoreHandle: fd);
+        }
+        catch
+        {
+            if (renderCompleteFd >= 0) CloseFd(renderCompleteFd);
+            CloseFd(memoryFd);
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     <para>关闭导出失败时尚未移交的文件描述符。</para>
+    ///     <para>Closes an exported file descriptor whose ownership was not transferred.</para>
+    /// </summary>
+    private static void CloseFd(int fd)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                CloseGlibcFd(fd);
+                return;
+            }
+            catch (DllNotFoundException)
+            {
+                // 非 glibc 系统使用自身的 libc。
+            }
+        }
+
+        CloseLibcFd(fd);
+    }
+
+    /// <summary>
+    ///     <para>通过 Linux glibc 的运行时库关闭文件描述符。</para>
+    ///     <para>Closes a file descriptor through the Linux glibc runtime library.</para>
+    /// </summary>
+    [LibraryImport("libc.so.6", EntryPoint = "close")]
+    private static partial int CloseGlibcFd(int fd);
+
+    /// <summary>
+    ///     <para>通过 Android 或其他 POSIX 运行时的 libc 关闭文件描述符。</para>
+    ///     <para>Closes a file descriptor through libc on Android or another POSIX runtime.</para>
+    /// </summary>
+    [LibraryImport("libc", EntryPoint = "close")]
+    private static partial int CloseLibcFd(int fd);
+
     private VkImage CreateExternalImage(uint width, uint height)
     {
         VkFormat format = ToVkFormat(_request.Format);
 
         VkExternalMemoryImageCreateInfo externalMemoryInfo = new()
         {
-            handleTypes = VkExternalMemoryHandleTypeFlags.D3D11Texture,
+            handleTypes = ExternalMemoryHandleType,
         };
 
         VkImageCreateInfo createInfo = new()
         {
             pNext = &externalMemoryInfo,
+            flags = UsesPosixFd ? VkImageCreateFlags.MutableFormat : VkImageCreateFlags.None,
             imageType = VkImageType.Image2D,
             format = format,
             extent = new VkExtent3D(width, height, 1),
@@ -429,7 +636,7 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
             arrayLayers = 1,
             samples = VkSampleCountFlags.Count1,
             tiling = VkImageTiling.Optimal,
-            usage = VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled,
+            usage = UsesPosixFd ? ImageUsage | VkImageUsageFlags.TransferDst : ImageUsage,
             sharingMode = VkSharingMode.Exclusive,
             initialLayout = VkImageLayout.Undefined,
         };
@@ -537,44 +744,59 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     }
 
     /// <summary>
-    ///     <para>确认所请求的 D3D11 共享图像可按指定格式和尺寸导入。</para>
-    ///     <para>Requires import support for the requested D3D11 shared image format and dimensions.</para>
+    ///     <para>确认外部图像的导入或导出能力以及格式与尺寸限制。</para>
+    ///     <para>Checks external image import or export capability and format and extent limits.</para>
     /// </summary>
-    private void RequireImportableFormat(VkFormat format)
+    private void RequireExternalFormat(VkFormat format)
     {
         VkInstanceApi api = _context.InstanceApi;
         VkPhysicalDevice physicalDevice = _context.PhysicalDevice;
 
         VkPhysicalDeviceExternalImageFormatInfo externalInfo = new()
         {
-            handleType = VkExternalMemoryHandleTypeFlags.D3D11Texture,
+            sType = VkStructureType.PhysicalDeviceExternalImageFormatInfo,
+            handleType = ExternalMemoryHandleType,
         };
 
         VkPhysicalDeviceImageFormatInfo2 formatInfo = new()
         {
+            sType = VkStructureType.PhysicalDeviceImageFormatInfo2,
             pNext = &externalInfo,
             format = format,
             type = VkImageType.Image2D,
             tiling = VkImageTiling.Optimal,
-            usage = VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled,
+            usage = UsesPosixFd ? ImageUsage | VkImageUsageFlags.TransferDst : ImageUsage,
+            flags = UsesPosixFd ? VkImageCreateFlags.MutableFormat : VkImageCreateFlags.None,
         };
 
-        VkExternalImageFormatProperties externalProperties = new();
-        VkImageFormatProperties2 properties = new() { pNext = &externalProperties };
+        VkExternalImageFormatProperties externalProperties = new()
+        {
+            sType = VkStructureType.ExternalImageFormatProperties,
+        };
+        VkImageFormatProperties2 properties = new()
+        {
+            sType = VkStructureType.ImageFormatProperties2,
+            pNext = &externalProperties,
+        };
 
         VkResult result = api.vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, &formatInfo, &properties);
         if (result == VkResult.ErrorFormatNotSupported)
         {
-            throw new NotSupportedException($"当前物理设备不支持把 {format} 作为外部共享颜色附件导入。");
+            string operation = UsesPosixFd ? "导出" : "导入";
+            throw new NotSupportedException($"当前物理设备不支持把 {format} 作为外部共享颜色附件{operation}。");
         }
 
         VulkanApi.CheckResult(result, $"查询外部共享图像格式能力失败（{format}）。");
 
         VkExternalMemoryFeatureFlags features = externalProperties.externalMemoryProperties.externalMemoryFeatures;
-        if ((features & VkExternalMemoryFeatureFlags.Importable) == 0)
+        VkExternalMemoryFeatureFlags required = VkExternalMemoryFeatureFlags.Importable;
+        if (UsesPosixFd) required |= VkExternalMemoryFeatureFlags.Exportable;
+        if ((features & required) != required)
         {
-            throw new NotSupportedException(
-                $"当前物理设备的 {format} 外部内存特性缺少 Importable（实际为 {features}），不能导入 D3D11 共享纹理。");
+            string reason = UsesPosixFd
+                ? $"当前物理设备的 {format} 外部内存特性须包含 {required}（实际为 {features}）。"
+                : $"当前物理设备的 {format} 外部内存特性缺少 Importable（实际为 {features}），不能导入 {HandleKind}。";
+            throw new NotSupportedException(reason);
         }
 
         VkPhysicalDeviceProperties device = api.vkGetPhysicalDeviceProperties(physicalDevice);
@@ -585,6 +807,20 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
     private void RequireSharedDevice(GpuAdapterIdentity compositorAdapter, GpuAdapterIdentity preferredAdapter)
     {
         if (!_context.HasDevice) throw new InvalidOperationException("Vulkan 逻辑设备尚未创建，不能创建共享纹理目标。");
+
+        if (UsesPosixFd)
+        {
+            if (!preferredAdapter.IsAny &&
+                (!preferredAdapter.HasUuid || preferredAdapter.Uuid != compositorAdapter.Uuid))
+            {
+                throw new InvalidOperationException("请求的首选适配器 UUID 与合成器适配器 UUID 冲突。");
+            }
+
+            if (!compositorAdapter.HasUuid || !_context.IsDeviceCompatibleForShared(compositorAdapter))
+                throw new NotSupportedException("当前 Vulkan 设备的 UUID 或扩展不满足 POSIX FD 共享要求。");
+
+            return;
+        }
 
         if (!D3D11TextureSharing.IsAvailable)
         {
@@ -624,18 +860,24 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
         return luid;
     }
 
-    private static void RequireSupportedKinds(SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind)
-    {
-        if (handleKind is not (SharedTextureHandleKind.None or SharedTextureHandleKind.D3D11NtHandle))
-        {
-            throw new NotSupportedException($"共享句柄类型 {handleKind} 当前不受支持；仅支持 D3D11NtHandle。");
-        }
+    /// <summary>
+    ///     <para>检查当前平台能否使用此共享组合，未指定的类型使用平台默认值。</para>
+    ///     <para>Checks whether the OS can use the sharing combination, using platform defaults for unspecified kinds.</para>
+    /// </summary>
+    internal static bool SupportsKinds(SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind) =>
+        OperatingSystem.IsWindows()
+            ? IsKeyedMutexKindPair(handleKind, syncKind)
+            : VulkanContext.SupportsPosixFdSharing &&
+              (handleKind is SharedTextureHandleKind.None or SharedTextureHandleKind.VulkanOpaquePosixFd) &&
+              (syncKind is SharedTextureSyncKind.None or SharedTextureSyncKind.PosixFdSemaphore);
 
-        if (syncKind is not (SharedTextureSyncKind.None or SharedTextureSyncKind.Win32KeyedMutex))
-        {
-            throw new NotSupportedException($"共享同步类型 {syncKind} 当前不受支持；仅支持 Win32KeyedMutex。");
-        }
-    }
+    /// <summary>
+    ///     <para>判断句柄与同步类型是否可用于 D3D11 Keyed Mutex。</para>
+    ///     <para>Checks whether the handle and synchronization kinds can be used with D3D11 keyed mutex.</para>
+    /// </summary>
+    internal static bool IsKeyedMutexKindPair(SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind) =>
+        (handleKind is SharedTextureHandleKind.None or SharedTextureHandleKind.D3D11NtHandle) &&
+        (syncKind is SharedTextureSyncKind.None or SharedTextureSyncKind.Win32KeyedMutex);
 
     private static VkFormat ToVkFormat(SharedTexturePixelFormat format) => format switch
     {
@@ -665,15 +907,23 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
         {
             VkDeviceApi deviceApi = _context.DeviceApi;
 
+            if (slot.ConsumerDone.IsNotNull) deviceApi.vkDestroySemaphore(slot.ConsumerDone);
+            if (slot.RenderComplete.IsNotNull) deviceApi.vkDestroySemaphore(slot.RenderComplete);
             if (slot.View.IsNotNull) deviceApi.vkDestroyImageView(slot.View);
             if (slot.Image.IsNotNull) deviceApi.vkDestroyImage(slot.Image);
             if (slot.Memory.IsNotNull) deviceApi.vkFreeMemory(slot.Memory);
         }
 
-        D3D11TextureSharing.DestroySharedTexture(slot.D3D11Device, slot.D3D11Texture, slot.SharedHandle);
+        if (UsesAndroid)
+        {
+            if (slot.DoneFd >= 0) _android.Close(slot.DoneFd);
+            if (slot.SubmittedDoneFd >= 0) _android.Close(slot.SubmittedDoneFd);
+            _android.Release(slot.SharedHandle);
+        }
+        else if (!UsesPosixFd) D3D11TextureSharing.DestroySharedTexture(slot.D3D11Device, slot.D3D11Texture, slot.SharedHandle);
     }
 
-    private sealed class SlotResources
+    internal sealed class SlotResources
     {
         internal SlotResources(
             VkImage image, VkImageView view, VkDeviceMemory memory,
@@ -687,11 +937,34 @@ internal sealed unsafe class VulkanSharedTextureTarget : IDisposable
             SharedHandle = sharedHandle;
         }
 
+        internal int DoneFd = -1;
+        internal int SubmittedDoneFd = -1;
+        internal long Serial;
+        internal bool Published;
+
         internal VkImage        Image        { get; }
         internal VkImageView    View         { get; }
         internal VkDeviceMemory Memory       { get; }
         internal nint           D3D11Device  { get; }
         internal nint           D3D11Texture { get; }
         internal nint           SharedHandle { get; }
+
+        /// <summary>
+        ///     <para>POSIX FD 槽位的专用内存分配大小（字节）。</para>
+        ///     <para>Dedicated memory allocation size in bytes for the POSIX FD slot.</para>
+        /// </summary>
+        internal ulong AllocationSize { get; init; }
+
+        /// <summary>
+        ///     <para>渲染完成后发出信号的可导出信号量。</para>
+        ///     <para>Exportable semaphore signaled when rendering completes.</para>
+        /// </summary>
+        internal VkSemaphore RenderComplete { get; init; }
+
+        /// <summary>
+        ///     <para>消费者完成后发出信号的可导出信号量。</para>
+        ///     <para>Exportable semaphore signaled when consumption completes.</para>
+        /// </summary>
+        internal VkSemaphore ConsumerDone { get; init; }
     }
 }

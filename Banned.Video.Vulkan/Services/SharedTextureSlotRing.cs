@@ -210,15 +210,23 @@ internal SharedTextureSlotRing(int slotCount)
     ///         to <c>1</c> so every handed-out token satisfies <see cref="SharedTextureFrameToken.IsValid" />.
     ///     </para>
     /// </remarks>
-    internal bool TryAcquireFreeSlot(out SharedTextureFrameToken token)
+    internal bool TryAcquireFreeSlot(out SharedTextureFrameToken token) => TryAcquireFrom(0, out token);
+
+    /// <summary>
+    ///     <para>从指定槽开始循环查找，跳过仍在使用的槽。</para>
+    ///     <para>Searches cyclically from the given slot, skipping slots still in use.</para>
+    /// </summary>
+    internal bool TryAcquireFrom(int start, out SharedTextureFrameToken token)
     {
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)start, (uint)_states.Length);
         lock (_sync)
         {
             // RestartClean 把世代复位为 0；重新启用时从 1 开始，避免交出世代为 0 的无效令牌。
             if (_generation == 0) _generation = 1;
 
-            for (int i = 0; i < _states.Length; i++)
+            for (int offset = 0; offset < _states.Length; offset++)
             {
+                int i = (start + offset) % _states.Length;
                 if (_states[i] != SharedTextureSlotState.Free) continue;
 
                 _states[i] = SharedTextureSlotState.Rendering;
