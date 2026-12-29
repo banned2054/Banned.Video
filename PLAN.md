@@ -10,7 +10,7 @@
 
 **`Banned.Video`** 的目标是面向 .NET 开发者的跨平台嵌入式媒体播放引擎。应用只需引用对应 GUI 框架的一个 NuGet 包（首个为 `Banned.Video.Avalonia`），即可通过普通控件播放视频，在同一窗口叠加半透明控制栏、字幕和弹幕。项目原创代码采用 Apache-2.0，第三方依赖保留各自许可。
 
-**当前进度**　M1～M8 主线已完成。[M8 验收归档](Docs/Archive/M8-VideoDecoding.md) 记录持续解复用与视频软解、Windows 后台与窗口回归，以及 Android ARM64 最终包检查和较早 APK 的真机验证。下一阶段 M9 接入音频解码与输出。M10 交付本地音视频播放与 Avalonia 单包接入，M17 按已验证的支持范围准备稳定版 NuGet。
+**当前进度**　M1～M8.5 主线已完成。[M8 验收归档](Docs/Archive/M8-VideoDecoding.md) 记录持续解复用与视频软解、Windows 后台与窗口回归，以及 Android ARM64 最终包检查和较早 APK 的真机验证；[M8.5 Android 共享纹理合成](Docs/Archive/Android-SharedTextureComposition.md) 已将 Skia 三槽直采收编入 `Banned.Video.Avalonia` 并默认在 Android EGL 宿主启用。下一阶段由 M9 接入音频解码与输出，M10 交付本地音视频播放与 Avalonia 单包接入，M17 按已验证的支持范围准备稳定版 NuGet。
 
 核心定位：
 
@@ -85,6 +85,7 @@ Banned.Video.slnx
 | `IVideoRenderEngine` | 粗粒度渲染后端契约：初始化、附着/分离呈现表面、渲染一帧、尺寸变更、释放、`SetHookShaders` 设置外部 `.hook` 着色器快照。`IsInitialized` 表示基础初始化完成（Vulkan 后端为 Instance 与诊断就绪），设备与呈现资源在附着对应目标时按需建立。 |
 | `ISharedTextureRenderEngine` | 可选共享纹理呈现能力，管理目标与帧槽位交还。宿主释放消费者后调用 `DetachSharedTargetAsync()`，任务成功后方可重新附着或销毁引擎。 |
 | `ISharedTextureProbe` / `ISharedFrameSubmission`（内部） | 区分共享能力缺失与探测故障，区分 GPU 暂忙、源帧被拒绝与异常停帧。 |
+| `SharedTextureSlotExport` | Windows NT 句柄与 Keyed Mutex 键，或 Vulkan 不透明 POSIX 内存 FD、分配与布局信息、两枚消费同步信号量的 FD。成功导入前，POSIX FD 由获取导出的调用方持有。 |
 | `IReadbackRenderEngine`（内部） | 可选离屏合成。宿主先取已完成帧，再尝试提交下一帧，分离排空成功后才能重用引擎。 |
 | `NativeSurfaceHandle` | 纯值类型跨平台原生表面句柄（Win32 `HWND`/`HINSTANCE`、Xlib `Display`/`Window`、Wayland `Display`/`Surface`、Android `ANativeWindow`、Apple `CAMetalLayer`），用于解耦 UI 框架与渲染后端。 |
 | `ColorPipelineMath` | BT.601/709/2020 矩阵、Limited/Full Range 展宽、10-bit 归一化与 `R8G8_UNORM` 解包、Catmull-Rom 权重、SMPTE ST.2084 PQ EOTF/OETF、BT.2100 HLG OETF/逆 OETF/OOTF、BT.2390 PQ 域 Hermite 滚降、CIE 1931 色域矩阵推导（BT.2020/BT.601 → BT.709）与保亮度去饱和、sRGB/BT.1886 EOTF/OETF、`ComputeHdrToneMapParameters` 与内容峰值、HLG OOTF 参考显示峰值的独立解析，以及 Deband 阶段参数解析（`ComputeDebandParameters`）、PCG-RXS-M-XS-32 空间哈希、源像素空间旋转正交对称采样偏移、三重保边度量与多半径累积解析、双线性 `CLAMP_TO_EDGE` 参考采样与 2D CPU 参考 `ApplyDeband`（SIMD 友好、零堆分配）。 |
@@ -261,8 +262,9 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
   - [x] M7.7 原生依赖。验证 FFmpeg 文件首帧和错误诊断，完成音频与字幕选型。
   - [x] M7.8 独立消费。通过单一 Avalonia 入口包还原并验证 Windows 与 Android 产物。
 - [x] **[M8　解复用与视频软解](Docs/Archive/M8-VideoDecoding.md)**。读取本地媒体和轨道，只播放视频，不打开音频设备。按时间戳调度有界帧队列，将真实 8/10-bit 视频帧、色彩及 HDR 元数据接入现有渲染管线，验证变帧率、宽高比和播放结束。
-- [ ] **M9　音频与音画同步**。完成音频解码、重采样、设备输出、音量与静音，以音频时钟同步视频，覆盖无音轨、设备切换、系统中断及恢复。
-- [ ] **M10　播放控制与 Avalonia 单包接入**。统一异步打开、取消、播放、暂停、停止、定位、变速、循环和状态通知。独立应用只引用 `Banned.Video.Avalonia` 即可通过可绑定的 `VideoView` 播放本地音视频，按平台记录接入结果。
+- [x] **[M8.5　Android 共享纹理合成](Docs/Archive/Android-SharedTextureComposition.md)**。2026-12-29 主线验收通过并归档。Skia 三槽直采（Vulkan → AHardwareBuffer → EGLImage → `AndroidSkiaVisual`）已收编入 `Banned.Video.Avalonia` 并设为 Android EGL 宿主默认优先路径（保留自动回读回退）。6 场景 `SyntheticTestBench` 像素对照逐像素零误差、144 分区条码零回跳零混帧、32 轮 A/B/C/D 矩阵全屏 C/D 均 539～540 帧且 ≥29.58 fps（零回读零回退）、10 分钟 D 组长稳（34 轮 / 18,359 帧）无泄漏无回退、Windows Debug（170/170）/ NativeAOT（168/2 跳过）与独立消费者回归全部通过。受设备条件限制的仅 GLES 3.0 / GLES 2.0 回退 / 16 KB 页设备补验见 §5。
+- [ ] **[M9　音频与音画同步](Docs/M9-AudioSync.md)**。完成音频解码、重采样、设备输出、音量与静音，以音频时钟同步视频，覆盖无音轨、设备切换、系统中断及恢复。
+- [ ] **[M10　播放控制与 Avalonia 单包接入](Docs/M10-PlaybackControls.md)**。统一异步打开、取消、播放、暂停、停止、定位、变速、循环和状态通知。独立应用只引用 `Banned.Video.Avalonia` 即可通过可绑定的 `VideoView` 播放本地音视频，按平台记录接入结果。
 
 ### M11～M14　媒体能力与硬件加速
 
@@ -294,7 +296,7 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
 - 高级画质与播放：ICC 3D LUT、Lanczos / EWA、更多 mpv Hook 指令、插帧、音频滤镜、逐帧后退、缩略图与离屏输出。
 - OpenGL / GLES 自研后端仅在出现明确的设备或宿主兼容需求时评估，暂不排期。
 - 非默认 FFmpeg 构建（如 LGPLv2.1）按实际分发需求评估。
-- Android 渲染输出经 AHardwareBuffer 共享给 Avalonia 合成的路径延后，M8 使用 CPU 回读合成。M14 的 AHardwareBuffer 项覆盖另一方向，即硬件解码帧输入渲染引擎。
+- Android 经 Avalonia Vulkan 后端直接导入 AHardwareBuffer 的方案待上游接口可用后评估。M8.5 的 GLES 呈现适配与 M14 的硬解帧输入分别验收。
 - 共享合成中，在呈现目标仍附着时切换内部 `FrameTick` 可能短暂显示旧帧。现有 Windows 与 Android 播放宿主均在会话交替前排空。支持同一附件内切换时补齐帧隔离。
 - 可恢复拒帧已有计数，部分路径未保留逐帧原因和索引。逐帧诊断留待后续完善。
 
@@ -306,7 +308,7 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
 
 | 平台 | 补验条件 | 优先次序 |
 | --- | --- | --- |
-| Android | ARM64 真机，16 KB 页设备单列 | [M8 回读性能复测](Docs/Archive/M8-VideoDecoding.md#android-readback-performance) → 最终 APK 真机复验，覆盖屏幕像素、持续负载多轮生命周期及 16 KB 页设备 → 后续对应功能 |
+| Android | ARM64 真机，仅 GLES 3.0 / GLES 2.0 回退 / 16 KB 页设备单列 | [M8.5 共享合成归档](Docs/Archive/Android-SharedTextureComposition.md)（4 KB 页 GLES 3.2 已验收）→ 补验仅 GLES 3.0 设备、GLES 2.0 上下文回退及 16 KB 页真机 → 后续对应功能 |
 | Linux | Linux 构建环境及 X11、原生 Wayland 会话 | 对应 RID 的 FFmpeg 与单包还原 → 分宿主验证离屏合成、外部 FD 和同步，XWayland 单列 → 播放与 VAAPI |
 | macOS | Apple 工具链、Apple Silicon 与签名环境 | MoltenVK 和 FFmpeg 加载 → Retina 合成、IOSurface 同步与窗口重建 → 播放与 VideoToolbox → Metal 专项 |
 | iOS | iOS workload、Xcode、签名与 ARM64 真机 | 移动宿主与 Framework 嵌入 → MoltenVK、FFmpeg、合成与挂起恢复 → 播放与 VideoToolbox → Metal 专项 |
