@@ -68,6 +68,12 @@ public enum SharedTextureHandleKind
     ///     <para>Android <c>AHardwareBuffer</c> handle.</para>
     /// </summary>
     AHardwareBuffer = 6,
+
+    /// <summary>
+    ///     <para>Vulkan 不透明 POSIX 文件描述符（<c>VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT</c>）。</para>
+    ///     <para>Vulkan opaque POSIX file descriptor (<c>VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT</c>).</para>
+    /// </summary>
+    VulkanOpaquePosixFd = 7,
 }
 
 /// <summary>
@@ -95,8 +101,8 @@ public enum SharedTextureSyncKind
     VulkanOpaqueNtSemaphore = 2,
 
     /// <summary>
-    ///     <para>Linux POSIX 文件描述符信号量同步。</para>
-    ///     <para>Linux POSIX file descriptor semaphore synchronization.</para>
+    ///     <para>Android / Linux POSIX 文件描述符信号量同步。</para>
+    ///     <para>Android / Linux POSIX file descriptor semaphore synchronization.</para>
     /// </summary>
     PosixFdSemaphore = 3,
 
@@ -364,7 +370,7 @@ public readonly record struct SharedTextureTargetRequest(
         if (Format is not (SharedTexturePixelFormat.B8G8R8A8UNorm or SharedTexturePixelFormat.R8G8B8A8UNorm))
             throw new ArgumentOutOfRangeException(nameof(Format), Format, "Undefined shared texture pixel format.");
 
-        if (PreferredHandleKind is < SharedTextureHandleKind.None or > SharedTextureHandleKind.AHardwareBuffer)
+        if (PreferredHandleKind is < SharedTextureHandleKind.None or > SharedTextureHandleKind.VulkanOpaquePosixFd)
             throw new ArgumentOutOfRangeException(nameof(PreferredHandleKind), PreferredHandleKind, "Undefined shared texture handle kind.");
 
         if (PreferredSyncKind is < SharedTextureSyncKind.None or > SharedTextureSyncKind.MetalSharedEvent)
@@ -373,16 +379,16 @@ public readonly record struct SharedTextureTargetRequest(
 }
 
 /// <summary>
-///     <para>引擎导出给 UI 合成器的一个共享纹理槽位描述，包含句柄、格式、尺寸与消费者侧 Keyed Mutex 键。</para>
-///     <para>Description of one shared texture slot exported to the UI compositor, including handle, format, size, and consumer-side keyed mutex keys.</para>
+///     <para>引擎导出给 UI 合成器的共享纹理槽位描述，包含图像导入与消费同步所需的信息。</para>
+///     <para>Shared texture slot exported to the UI compositor with the information needed for image import and consumer synchronization.</para>
 /// </summary>
 /// <param name="SlotIndex">
 ///     <para>槽位索引，从 <c>0</c> 开始。</para>
 ///     <para>Zero-based slot index.</para>
 /// </param>
 /// <param name="TextureHandle">
-///     <para>可被消费者导入的原生纹理句柄，类型由 <paramref name="HandleKind" /> 决定；<c>0</c> 表示无效。</para>
-///     <para>Native texture handle importable by the consumer, typed by <paramref name="HandleKind" />; <c>0</c> means invalid.</para>
+///     <para>可被消费者导入的原生纹理句柄；Vulkan POSIX FD 为非负值，其他句柄为非零值。</para>
+///     <para>Native texture handle importable by the consumer. Vulkan POSIX FDs are non-negative and other handles are nonzero.</para>
 /// </param>
 /// <param name="HandleKind">
 ///     <para>纹理句柄类型；导出的槽位不会为 <see cref="SharedTextureHandleKind.None" />。</para>
@@ -408,6 +414,30 @@ public readonly record struct SharedTextureTargetRequest(
 ///     <para>消费者侧释放键，直接传给 UI 合成器的 Keyed Mutex 提交调用；非 Keyed Mutex 同步时为 <c>0</c>。</para>
 ///     <para>Consumer-side release key passed to the UI compositor keyed mutex submission call; <c>0</c> for non-keyed-mutex synchronization.</para>
 /// </param>
+/// <param name="MemoryAllocationSize">
+///     <para>导出的 Vulkan 图像内存分配大小（字节）。</para>
+///     <para>Size in bytes of the exported Vulkan image memory allocation.</para>
+/// </param>
+/// <param name="MemoryAllocationOffset">
+///     <para>图像在导出内存分配内的绑定偏移（字节）。</para>
+///     <para>Image binding offset in bytes within the exported memory allocation.</para>
+/// </param>
+/// <param name="IsDedicatedAllocation">
+///     <para>导出的内存是否为图像专用分配。</para>
+///     <para>Whether the exported memory is dedicated to the image.</para>
+/// </param>
+/// <param name="VulkanImageLayout">
+///     <para>Vulkan 图像移交消费者时的原生布局枚举值。</para>
+///     <para>Native Vulkan image layout value at consumer handoff.</para>
+/// </param>
+/// <param name="ConsumerWaitSemaphoreHandle">
+///     <para>引擎渲染完成后发出信号、消费者读取前等待的信号量 FD。</para>
+///     <para>Semaphore FD signaled when rendering completes and waited on before consumer reads.</para>
+/// </param>
+/// <param name="ConsumerSignalSemaphoreHandle">
+///     <para>消费者完成读取后发出信号、引擎复用槽位前等待的信号量 FD。</para>
+///     <para>Semaphore FD signaled after consumer reads and waited on before the engine reuses the slot.</para>
+/// </param>
 /// <remarks>
 ///     <para>
 ///         <see cref="ConsumerAcquireKey" /> 与 <see cref="ConsumerReleaseKey" /> 是消费者（UI 合成器）侧的键，宿主把它们原样传给
@@ -420,6 +450,8 @@ public readonly record struct SharedTextureTargetRequest(
 ///         <c>VkWin32KeyedMutexAcquireReleaseInfoKHR</c> uses the opposite Acquire and Release keys. Both keys are <c>0</c> for
 ///         non-keyed-mutex synchronization.
 ///     </para>
+///     <para>Vulkan POSIX FD 由获取导出的调用方持有，成功导入后移交，未移交的 FD 由调用方关闭。</para>
+///     <para>The export caller owns Vulkan POSIX FDs until successful import and closes any FDs whose ownership was not transferred.</para>
 /// </remarks>
 public readonly record struct SharedTextureSlotExport(
     int                      SlotIndex,
@@ -429,11 +461,22 @@ public readonly record struct SharedTextureSlotExport(
     int                      PixelWidth,
     int                      PixelHeight,
     int                      ConsumerAcquireKey,
-    int                      ConsumerReleaseKey)
+    int                      ConsumerReleaseKey,
+    ulong                    MemoryAllocationSize = 0,
+    ulong                    MemoryAllocationOffset = 0,
+    bool                     IsDedicatedAllocation = false,
+    int                      VulkanImageLayout = 0,
+    nint                     ConsumerWaitSemaphoreHandle = 0,
+    nint                     ConsumerSignalSemaphoreHandle = 0)
 {
     /// <summary>
-    ///     <para>获取该槽位导出是否可用：槽位索引不小于 <c>0</c> 且纹理句柄非零。</para>
-    ///     <para>Gets whether this slot export is usable: a non-negative slot index and a non-zero texture handle.</para>
+    ///     <para>检查槽位索引与纹理句柄。Vulkan POSIX FD 另需两个有效的信号量 FD 和正数内存分配大小。</para>
+    ///     <para>Checks the slot index and texture handle. Vulkan POSIX FDs also require two valid semaphore FDs and a positive allocation size.</para>
     /// </summary>
-    public bool IsValid => SlotIndex >= 0 && TextureHandle != 0;
+    public bool IsValid => SlotIndex >= 0 && (HandleKind == SharedTextureHandleKind.VulkanOpaquePosixFd
+        ? TextureHandle >= 0 &&
+          ConsumerWaitSemaphoreHandle >= 0 &&
+          ConsumerSignalSemaphoreHandle >= 0 &&
+          MemoryAllocationSize > 0
+        : TextureHandle != 0);
 }
