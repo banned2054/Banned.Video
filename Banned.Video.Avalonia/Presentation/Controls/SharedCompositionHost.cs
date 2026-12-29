@@ -7,6 +7,7 @@ using Banned.Video.Core.Models;
 using Banned.Video.Core.Services;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace Banned.Video.Avalonia.Presentation.Controls;
 
@@ -29,14 +30,14 @@ internal enum SharedCompositionFailureKind
     InteropUnavailable = 1,
 
     /// <summary>
-    ///     <para>合成器不支持 D3D11 NT 共享句柄导入。</para>
-    ///     <para>The compositor cannot import D3D11 NT shared handles.</para>
+    ///     <para>合成器不支持所需的共享图像句柄导入。</para>
+    ///     <para>The compositor cannot import the required shared image handle.</para>
     /// </summary>
     HandleTypeUnsupported = 2,
 
     /// <summary>
-    ///     <para>合成器不支持 KeyedMutex 同步。</para>
-    ///     <para>The compositor does not support KeyedMutex synchronization.</para>
+    ///     <para>合成器不支持所需的共享图像同步方式。</para>
+    ///     <para>The compositor does not support the required shared image synchronization.</para>
     /// </summary>
     SyncUnsupported = 3,
 
@@ -118,14 +119,13 @@ internal enum SharedCompositionFailureKind
 ///         never touching Avalonia objects.
 ///     </para>
 ///     <para>
-///         本类型不关闭任何原生纹理句柄：句柄归渲染引擎所有，导入对象只用 <c>DisposeAsync</c> 排队释放，Avalonia 保证该任务
-///         排在 <c>ImportCompleted</c> 与更早已提交的合成任务之后。引擎侧资源由 <see cref="ISharedTextureRenderEngine.DetachSharedTargetAsync" />
-///         按槽位交还协议自行排空。
+///         D3D11 句柄由引擎持有。宿主负责关闭尚未交给 Avalonia 导入的 POSIX FD。导入对象通过 <c>DisposeAsync</c>
+///         在导入及在途提交后释放，然后由 <see cref="ISharedTextureRenderEngine.DetachSharedTargetAsync" /> 按槽位交还协议排空引擎资源。
 ///     </para>
 ///     <para>
-///         This type never closes native texture handles: they belong to the render engine, and imported objects are released only through the
-///         queued <c>DisposeAsync</c>, which Avalonia orders after <c>ImportCompleted</c> and any earlier submission job. Engine-side
-///         resources are drained by <see cref="ISharedTextureRenderEngine.DetachSharedTargetAsync" /> following the slot hand-back protocol.
+///         The engine owns D3D11 handles. The host closes POSIX FDs it has yet to hand to Avalonia for import. Imported objects are released
+///         through <c>DisposeAsync</c> after imports and pending submissions, then <see cref="ISharedTextureRenderEngine.DetachSharedTargetAsync" />
+///         drains engine resources following the slot hand-back protocol.
 ///     </para>
 /// </remarks>
 internal sealed class SharedCompositionHost : IDisposable
@@ -137,7 +137,9 @@ internal sealed class SharedCompositionHost : IDisposable
 
     private const int StallFrameThreshold = 3 * SlotBufferCount + StallFrameMargin;
 
-    private const string HandleType = KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureNtHandle;
+    private const string D3D11HandleType = KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureNtHandle;
+    private const string PosixImageHandleType = KnownPlatformGraphicsExternalImageHandleTypes.VulkanOpaquePosixFileDescriptor;
+    private const string PosixSemaphoreHandleType = KnownPlatformGraphicsExternalSemaphoreHandleTypes.VulkanOpaquePosixFileDescriptor;
 
     private readonly Control _owner;
 
@@ -236,6 +238,18 @@ internal sealed class SharedCompositionHost : IDisposable
     internal GpuAdapterIdentity Adapter => IsAttached ? _attachment!.Adapter : default;
 
     /// <summary>
+    ///     <para>获取当前已附着目标协商的图像句柄类型。</para>
+    ///     <para>Gets the negotiated image handle kind of the attached target.</para>
+    /// </summary>
+    internal SharedTextureHandleKind HandleKind => IsAttached ? _attachment!.HandleKind : SharedTextureHandleKind.None;
+
+    /// <summary>
+    ///     <para>获取当前已附着目标协商的同步类型。</para>
+    ///     <para>Gets the negotiated synchronization kind of the attached target.</para>
+    /// </summary>
+    internal SharedTextureSyncKind SyncKind => IsAttached ? _attachment!.SyncKind : SharedTextureSyncKind.None;
+
+    /// <summary>
     ///     <para>仅在已确认共享能力不足时允许兼容合成。</para>
     ///     <para>Allows bitmap composition only for a confirmed lack of sharing support.</para>
     /// </summary>
@@ -312,16 +326,9 @@ internal sealed class SharedCompositionHost : IDisposable
             ICompositionGpuInterop? interop = EnsureInterop(compositor);
             if (interop is null) return _interopMissing ? false : WaitForHost();
 
-            bool supported = ContainsOrdinal(interop.SupportedImageHandleTypes, HandleType);
-            var sync = supported ? interop.GetSynchronizationCapabilities(HandleType) : default;
-            if (!TryNegotiate(engine, supported, sync, supported ? interop.DeviceLuid : null, out var adapter)) return false;
+            if (!TryNegotiate(engine, interop, pixelWidth, pixelHeight, out var request)) return false;
 
-            var request = new SharedTextureTargetRequest(pixelWidth, pixelHeight,
-                                                         SharedTexturePixelFormat.B8G8R8A8UNorm,
-                                                         SharedTextureHandleKind.D3D11NtHandle,
-                                                         SharedTextureSyncKind.Win32KeyedMutex,
-                                                         adapter, SlotBufferCount);
-            return TryAttachTarget(engine, request, export => ImportImage(interop, export), compositor);
+            return AttachTarget(engine, request, compositor, interop, null, null);
         }
         catch (Exception exception)
         {
@@ -336,7 +343,17 @@ internal sealed class SharedCompositionHost : IDisposable
     internal bool TryAttachTarget(
         ISharedTextureRenderEngine engine, SharedTextureTargetRequest request,
         Func<SharedTextureSlotExport, ICompositionImportedGpuImage> importImage, Compositor? compositor = null,
-        Func<ICompositionImportedGpuImage, uint, uint, Task>? updateImage = null)
+        Func<ICompositionImportedGpuImage, uint, uint, Task>? updateImage = null) =>
+        AttachTarget(engine, request, compositor, null, importImage, updateImage);
+
+    /// <summary>
+    ///     <para>导入协商目标的槽位，失败时排空已排队的对象并关闭剩余 FD。</para>
+    ///     <para>Imports slots for the negotiated target, draining queued objects and closing remaining FDs on failure.</para>
+    /// </summary>
+    private bool AttachTarget(
+        ISharedTextureRenderEngine engine, SharedTextureTargetRequest request, Compositor? compositor,
+        ICompositionGpuInterop? interop, Func<SharedTextureSlotExport, ICompositionImportedGpuImage>? importImage,
+        Func<ICompositionImportedGpuImage, uint, uint, Task>? updateImage)
     {
         if (_disposed) return false;
         if (MatchesAttachment(engine, request.PixelWidth, request.PixelHeight)) return TryPublish(_attachment!);
@@ -350,19 +367,21 @@ internal sealed class SharedCompositionHost : IDisposable
         _attachment = attachment;
         bool targetAttached = false;
         SharedCompositionFailureKind failure = SharedCompositionFailureKind.TargetAttachFailed;
+        IReadOnlyList<SharedTextureSlotExport>? exports = null;
+        int nextExport = 0;
         try
         {
             engine.AttachSharedTarget(request);
             targetAttached = true;
 
-            IReadOnlyList<SharedTextureSlotExport> exports = engine.GetSharedTextureSlots();
+            exports = engine.GetSharedTextureSlots();
             failure = SharedCompositionFailureKind.ImportFailed;
             if (exports.Count != request.BufferCount) throw new InvalidOperationException("共享纹理槽位数量与协商不符。");
             attachment.Slots = new SlotEntry?[exports.Count];
             attachment.ImportOrder = new int[exports.Count];
-            for (int i = 0; i < exports.Count; i++)
+            while (nextExport < exports.Count)
             {
-                SharedTextureSlotExport export = exports[i];
+                SharedTextureSlotExport export = exports[nextExport];
                 if (!export.IsValid ||
                     export.HandleKind != request.PreferredHandleKind ||
                     export.Format != request.Format ||
@@ -380,14 +399,31 @@ internal sealed class SharedCompositionHost : IDisposable
                     ReleaseKey = export.ConsumerReleaseKey,
                 };
                 attachment.Slots[export.SlotIndex] = entry;
-                entry.Image = importImage(export);
                 attachment.ImportOrder[attachment.ImportedCount++] = export.SlotIndex;
+                nextExport++;
+                if (interop is not null)
+                    ImportSlot(interop, entry, export);
+                else
+                    entry.Image = importImage!(export);
             }
 
             return TryPublish(attachment);
         }
         catch (Exception exception)
         {
+            if (exports is not null)
+            {
+                for (; nextExport < exports.Count; nextExport++)
+                {
+                    SharedTextureSlotExport export = exports[nextExport];
+                    if (export.HandleKind != SharedTextureHandleKind.VulkanOpaquePosixFd) continue;
+
+                    CloseUnqueuedFd(export.TextureHandle);
+                    CloseUnqueuedFd(export.ConsumerWaitSemaphoreHandle);
+                    CloseUnqueuedFd(export.ConsumerSignalSemaphoreHandle);
+                }
+            }
+
             PixelSize? rejectedSize = null;
             if (failure == SharedCompositionFailureKind.ImportFailed) failure = ClassifyImportFailure(exception);
             else if (!targetAttached && exception is NotSupportedException)
@@ -422,7 +458,7 @@ internal sealed class SharedCompositionHost : IDisposable
     {
         adapter = default;
         if (!handleSupported)
-            return Fail(SharedCompositionFailureKind.HandleTypeUnsupported, $"合成器不支持 {HandleType} 共享纹理句柄。");
+            return Fail(SharedCompositionFailureKind.HandleTypeUnsupported, $"合成器不支持 {D3D11HandleType} 共享纹理句柄。");
         if ((sync & CompositionGpuImportedImageSynchronizationCapabilities.KeyedMutex) == 0)
             return Fail(SharedCompositionFailureKind.SyncUnsupported, $"合成器不支持 KeyedMutex 同步（实际为 {sync}）。");
 
@@ -430,17 +466,69 @@ internal sealed class SharedCompositionHost : IDisposable
         if (luid == 0)
             return Fail(SharedCompositionFailureKind.AdapterMismatch, "合成器未提供有效的设备 LUID。");
 
-        const SharedTextureHandleKind handleKind = SharedTextureHandleKind.D3D11NtHandle;
-        const SharedTextureSyncKind syncKind = SharedTextureSyncKind.Win32KeyedMutex;
+        if (!ProbeExport(engine, SharedTextureHandleKind.D3D11NtHandle, SharedTextureSyncKind.Win32KeyedMutex)) return false;
+
+        adapter = GpuAdapterIdentity.FromLuid(luid);
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>优先协商 D3D11 NT 句柄，其次协商 Vulkan POSIX FD 及其信号量。</para>
+    ///     <para>Negotiates D3D11 NT handles first, then Vulkan POSIX FDs and their semaphores.</para>
+    /// </summary>
+    private bool TryNegotiate(ISharedTextureRenderEngine engine, ICompositionGpuInterop interop,
+                              int width, int height, out SharedTextureTargetRequest request)
+    {
+        request = default;
+        bool supportsD3D11 = ContainsOrdinal(interop.SupportedImageHandleTypes, D3D11HandleType);
+        if (supportsD3D11 &&
+            TryNegotiate(engine, true, interop.GetSynchronizationCapabilities(D3D11HandleType), interop.DeviceLuid, out var luid))
+        {
+            request = new SharedTextureTargetRequest(width, height, SharedTexturePixelFormat.B8G8R8A8UNorm,
+                                                     SharedTextureHandleKind.D3D11NtHandle, SharedTextureSyncKind.Win32KeyedMutex,
+                                                     luid, SlotBufferCount);
+            return true;
+        }
+
+        if (supportsD3D11 && _failure == SharedCompositionFailureKind.ExportProbeFailed) return false;
+        if (OperatingSystem.IsWindows())
+            return supportsD3D11 ? false :
+                Fail(SharedCompositionFailureKind.HandleTypeUnsupported, $"合成器不支持 {D3D11HandleType} 共享纹理句柄。");
+        if (!ContainsOrdinal(interop.SupportedImageHandleTypes, PosixImageHandleType))
+            return supportsD3D11 ? false :
+                Fail(SharedCompositionFailureKind.HandleTypeUnsupported, $"合成器不支持 {PosixImageHandleType} 共享纹理句柄。");
+
+        var sync = interop.GetSynchronizationCapabilities(PosixImageHandleType);
+        if ((sync & CompositionGpuImportedImageSynchronizationCapabilities.Semaphores) == 0 ||
+            !ContainsOrdinal(interop.SupportedSemaphoreTypes, PosixSemaphoreHandleType))
+            return Fail(SharedCompositionFailureKind.SyncUnsupported, "合成器不支持 Vulkan POSIX FD 信号量同步。");
+
+        var adapter = interop.DeviceUuid is { Length: 16 } uuid ? GpuAdapterIdentity.FromUuid(uuid) : default;
+        if (!adapter.HasUuid)
+            return Fail(SharedCompositionFailureKind.AdapterMismatch, "合成器未提供有效的设备 UUID。");
+
+        const SharedTextureHandleKind handleKind = SharedTextureHandleKind.VulkanOpaquePosixFd;
+        const SharedTextureSyncKind syncKind = SharedTextureSyncKind.PosixFdSemaphore;
+        if (!ProbeExport(engine, handleKind, syncKind)) return false;
+
+        request = new SharedTextureTargetRequest(width, height, SharedTexturePixelFormat.R8G8B8A8UNorm,
+                                                 handleKind, syncKind, adapter, SlotBufferCount);
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>探测引擎能否导出选定的图像与同步组合。</para>
+    ///     <para>Probes whether the engine can export the selected image and synchronization pair.</para>
+    /// </summary>
+    private bool ProbeExport(ISharedTextureRenderEngine engine, SharedTextureHandleKind handleKind, SharedTextureSyncKind syncKind)
+    {
         string? error = null;
         bool supported = engine is ISharedTextureProbe probe
             ? probe.ProbeSharedTexture(handleKind, syncKind, out error)
             : engine.IsSharedTextureSupported(handleKind, syncKind);
         if (error is not null) return Fail(SharedCompositionFailureKind.ExportProbeFailed, error);
         if (!supported)
-            return Fail(SharedCompositionFailureKind.ExportUnsupported, "引擎不支持共享纹理与 KeyedMutex 组合。");
-
-        adapter = GpuAdapterIdentity.FromLuid(luid);
+            return Fail(SharedCompositionFailureKind.ExportUnsupported, $"引擎不支持共享纹理组合 {handleKind} / {syncKind}。");
         return true;
     }
 
@@ -481,7 +569,8 @@ internal sealed class SharedCompositionHost : IDisposable
             if (attachment.Compositor is { } compositor)
             {
                 attachment.Surface = compositor.CreateDrawingSurface();
-                attachment.UpdateImage = attachment.Surface.UpdateWithKeyedMutexAsync;
+                if (attachment.SyncKind != SharedTextureSyncKind.PosixFdSemaphore)
+                    attachment.UpdateImage = attachment.Surface.UpdateWithKeyedMutexAsync;
                 attachment.Visual = compositor.CreateSurfaceVisual();
                 attachment.Visual.Surface = attachment.Surface;
                 attachment.Visual.Size = GetLogicalSize(attachment.Width, attachment.Height);
@@ -504,17 +593,87 @@ internal sealed class SharedCompositionHost : IDisposable
         }
     }
 
-    private static ICompositionImportedGpuImage ImportImage(ICompositionGpuInterop interop, SharedTextureSlotExport export)
+    /// <summary>
+    ///     <para>排队导入槽位的图像与信号量，失败时关闭尚未排队的 FD。</para>
+    ///     <para>Queues the slot's image and semaphore imports, closing any unqueued FDs if a call fails.</para>
+    /// </summary>
+    private static void ImportSlot(ICompositionGpuInterop interop, SlotEntry entry, SharedTextureSlotExport export)
     {
+        bool posix = export.HandleKind == SharedTextureHandleKind.VulkanOpaquePosixFd;
         var properties = new PlatformGraphicsExternalImageProperties
         {
             Width         = export.PixelWidth,
             Height        = export.PixelHeight,
-            Format        = PlatformGraphicsExternalImageFormat.B8G8R8A8UNorm,
+            Format        = posix ? PlatformGraphicsExternalImageFormat.R8G8B8A8UNorm : PlatformGraphicsExternalImageFormat.B8G8R8A8UNorm,
             TopLeftOrigin = true,
         };
-        return interop.ImportImage(new PlatformHandle(export.TextureHandle, HandleType), properties);
+        if (!posix)
+        {
+            entry.Image = interop.ImportImage(new PlatformHandle(export.TextureHandle, D3D11HandleType), properties);
+            return;
+        }
+
+        properties.MemorySize = export.MemoryAllocationSize;
+        properties.MemoryOffset = export.MemoryAllocationOffset;
+        properties.VulkanProperties = new PlatformGraphicsExternalImageVulkanProperties
+        {
+            IsDedicatedAllocation = export.IsDedicatedAllocation,
+            Layout                = export.VulkanImageLayout,
+        };
+        try
+        {
+            entry.Image = interop.ImportImage(new PlatformHandle(export.TextureHandle, PosixImageHandleType), properties);
+            entry.WaitSemaphore = interop.ImportSemaphore(new PlatformHandle(export.ConsumerWaitSemaphoreHandle, PosixSemaphoreHandleType));
+            entry.SignalSemaphore = interop.ImportSemaphore(new PlatformHandle(export.ConsumerSignalSemaphoreHandle, PosixSemaphoreHandleType));
+        }
+        catch
+        {
+            // 已排队的对象由附着排空；其 FD 可能已在合成线程被驱动接管。
+            if (entry.Image is null) CloseUnqueuedFd(export.TextureHandle);
+            if (entry.WaitSemaphore is null) CloseUnqueuedFd(export.ConsumerWaitSemaphoreHandle);
+            if (entry.SignalSemaphore is null) CloseUnqueuedFd(export.ConsumerSignalSemaphoreHandle);
+            throw;
+        }
     }
+
+    /// <summary>
+    ///     <para>关闭未交给合成器的 POSIX 文件描述符。</para>
+    ///     <para>Closes a POSIX file descriptor that was not handed to the compositor.</para>
+    /// </summary>
+    private static void CloseUnqueuedFd(nint fd)
+    {
+        if (OperatingSystem.IsWindows() || fd < 0 || fd > int.MaxValue) return;
+
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                CloseGlibcFd((int)fd);
+                return;
+            }
+            catch (DllNotFoundException)
+            {
+                // 非 glibc 系统使用自身的 libc。
+            }
+        }
+
+        CloseLibcFd((int)fd);
+    }
+
+    // LibraryImport 需要启用 AllowUnsafeBlocks；此层沿用 DllImport 处理简单的原生调用。
+    /// <summary>
+    ///     <para>通过 Linux glibc 关闭文件描述符。</para>
+    ///     <para>Closes a file descriptor through Linux glibc.</para>
+    /// </summary>
+    [DllImport("libc.so.6", EntryPoint = "close", ExactSpelling = true)]
+    private static extern int CloseGlibcFd(int fd);
+
+    /// <summary>
+    ///     <para>通过 Android 或其他 POSIX 运行时的 libc 关闭文件描述符。</para>
+    ///     <para>Closes a file descriptor through libc on Android or another POSIX runtime.</para>
+    /// </summary>
+    [DllImport("libc", EntryPoint = "close", ExactSpelling = true)]
+    private static extern int CloseLibcFd(int fd);
 
     /// <summary>
     ///     <para>按新尺寸重建共享目标；尺寸未变化时直接返回。</para>
@@ -551,7 +710,8 @@ internal sealed class SharedCompositionHost : IDisposable
         if (_disposed ||
             _faulted ||
             _stalled ||
-            _attachment is not { Ready: true, Drain: null, UpdateImage: { } updateImage } attachment)
+            _attachment is not { Ready: true, Drain: null } attachment ||
+            (attachment.UpdateImage is null && attachment.Surface is null))
         {
             return false;
         }
@@ -627,8 +787,9 @@ internal sealed class SharedCompositionHost : IDisposable
         long updateBefore = GC.GetAllocatedBytesForCurrentThread();
         try
         {
-            // 消费者侧键值原样转发：访问前等待 AcquireKey 归还，访问后以 ReleaseKey 释放给下一方。
-            Task update = updateImage(entry.Image, (uint)entry.AcquireKey, (uint)entry.ReleaseKey);
+            Task update = attachment.UpdateImage is { } updateImage
+                ? updateImage(entry.Image, (uint)entry.AcquireKey, (uint)entry.ReleaseKey)
+                : attachment.Surface!.UpdateWithSemaphoresAsync(entry.Image, entry.WaitSemaphore!, entry.SignalSemaphore!);
             consumption = TrackConsumption(token, update, redraw);
         }
         catch (Exception exception)
@@ -777,10 +938,10 @@ internal sealed class SharedCompositionHost : IDisposable
             if (updates.Count > 0) await Task.WhenAll(updates).ConfigureAwait(false);
             if (attachment.ReturnFailure is { } failure) throw failure;
 
-            stage = "释放导入纹理";
+            stage = "释放导入纹理与同步对象";
             Task? release = Dispatcher.UIThread.CheckAccess()
-                ? ReleaseConsumerImages(attachment)
-                : await Dispatcher.UIThread.InvokeAsync<Task?>(() => ReleaseConsumerImages(attachment), DispatcherPriority.Normal);
+                ? ReleaseConsumerObjects(attachment)
+                : await Dispatcher.UIThread.InvokeAsync<Task?>(() => ReleaseConsumerObjects(attachment), DispatcherPriority.Normal);
             if (release is null)
             {
                 completion.SetCanceled();
@@ -815,7 +976,7 @@ internal sealed class SharedCompositionHost : IDisposable
     }
 
     // 在 UI 线程发起释放并请求本次附着的合成器处理队列。任一释放失败都保留目标。
-    private Task? ReleaseConsumerImages(Attachment attachment)
+    private Task? ReleaseConsumerObjects(Attachment attachment)
     {
         if (_processExitDrain is not null) return null;
 
@@ -823,17 +984,11 @@ internal sealed class SharedCompositionHost : IDisposable
         for (int i = attachment.ImportedCount - 1; i >= 0; i--)
         {
             SlotEntry? slot = attachment.Slots[attachment.ImportOrder[i]];
-            if (slot?.Image is not { } image) continue;
+            if (slot is null) continue;
 
-            try
-            {
-                ValueTask disposal = image.DisposeAsync();
-                if (!disposal.IsCompletedSuccessfully) releases.Add(disposal.AsTask());
-            }
-            catch (Exception exception)
-            {
-                releases.Add(Task.FromException(exception));
-            }
+            QueueConsumerRelease(slot.SignalSemaphore, releases);
+            QueueConsumerRelease(slot.WaitSemaphore, releases);
+            QueueConsumerRelease(slot.Image, releases);
         }
 
         if (releases.Count == 0) return Task.CompletedTask;
@@ -847,6 +1002,25 @@ internal sealed class SharedCompositionHost : IDisposable
         }
 
         return Task.WhenAll(releases);
+    }
+
+    /// <summary>
+    ///     <para>发起单个导入对象的释放，并记录结果供排空检查。</para>
+    ///     <para>Starts releasing one imported object and records its result for the drain.</para>
+    /// </summary>
+    private static void QueueConsumerRelease(ICompositionGpuImportedObject? imported, List<Task> releases)
+    {
+        if (imported is null) return;
+
+        try
+        {
+            ValueTask disposal = imported.DisposeAsync();
+            if (!disposal.IsCompletedSuccessfully) releases.Add(disposal.AsTask());
+        }
+        catch (Exception exception)
+        {
+            releases.Add(Task.FromException(exception));
+        }
     }
 
     private Task? DetachEngineTarget(Attachment attachment)
@@ -970,37 +1144,48 @@ internal sealed class SharedCompositionHost : IDisposable
         _                          => SharedCompositionFailureKind.ImportFailed,
     };
 
-    // 导入仍在渲染线程排队时不能提交：UpdateWithKeyedMutexAsync 会因导入未完成而抛异常。
+    // 图像及信号量全部导入后才能提交。
     private bool ImportsReady(SlotEntry?[] slots)
     {
         bool ready = true;
         for (int i = 0; i < slots.Length; i++)
         {
-            ICompositionImportedGpuImage? image = slots[i]?.Image;
-            if (image is null) continue;
-
-            Task import = image.ImportCompleted;
-            if (!import.IsCompleted)
-            {
-                ready = false;
-                continue;
-            }
-
-            if (!import.IsCompletedSuccessfully)
-            {
-                _faulted = true;
-                Exception error = import.Exception?.GetBaseException() ?? new TaskCanceledException(import);
-                return Fail(image.IsLost ? SharedCompositionFailureKind.ContextLost : ClassifyImportFailure(error), Describe(error));
-            }
-
-            if (image.IsLost)
-            {
-                _faulted = true;
-                return Fail(SharedCompositionFailureKind.ContextLost, "合成器已丢失导入的共享纹理。");
-            }
+            if (slots[i] is not { } slot) continue;
+            if (!CheckImport(slot.Image, ref ready) ||
+                !CheckImport(slot.WaitSemaphore, ref ready) ||
+                !CheckImport(slot.SignalSemaphore, ref ready))
+                return false;
         }
 
         return ready;
+    }
+
+    /// <summary>
+    ///     <para>检查导入对象是否仍在排队、已成功或已失败。</para>
+    ///     <para>Checks whether an import is pending, successful, or failed.</para>
+    /// </summary>
+    private bool CheckImport(ICompositionGpuImportedObject? imported, ref bool ready)
+    {
+        if (imported is null) return true;
+
+        Task import = imported.ImportCompleted;
+        if (!import.IsCompleted)
+        {
+            ready = false;
+            return true;
+        }
+
+        if (!import.IsCompletedSuccessfully)
+        {
+            _faulted = true;
+            Exception error = import.Exception?.GetBaseException() ?? new TaskCanceledException(import);
+            return Fail(imported.IsLost ? SharedCompositionFailureKind.ContextLost : ClassifyImportFailure(error), Describe(error));
+        }
+
+        if (!imported.IsLost) return true;
+
+        _faulted = true;
+        return Fail(SharedCompositionFailureKind.ContextLost, "合成器已丢失导入的共享对象。");
     }
 
     // 逻辑尺寸变化（例如 DPI 变化而物理像素不变）时只同步视觉层尺寸，不重建纹理。
@@ -1144,6 +1329,8 @@ internal sealed class SharedCompositionHost : IDisposable
         public readonly int Width = request.PixelWidth;
         public readonly int Height = request.PixelHeight;
         public readonly GpuAdapterIdentity Adapter = request.PreferredAdapter;
+        public readonly SharedTextureHandleKind HandleKind = request.PreferredHandleKind;
+        public readonly SharedTextureSyncKind SyncKind = request.PreferredSyncKind;
         public readonly Compositor? Compositor = compositor;
         public CompositionDrawingSurface? Surface;
         public Func<ICompositionImportedGpuImage, uint, uint, Task>? UpdateImage;
@@ -1159,6 +1346,8 @@ internal sealed class SharedCompositionHost : IDisposable
     private sealed class SlotEntry
     {
         public ICompositionImportedGpuImage? Image;
+        public ICompositionImportedGpuSemaphore? WaitSemaphore;
+        public ICompositionImportedGpuSemaphore? SignalSemaphore;
         public SlotCompletion? Completion;
         public int AcquireKey;
         public int ReleaseKey;

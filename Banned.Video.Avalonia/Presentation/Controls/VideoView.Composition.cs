@@ -85,17 +85,18 @@ public sealed partial class VideoView
     {
         get
         {
+            bool android = _android is { Presented: true };
             VideoPresentationPath path = _surfaceAttached ? VideoPresentationPath.DirectSwapchain :
-                                         _shared.IsAttached ? VideoPresentationPath.GpuShared :
+                                         android || _shared.IsAttached ? VideoPresentationPath.GpuShared :
                                          _bitmap is not null ? VideoPresentationPath.CpuReadback : VideoPresentationPath.None;
             bool shared = path == VideoPresentationPath.GpuShared;
             return new VideoPresentationDiagnostics(_presentationMode, path, _engine?.BackendName ?? string.Empty,
                                                     (_engine as IReadbackRenderEngine)?.AdapterName, _shared.Adapter,
-                                                    shared ? SharedTextureHandleKind.D3D11NtHandle : SharedTextureHandleKind.None,
-                                                    shared ? SharedTextureSyncKind.Win32KeyedMutex : SharedTextureSyncKind.None,
+                                                    android ? SharedTextureHandleKind.AHardwareBuffer : shared ? _shared.HandleKind : SharedTextureHandleKind.None,
+                                                    android ? SharedTextureSyncKind.PosixFdSemaphore : shared ? _shared.SyncKind : SharedTextureSyncKind.None,
                                                     IsCompositionAttached ? _sharedPixelWidth : _pixelWidth,
                                                     IsCompositionAttached ? _sharedPixelHeight : _pixelHeight,
-                                                    _generation, _shared.FramesDelivered + _bitmapFrames,
+                                                    _generation, SharedFramesDelivered + _bitmapFrames,
                                                     _shared.UpdateAllocations + _bitmapAllocations, _bitmapBytes,
                                                     _readbackLatency, _fallbackReason, LastPresentationError);
         }
@@ -139,7 +140,7 @@ public sealed partial class VideoView
     ///     <para>获取未能取得有效共享令牌的累计次数。</para>
     ///     <para>Gets the total number of attempts without a valid shared token.</para>
     /// </summary>
-    internal long SharedFramesSkipped => _shared.FramesSkipped;
+    internal long SharedFramesSkipped => _shared.FramesSkipped + _androidSkipped;
 
     /// <summary>
     ///     <para>模拟合成器上下文丢失，保留引擎中的帧、画质选项和脚本。</para>
@@ -179,7 +180,7 @@ public sealed partial class VideoView
     ///     <para>获取最近一次合成排空的确认任务。</para>
     ///     <para>Gets the confirmation task of the latest composition drain.</para>
     /// </summary>
-    private Task CompositionDrain => _readbackDrain ?? _shared.DrainAsync();
+    private Task CompositionDrain => _androidDrain ?? _readbackDrain ?? _shared.DrainAsync();
 
     /// <summary>
     ///     <para>停止提交并排空当前合成目标。仅尺寸重建时保留已显示的位图。</para>
@@ -192,6 +193,7 @@ public sealed partial class VideoView
         _compositionFrame = (resizing || recovering) &&
                             _compositionFrame is CompositionFrame.Displayed or CompositionFrame.Redraw or CompositionFrame.RedrawReadback
             ? CompositionFrame.Redraw : CompositionFrame.None;
+        if (_android is not null || _androidDrain is not null) return DrainAndroid();
         if (_readbackDrain is not null || _readback is not { } target)
         {
             // 尺寸排空期间或重挂失败后，仍可能切页、切换模式或更换引擎。
@@ -345,7 +347,18 @@ public sealed partial class VideoView
 
         try
         {
+            if (OperatingSystem.IsAndroid() &&
+                EnableAndroidSharedTexture &&
+                !_forceCompatibility &&
+                _fallbackReason is null &&
+                engine is IAndroidSharedTextureEngine android)
+            {
+                TickAndroid(android, size);
+                return;
+            }
+
             if (_fallbackReason is not null &&
+                !OperatingSystem.IsAndroid() &&
                 !_forceCompatibility &&
                 engine is ISharedTextureRenderEngine &&
                 !_shared.IsFallbackCurrent)
@@ -411,7 +424,9 @@ public sealed partial class VideoView
     /// </summary>
     private bool TryAttachComposition(IVideoRenderEngine engine, int width, int height)
     {
+        _androidDrain = null;
         _readbackDrain = null;
+        if (OperatingSystem.IsAndroid() && !_forceCompatibility) _fallbackReason ??= "Android 共享纹理未启用或不可用。";
         if (_forceCompatibility) _fallbackReason = "已显式禁用共享纹理。";
         if (engine is not ISharedTextureRenderEngine shared) _fallbackReason ??= "引擎未实现共享纹理。";
         else if (_fallbackReason is null)

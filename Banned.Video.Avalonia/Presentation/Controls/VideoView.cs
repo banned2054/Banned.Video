@@ -154,7 +154,7 @@ public sealed partial class VideoView : Panel
 
         DetachEngineSurface(unbindEngine: true);
         Task sharedDrain = DetachComposition();
-        return _directDetachDrain ?? sharedDrain;
+        return JoinAndroidCleanup(_directDetachDrain ?? sharedDrain);
     }
 
     /// <summary>
@@ -199,7 +199,7 @@ public sealed partial class VideoView : Panel
     ///     <para>获取共享纹理或回读位图是否已附着。</para>
     ///     <para>Gets whether a shared texture or readback bitmap is attached.</para>
     /// </summary>
-    internal bool IsCompositionAttached => _shared.IsAttached || _bitmap is not null;
+    internal bool IsCompositionAttached => _android?.Size is not null || _shared.IsAttached || _bitmap is not null;
 
     /// <summary>
     ///     <para>获取直出交换链当前附着的 Win32 子窗口句柄，未附着时为零。</para>
@@ -220,7 +220,7 @@ public sealed partial class VideoView : Panel
     ///     <para>获取已成功交付给合成器的共享帧数量。</para>
     ///     <para>Gets the number of shared frames successfully delivered to the compositor.</para>
     /// </summary>
-    internal long SharedFramesDelivered => _shared.FramesDelivered;
+    internal long SharedFramesDelivered => _shared.FramesDelivered + _androidDelivered;
 
     /// <summary>
     ///     <para>获取共享提交路径累计分配的字节数，包含 <c>UpdateWithKeyedMutexAsync</c> 与其延续注册；仅用于诊断，不参与零分配考核。</para>
@@ -232,7 +232,7 @@ public sealed partial class VideoView : Panel
     ///     <para>获取当前已导入合成器的共享纹理槽位数量。</para>
     ///     <para>Gets the number of shared texture slots currently imported into the compositor.</para>
     /// </summary>
-    internal int SharedSlotCount => _shared.SlotCount;
+    internal int SharedSlotCount => _android?.Size is not null ? AndroidCompositionHost.Count : _shared.SlotCount;
 
     /// <summary>
     ///     <para>设置当前激活的外部 mpv <c>.hook</c> 着色器列表；传空集合表示清除。</para>
@@ -784,10 +784,11 @@ public sealed partial class VideoView : Panel
         SetRenderPaused(true);
         FailFrame("呈现已停止。");
         Task sharedDrain = _shared.AbandonForProcessExit();
+        if (_android is not null || _androidDrain is not null) sharedDrain = DrainAndroid();
         if (_readback is not null || _readbackDrain is not null)
             sharedDrain = _readbackDrain ?? Task.FromCanceled(new CancellationToken(canceled: true));
-        _processExitDrain = _directDetachDrain ??
-                            (_surfaceAttached ? Task.FromCanceled(new CancellationToken(canceled: true)) : sharedDrain);
+        _processExitDrain = JoinAndroidCleanup(_directDetachDrain ??
+                            (_surfaceAttached ? Task.FromCanceled(new CancellationToken(canceled: true)) : sharedDrain));
     }
 
     private void FailScheduling(Exception exception)
