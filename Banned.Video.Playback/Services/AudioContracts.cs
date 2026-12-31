@@ -1,0 +1,58 @@
+using Banned.Video.Playback.Models;
+
+namespace Banned.Video.Playback.Services;
+
+/// <summary>
+///     <para>单流音频输出，除幂等关闭外拒绝非当前代次。</para>
+///     <para>Single-stream output rejecting stale generations except for idempotent close.</para>
+/// </summary>
+internal interface IAudioOutput
+{
+    /// <summary>
+    ///     <para>以严格递增的正代次打开并返回协商格式。</para>
+    ///     <para>Opens with a strictly increasing positive generation and returns the negotiated format.</para>
+    /// </summary>
+    ValueTask<AudioFormat> OpenAsync(long generation, AudioFormat requested, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    ///     <para>从帧偏移同步复制可接收部分，调用方保留块及未写尾部。</para>
+    ///     <para>Copies accepted frames from the offset synchronously, leaving the block and unwritten tail with the caller.</para>
+    /// </summary>
+    AudioWriteResult TryWrite(AudioBlock block, int frameOffset = 0);
+
+    /// <summary>
+    ///     <para>启动或恢复消费。</para>
+    ///     <para>Starts or resumes consumption.</para>
+    /// </summary>
+    void Start(long generation);
+
+    /// <summary>
+    ///     <para>暂停并保留未播数据。</para>
+    ///     <para>Pauses and retains unplayed data.</para>
+    /// </summary>
+    void Pause(long generation);
+
+    /// <summary>
+    ///     <para>停止并清空，取消未完成的排空。</para>
+    ///     <para>Stops, clears the queue and cancels pending drains.</para>
+    /// </summary>
+    void Discard(long generation);
+
+    /// <summary>
+    ///     <para>等待自然播完，取消等待不清空数据。</para>
+    ///     <para>Waits for natural completion without discarding data on cancellation.</para>
+    /// </summary>
+    Task DrainAsync(long generation, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    ///     <para>采样播放头位置与可信度。</para>
+    ///     <para>Samples playback position and reliability.</para>
+    /// </summary>
+    AudioPositionSnapshot GetPositionSnapshot(long generation);
+
+    /// <summary>
+    ///     <para>幂等关闭指定代次，返回前等待回调退出，旧代关闭不影响新代。</para>
+    ///     <para>Closes a generation idempotently after callbacks exit, leaving newer generations intact.</para>
+    /// </summary>
+    ValueTask CloseAsync(long generation);
+}
