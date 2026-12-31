@@ -74,6 +74,9 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--m9-wasapi-silent"] && OperatingSystem.IsWindows())
+            return Services.M9.Windows.WasapiAudioOutput.ProbeAsync().GetAwaiter().GetResult();
+
         if (M8Arguments.IsRequested(args))
         {
             return M8EntryPoint.Run(args, arguments =>

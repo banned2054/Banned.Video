@@ -14,6 +14,25 @@ public sealed class AudioGainTests
     private static readonly AudioFormat Stereo = new(48000, 2, AudioSampleFormat.Float32);
 
     /// <summary>
+    ///     <para>预静音不泄漏起始样本，解除静音才启动渐变。</para>
+    ///     <para>Initial mute leaks no leading samples and only unmuting starts a ramp.</para>
+    /// </summary>
+    [Test]
+    public void InitialMuteSilencesFirstFrame()
+    {
+        var gain = new AudioGain(Stereo, initialVolume: 0.5f, initiallyMuted: true);
+        float[] samples = new float[480];
+        Array.Fill(samples, 1f);
+        gain.Apply(MemoryMarshal.AsBytes(samples.AsSpan()));
+        Assert.That(samples, Is.All.Zero);
+        gain.IsMuted = false;
+        Array.Fill(samples, 1f);
+        gain.Apply(MemoryMarshal.AsBytes(samples.AsSpan()));
+        Assert.That(samples[0], Is.InRange(0.001f, 0.003f));
+        Assert.That(samples[^1], Is.EqualTo(0.5f));
+    }
+
+    /// <summary>
     ///     <para>静音期间调整音量，解除时恢复最新值。</para>
     ///     <para>Changing volume while muted restores the latest value on unmute.</para>
     /// </summary>

@@ -50,6 +50,7 @@
 		<Compile Include="..\Banned.Video.Sandbox\Utils\M8PixelHash.cs" Link="Sandbox\M8PixelHash.cs" />
 		<Compile Include="..\Banned.Video.Sandbox\Utils\M8PixelReference.cs" Link="Sandbox\M8PixelReference.cs" />
 		<Compile Include="..\Banned.Video.Sandbox\Utils\M8TimeMath.cs" Link="Sandbox\M8TimeMath.cs" />
+		<Compile Include="..\Banned.Video.Sandbox\Services\M9\Windows\*.cs" Link="Sandbox\M9\Windows\%(Filename)%(Extension)" />
 		<Using Include="NUnit.Framework" />
 	</ItemGroup>
 

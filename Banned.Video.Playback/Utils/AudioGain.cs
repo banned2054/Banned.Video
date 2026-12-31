@@ -11,23 +11,26 @@ internal sealed class AudioGain
 {
     private readonly AudioFormat _format;
     private readonly int _rampFrames;
-    private float _volume = 1;
+    private float _volume;
     private bool _muted;
-    private double _current = 1;
-    private double _target = 1;
+    private double _current;
+    private double _target;
     private double _step;
     private int _remaining;
 
     /// <summary>
-    ///     <para>以单位增益起步，默认约五毫秒渐变，可指定正帧数。</para>
-    ///     <para>Starts at unity with a default ramp of about five milliseconds or a specified positive frame count.</para>
+    ///     <para>初始音量与静音从首帧生效，运行期默认渐变约五毫秒。</para>
+    ///     <para>Initial volume and mute apply from frame one, with runtime ramps of about five milliseconds by default.</para>
     /// </summary>
-    public AudioGain(AudioFormat format, int? rampFrames = null)
+    public AudioGain(AudioFormat format, int? rampFrames = null, float initialVolume = 1, bool initiallyMuted = false)
     {
         if (!format.IsInterleaved || format.BytesPerFrame <= 0)
             throw new ArgumentException("Expected interleaved PCM.", nameof(format));
         if (rampFrames <= 0) throw new ArgumentOutOfRangeException(nameof(rampFrames));
         _format = format;
+        Volume = initialVolume;
+        IsMuted = initiallyMuted;
+        _current = _target = initiallyMuted ? 0 : initialVolume;
         _rampFrames = rampFrames ?? Math.Max(1, format.SampleRate / 200);
     }
 
