@@ -174,6 +174,19 @@ internal sealed class MediaDemuxer : IDisposable
     /// <summary><para>当前包的标志。</para>
     /// <para>Current packet flags.</para></summary>
     internal int Flags => Marshal.ReadInt32(Packet, OffsetOf<AVPacket>(nameof(AVPacket.flags)));
+
+    /// <summary>
+    ///     <para>将当前包完整移交给队列，分配下一次读取的空包，失败时保留原借用。</para>
+    ///     <para>Transfers the current packet intact and allocates a fresh read slot, retaining the loan on failure.</para>
+    /// </summary>
+    internal MediaPacket DetachPacket()
+    {
+        var packet = new MediaPacket(Packet);
+        _packet = Required(av_packet_alloc(), nameof(av_packet_alloc));
+        MediaNativeObjectTracker.Added();
+        _borrowed = false;
+        return packet;
+    }
     /// <summary><para>借用包仅用于同步送入解码器。</para>
     /// <para>Borrows the packet for synchronous decoder submission only.</para></summary>
     internal int SendPacket(nint decoder) => avcodec_send_packet(decoder, Packet);

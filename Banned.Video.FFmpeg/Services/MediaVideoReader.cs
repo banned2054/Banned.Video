@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using Banned.Video.FFmpeg.Models;
+using Banned.Video.FFmpeg.Services;
 using Banned.Video.FFmpeg.Utils;
 using FFmpeg.AutoGen.Abstractions;
 using static Banned.Video.FFmpeg.Utils.FFmpegNative;
@@ -60,6 +61,8 @@ internal sealed class MediaVideoReader : IDisposable
     private static readonly int Again = ffmpeg.AVERROR(ffmpeg.EAGAIN);
 
     private MediaDemuxer _demuxer = null!;
+    private Func<MediaPacket?>? _take;
+    private MediaPacket? _queued;
     private nint _decoder, _decoderContext, _frame;
     private int _targetIndex = -1;
     private int _openedDecoderCount;
@@ -161,7 +164,15 @@ internal sealed class MediaVideoReader : IDisposable
     ///     <para>会话已释放。</para>
     ///     <para>The session has been disposed.</para>
     /// </exception>
-    public MediaOpenResult Open(string path, CancellationToken cancellationToken)
+    public MediaOpenResult Open(string path, CancellationToken cancellationToken) =>
+        OpenCore(path, cancellationToken, new MediaDemuxer(), null);
+
+    /// <summary>
+    ///     <para>双流模式仅在初始化时借用解复用器，之后从视频队列取包。</para>
+    ///     <para>Dual-stream mode borrows the demuxer during setup only and then reads the video queue.</para>
+    /// </summary>
+    internal MediaOpenResult OpenCore(
+        string path, CancellationToken cancellationToken, MediaDemuxer demuxer, Func<MediaPacket?>? take)
     {
         ObjectDisposedException.ThrowIf(DisposeCount != 0, this);
         ReleaseNativeObjects();
@@ -180,7 +191,8 @@ internal sealed class MediaVideoReader : IDisposable
         try
         {
             _activeToken = cancellationToken;
-            _demuxer = new MediaDemuxer();
+            _take = take;
+            _demuxer = demuxer;
             var opened = _demuxer.Open(path, cancellationToken);
             if (!opened.Succeeded)
             {
@@ -299,11 +311,11 @@ internal sealed class MediaVideoReader : IDisposable
 
                 if (next == DecodeAction.Send)
                 {
-                    int sent = _demuxer.SendPacket(_decoderContext);
+                    int sent = _queued?.Send(_decoderContext) ?? _demuxer.SendPacket(_decoderContext);
                     if (sent == 0)
                     {
                         // 送入成功后才解除包引用。
-                        _demuxer.UnrefPacket();
+                        ReturnPacket();
                         _packetPending = false;
                         _decoderNeedsInput = false;
                         InvokeStage(MediaDecodeStage.TargetPacketSent);
@@ -322,7 +334,7 @@ internal sealed class MediaVideoReader : IDisposable
                     if (sent == ffmpeg.AVERROR_EOF)
                     {
                         // 解码器已进入排空，不会再接受输入，这个包作废。
-                        _demuxer.UnrefPacket();
+                        ReturnPacket();
                         _packetPending = false;
                         _drainSent = true;
                         next = DecodeAction.Receive;
@@ -393,12 +405,23 @@ internal sealed class MediaVideoReader : IDisposable
         _pool.Close();
     }
 
+    /// <summary>
+    ///     <para>包被接受或拒绝后归还，暂忙时仍保留同一个包。</para>
+    ///     <para>Returns accepted or rejected packets while retaining the same packet on backpressure.</para>
+    /// </summary>
+    private void ReturnPacket()
+    {
+        if (_queued == null) _demuxer.UnrefPacket();
+        else _queued.Dispose();
+        _queued = null;
+    }
+
     // 读到目标包时置位 _packetPending 并返回；读到非目标包时解除引用后继续；输入结束时置位 _inputEof 并返回。
     private void ReadPacket(CancellationToken cancellationToken)
     {
         while (true)
         {
-            int? index = _demuxer.ReadPacket(cancellationToken);
+            int? index = _take == null ? _demuxer.ReadPacket(cancellationToken) : (_queued = _take())?.Index;
             if (index == null)
             {
                 _inputEof = true;
@@ -407,13 +430,13 @@ internal sealed class MediaVideoReader : IDisposable
             }
             if (index != _targetIndex)
             {
-                _demuxer.UnrefPacket();
+                ReturnPacket();
                 continue;
             }
 
             _packetPending = true;
             InvokeStage(MediaDecodeStage.TargetPacketRead);
-            int flags = _demuxer.Flags;
+            int flags = _queued?.Flags ?? _demuxer.Flags;
             if ((flags & ffmpeg.AV_PKT_FLAG_CORRUPT) != 0)
                 throw new InvalidDataException($"Video stream {_targetIndex} packet has AV_PKT_FLAG_CORRUPT (flags=0x{flags:X}).");
             return;
@@ -438,7 +461,14 @@ internal sealed class MediaVideoReader : IDisposable
         Release(ref _frame, "frame", static (ref nint handle) => av_frame_free(ref handle));
         Release(ref _decoderContext, "decoder context", static (ref nint handle) => avcodec_free_context(ref handle));
 
-        if (_demuxer != null)
+        _queued?.Dispose();
+        _queued = null;
+        if (_take != null)
+        {
+            _take = null;
+            _demuxer = null!;
+        }
+        else if (_demuxer != null)
         {
             _demuxer.Dispose();
             CleanupFault ??= _demuxer.CleanupFault;

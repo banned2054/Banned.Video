@@ -95,17 +95,17 @@ internal sealed class MediaAudioDecoder : IDisposable
     ///     <para>同步消费当前包，调用方始终负责在返回或异常后归还包。</para>
     ///     <para>Consumes the current packet synchronously, leaving its return to the caller even on failure.</para>
     /// </summary>
-    internal void DecodePacket(Action<DecodedAudioBlock> emit)
+    internal void DecodePacket(Action<DecodedAudioBlock> emit, MediaPacket? packet = null)
     {
         ObjectDisposedException.ThrowIf(_context == 0, this);
         ArgumentNullException.ThrowIfNull(emit);
-        if (_draining || _owner.PacketIndex != StreamIndex) throw new InvalidOperationException("Unexpected audio packet.");
-        if ((_owner.Flags & ffmpeg.AV_PKT_FLAG_CORRUPT) != 0)
+        if (_draining || (packet?.Index ?? _owner.PacketIndex) != StreamIndex) throw new InvalidOperationException("Unexpected audio packet.");
+        if (((packet?.Flags ?? _owner.Flags) & ffmpeg.AV_PKT_FLAG_CORRUPT) != 0)
         {
             CorruptPackets++;
             return;
         }
-        Send(false, emit);
+        Send(false, emit, packet);
     }
 
     /// <summary>
@@ -127,11 +127,11 @@ internal sealed class MediaAudioDecoder : IDisposable
     ///     <para>遇到背压先接收再重送原包，空包只成功发送一次。</para>
     ///     <para>Receives before retrying the same packet on backpressure and accepts the drain signal once.</para>
     /// </summary>
-    private void Send(bool drain, Action<DecodedAudioBlock> emit)
+    private void Send(bool drain, Action<DecodedAudioBlock> emit, MediaPacket? packet = null)
     {
         while (true)
         {
-            int status = drain ? avcodec_send_packet(_context, 0) : _owner.SendPacket(_context);
+            int status = drain ? avcodec_send_packet(_context, 0) : packet?.Send(_context) ?? _owner.SendPacket(_context);
             if (status == Again)
             {
                 if (!Receive(false, emit)) throw new InvalidDataException("Audio decoder stalled.");
