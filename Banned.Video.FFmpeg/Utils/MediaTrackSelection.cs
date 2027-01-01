@@ -31,6 +31,29 @@ internal readonly record struct MediaTrackSelectionResult(
 internal static class MediaTrackSelection
 {
     /// <summary>
+    ///     <para>先试默认音轨，再按索引试选，保留每次拒绝原因。无音轨时返回负索引且无故障。</para>
+    ///     <para>Tries default audio first, then stream order, retaining rejections. No audio yields a negative index without failure.</para>
+    /// </summary>
+    internal static MediaTrackSelectionResult SelectAudio(
+        IReadOnlyList<MediaTrackInfo> tracks, Func<MediaTrackInfo, bool> hasDecoder,
+        Func<MediaTrackInfo, MediaTrackRejectionReason?> tryOpenDecoder)
+    {
+        List<MediaTrackRejection> rejected = [];
+        var candidates = tracks.Where(t => t.Kind == MediaTrackKind.Audio)
+                               .OrderByDescending(t => t.IsDefault).ThenBy(t => t.Index);
+        foreach (var track in candidates)
+        {
+            var reason = hasDecoder(track) ? tryOpenDecoder(track) : MediaTrackRejectionReason.NoDecoder;
+            if (reason is null) return new MediaTrackSelectionResult(track.Index, rejected.AsReadOnly(), MediaErrorKind.None);
+            string detail = reason == MediaTrackRejectionReason.InvalidParameters
+                ? $"{track.CodecName} audio parameters are invalid" : Describe(track, reason.Value);
+            rejected.Add(new MediaTrackRejection(track.Index, reason.Value, detail));
+        }
+        var failure = rejected.Count == 0 ? MediaErrorKind.None : Classify(rejected.Select(r => r.Reason).ToList());
+        return new MediaTrackSelectionResult(-1, rejected.AsReadOnly(), failure);
+    }
+
+    /// <summary>
     ///     <para>按固定优先级在视频轨候选中试选，逐条记录排除原因。</para>
     ///     <para>Trials video track candidates in the fixed priority order and records the reason for every rejection.</para>
     /// </summary>

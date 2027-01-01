@@ -17,12 +17,54 @@ namespace Banned.Video.Tests;
 [TestFixture]
 public sealed class MediaVideoReaderTests
 {
+    /// <summary><para>单次打开后逐包分派两轨，取消与重复释放不遗留借用。</para>
+    /// <para>Dispatches both streams after one open and checks cancellation and repeated disposal.</para></summary>
+    [Test]
+    public void DemuxerReturnsBothStreams()
+    {
+        string path = M8MediaSamples.S02LongAudio();
+        using var demux = new MediaDemuxer();
+        Assert.That(demux.Open(path, default).Succeeded, Is.True);
+        Assert.Throws<InvalidOperationException>(() => demux.Open(path, default));
+        Assert.Throws<OperationCanceledException>(() => demux.ReadPacket(new CancellationToken(true)));
+        int[] counts = new int[2];
+        while (demux.ReadPacket(default) is int index)
+        {
+            if (counts[index]++ == 0) Assert.Throws<InvalidOperationException>(() => demux.ReadPacket(default));
+            demux.UnrefPacket();
+        }
+        Assert.That(counts, Is.All.Positive);
+        demux.Dispose();
+        Assert.That(demux.CleanupFault, Is.Null);
+        Assert.Throws<ObjectDisposedException>(() => demux.ReadPacket(default));
+    }
+
+    /// <summary><para>默认音轨优先，失败后按索引回退。</para>
+    /// <para>Prefers default audio and falls back in index order on failure.</para></summary>
+    [Test]
+    public void AudioSelectionRecordsRejections()
+    {
+        var first = new MediaTrackInfo(0, MediaTrackKind.Audio, "pcm", 1, false, false, null, 1, 48000, null, null);
+        MediaTrackInfo[] tracks = [first with { Index = 1 }, first, first with { Index = 2, IsDefault = true }];
+        Assert.That(MediaTrackSelection.SelectAudio(tracks, _ => true, _ => null).SelectedIndex, Is.EqualTo(2));
+        var fallback = MediaTrackSelection.SelectAudio(tracks, t => t.Index != 0,
+            t => t.IsDefault ? MediaTrackRejectionReason.DecoderOpenFailed : null);
+        Assert.That(fallback.SelectedIndex, Is.EqualTo(1));
+        Assert.That(fallback.Rejected.Select(r => r.Reason),
+                    Is.EqualTo(new[] { MediaTrackRejectionReason.DecoderOpenFailed, MediaTrackRejectionReason.NoDecoder }));
+    }
+
     /// <summary>
     ///     <para>仅在目标包读取回调内访问当前包。</para>
     ///     <para>Accesses the current packet only during the target packet callback.</para>
     /// </summary>
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_packet")]
-    private static extern ref nint CurrentPacket(MediaVideoReader reader);
+    private static extern ref nint CurrentPacket(MediaDemuxer demuxer);
+
+    /// <summary><para>定位损坏注入的包所有者。</para>
+    /// <para>Locates the packet owner for corruption injection.</para></summary>
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_demuxer")]
+    private static extern ref MediaDemuxer PacketOwner(MediaVideoReader reader);
 
     /// <summary>
     ///     <para>仅在收帧回调内访问接收帧。</para>
@@ -48,7 +90,7 @@ public sealed class MediaVideoReaderTests
         reader.SetStageHook(stage =>
         {
             if (stage != target) return;
-            nint owner = packet ? CurrentPacket(reader) : CurrentFrame(reader);
+            nint owner = packet ? CurrentPacket(PacketOwner(reader)) : CurrentFrame(reader);
             int offset = packet ? (int)Marshal.OffsetOf<AVPacket>(nameof(AVPacket.flags))
                 : (int)Marshal.OffsetOf<AVFrame>(decodeError ? nameof(AVFrame.decode_error_flags) : nameof(AVFrame.flags));
             int mask = packet ? ffmpeg.AV_PKT_FLAG_CORRUPT

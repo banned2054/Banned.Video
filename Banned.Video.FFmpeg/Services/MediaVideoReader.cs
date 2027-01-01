@@ -4,6 +4,7 @@ using Banned.Video.FFmpeg.Models;
 using Banned.Video.FFmpeg.Utils;
 using FFmpeg.AutoGen.Abstractions;
 using static Banned.Video.FFmpeg.Utils.FFmpegNative;
+using static Banned.Video.FFmpeg.MediaDemuxer;
 
 namespace Banned.Video.FFmpeg;
 
@@ -34,16 +35,13 @@ internal sealed class MediaVideoReader : IDisposable
     ///     <para>允许解复用的容器格式（FFmpeg 公开解复用器名称，逗号分隔）。</para>
     ///     <para>Container formats allowed for demuxing (FFmpeg public demuxer names, comma separated).</para>
     /// </summary>
-    internal const string AllowedFormats = "yuv4mpegpipe,matroska,webm,mov,mp4,m4a,m4v,3gp,3g2,mj2";
+    internal const string AllowedFormats = MediaDemuxer.AllowedFormats;
 
     /// <summary>
     ///     <para>允许访问的协议，只允许本地文件。</para>
     ///     <para>Protocols allowed for access; local files only.</para>
     /// </summary>
-    internal const string AllowedProtocols = "file";
-
-    private const int ErrorTextCapacity = 128;
-    private const int ProbeBufferBytes = 64 * 1024;
+    internal const string AllowedProtocols = MediaDemuxer.AllowedProtocols;
 
     /// <summary>
     ///     <para>解码器「暂时没有输出」与「暂不接受输入」的返回值，即 FFmpeg 公开头文件 <c>libavutil/error.h</c> 的 <c>AVERROR(EAGAIN)</c>。</para>
@@ -61,7 +59,8 @@ internal sealed class MediaVideoReader : IDisposable
     /// </remarks>
     private static readonly int Again = ffmpeg.AVERROR(ffmpeg.EAGAIN);
 
-    private nint _input, _decoder, _decoderContext, _packet, _frame;
+    private MediaDemuxer _demuxer = null!;
+    private nint _decoder, _decoderContext, _frame;
     private int _targetIndex = -1;
     private int _openedDecoderCount;
     private int _openedFrameDelay;
@@ -72,7 +71,7 @@ internal sealed class MediaVideoReader : IDisposable
     private (int Numerator, int Denominator) _streamTimeBase;
     private (int Numerator, int Denominator) _nominalRate;
     private bool _inputEof, _drainSent, _packetPending, _decoderNeedsInput;
-    private bool _hasTerminal, _interruptInstalled;
+    private bool _hasTerminal;
     private MediaError _terminal;
     private MediaReadStatus _terminalStatus;
     private MediaDecodeStage _currentStage;
@@ -82,18 +81,12 @@ internal sealed class MediaVideoReader : IDisposable
     private CancellationToken _activeToken;
     private MediaError _decoderFailure;
 
-    // 中断回调委托由本字段强引用，防止原生代码回调期间被回收；对应的函数指针每个实例只生成一次。
-    private readonly MediaInterruptCallback _interruptCallback;
-    private readonly nint _interruptPointer;
-
     /// <summary>
     ///     <para>创建尚未打开任何输入的会话。</para>
     ///     <para>Creates a session that has not opened any input yet.</para>
     /// </summary>
     public MediaVideoReader()
     {
-        _interruptCallback = Interrupt;
-        _interruptPointer = Marshal.GetFunctionPointerForDelegate(_interruptCallback);
     }
 
     /// <summary>
@@ -186,64 +179,16 @@ internal sealed class MediaVideoReader : IDisposable
         var stage = "ValidateInput";
         try
         {
-            if (cancellationToken.IsCancellationRequested)
-                return FailOpen(MediaErrorKind.Canceled, "Open was canceled.", stage);
-            if (ValidateLocalPath(path, out var fullPath) is { } reason)
-                return FailOpen(MediaErrorKind.RejectedInput, reason, stage);
-
-            stage = "Binding";
-            FFmpegLibraries.Load();
-
-            stage = "OpenInput";
-            cancellationToken.ThrowIfCancellationRequested();
-            // 取消令牌同时驱动中断回调，使打开输入与探测流信息期间的阻塞文件读取能被打断。
             _activeToken = cancellationToken;
-            _input = Required(avformat_alloc_context(), nameof(avformat_alloc_context));
-            MediaNativeObjectTracker.Added();
-            InstallInterruptCallback();
-
-            nint options = 0;
-            string? leftover = null;
-            int code;
-            try
+            _demuxer = new MediaDemuxer();
+            var opened = _demuxer.Open(path, cancellationToken);
+            if (!opened.Succeeded)
             {
-                Check(av_dict_set(ref options, "protocol_whitelist", AllowedProtocols, 0), nameof(av_dict_set));
-                Check(av_dict_set(ref options, "format_whitelist", AllowedFormats, 0), nameof(av_dict_set));
-                code = avformat_open_input(ref _input, fullPath, 0, ref options);
-                // 只有打开成功时字典才只剩未被消费的选项；打开失败时调用方传入的字典原样保留，
-                // 此时不能把字典非空当作选项无效，真实原因由返回码给出。
-                if (code >= 0)
-                {
-                    nint entry = av_dict_get(options, string.Empty, 0, ffmpeg.AV_DICT_IGNORE_SUFFIX);
-                    if (entry != 0) leftover = ReadString(Marshal.ReadIntPtr(entry, OffsetOf<AVDictionaryEntry>(nameof(AVDictionaryEntry.key))));
-                }
+                ReleaseNativeObjects();
+                return opened;
             }
-            finally
-            {
-                if (options != 0) av_dict_free(ref options);
-            }
-
-            // 打开失败时原生侧已释放格式上下文并把句柄清零，计数必须同步回落。
-            if (code < 0 && _input == 0) MediaNativeObjectTracker.Released();
-            if (code < 0)
-            {
-                (MediaErrorKind kind, string? detail) = DescribeOpenFailure(code, fullPath);
-                return FailOpen(kind, $"{nameof(avformat_open_input)} failed ({code}).", stage, code, detail);
-            }
-
-            // 走到这里说明打开成功：字典仍有残留即选项名未被消费，必须报错而不是静默忽略。
-            if (leftover is not null)
-                return FailOpen(MediaErrorKind.RejectedInput, $"Option '{leftover}' was not consumed by the demuxer.", stage);
-
-            stage = "StreamInfo";
-            cancellationToken.ThrowIfCancellationRequested();
-            // 保留原生探测补全轨道参数的能力。FFmpeg 在此可能临时打开探测解码器。
-            int info = avformat_find_stream_info(_input, 0);
-            Check(info, nameof(avformat_find_stream_info));
-            cancellationToken.ThrowIfCancellationRequested();
-
             stage = "SelectTrack";
-            MediaTrackSnapshot snapshot = ReadSnapshot();
+            MediaTrackSnapshot snapshot = opened.Tracks!;
             MediaTrackSelectionResult selection = MediaTrackSelection.Select(snapshot.Tracks, HasDecoder, MediaTrackSelection.Inspect, TryOpenDecoder);
             if (selection.SelectedIndex < 0)
                 return FailOpen(selection.Failure, _decoderFailure.Kind == MediaErrorKind.None
@@ -264,8 +209,6 @@ internal sealed class MediaVideoReader : IDisposable
 
             stage = "Allocate";
             cancellationToken.ThrowIfCancellationRequested();
-            _packet = Required(av_packet_alloc(), nameof(av_packet_alloc));
-            MediaNativeObjectTracker.Added();
             _frame = Required(av_frame_alloc(), nameof(av_frame_alloc));
             MediaNativeObjectTracker.Added();
 
@@ -356,11 +299,11 @@ internal sealed class MediaVideoReader : IDisposable
 
                 if (next == DecodeAction.Send)
                 {
-                    int sent = avcodec_send_packet(_decoderContext, _packet);
+                    int sent = _demuxer.SendPacket(_decoderContext);
                     if (sent == 0)
                     {
                         // 送入成功后才解除包引用。
-                        av_packet_unref(_packet);
+                        _demuxer.UnrefPacket();
                         _packetPending = false;
                         _decoderNeedsInput = false;
                         InvokeStage(MediaDecodeStage.TargetPacketSent);
@@ -379,7 +322,7 @@ internal sealed class MediaVideoReader : IDisposable
                     if (sent == ffmpeg.AVERROR_EOF)
                     {
                         // 解码器已进入排空，不会再接受输入，这个包作废。
-                        av_packet_unref(_packet);
+                        _demuxer.UnrefPacket();
                         _packetPending = false;
                         _drainSent = true;
                         next = DecodeAction.Receive;
@@ -455,33 +398,25 @@ internal sealed class MediaVideoReader : IDisposable
     {
         while (true)
         {
-            if (cancellationToken.IsCancellationRequested) throw new OperationCanceledException(cancellationToken);
-
-            int read = av_read_frame(_input, _packet);
-            if (read == 0)
-            {
-                if (Marshal.ReadInt32(_packet, OffsetOf<AVPacket>(nameof(AVPacket.stream_index))) != _targetIndex)
-                {
-                    av_packet_unref(_packet);
-                    continue;
-                }
-
-                _packetPending = true;
-                InvokeStage(MediaDecodeStage.TargetPacketRead);
-                int flags = Marshal.ReadInt32(_packet, OffsetOf<AVPacket>(nameof(AVPacket.flags)));
-                if ((flags & ffmpeg.AV_PKT_FLAG_CORRUPT) != 0)
-                    throw new InvalidDataException($"Video stream {_targetIndex} packet has AV_PKT_FLAG_CORRUPT (flags=0x{flags:X}).");
-                return;
-            }
-
-            if (read == ffmpeg.AVERROR_EOF)
+            int? index = _demuxer.ReadPacket(cancellationToken);
+            if (index == null)
             {
                 _inputEof = true;
                 InvokeStage(MediaDecodeStage.InputEof);
                 return;
             }
+            if (index != _targetIndex)
+            {
+                _demuxer.UnrefPacket();
+                continue;
+            }
 
-            throw new MediaNativeException(read, nameof(av_read_frame));
+            _packetPending = true;
+            InvokeStage(MediaDecodeStage.TargetPacketRead);
+            int flags = _demuxer.Flags;
+            if ((flags & ffmpeg.AV_PKT_FLAG_CORRUPT) != 0)
+                throw new InvalidDataException($"Video stream {_targetIndex} packet has AV_PKT_FLAG_CORRUPT (flags=0x{flags:X}).");
+            return;
         }
     }
 
@@ -497,31 +432,18 @@ internal sealed class MediaVideoReader : IDisposable
         _stageHook?.Invoke(stage);
     }
 
-    private void InstallInterruptCallback()
-    {
-        int offset = OffsetOf<AVFormatContext>(nameof(AVFormatContext.interrupt_callback));
-        Marshal.WriteIntPtr(_input, offset + OffsetOf<AVIOInterruptCB>(nameof(AVIOInterruptCB.callback)), _interruptPointer);
-        Marshal.WriteIntPtr(_input, offset + OffsetOf<AVIOInterruptCB>(nameof(AVIOInterruptCB.opaque)), 0);
-        _interruptInstalled = true;
-    }
-
     private void ReleaseNativeObjects()
     {
-        // 顺序与首帧探测一致：帧 → 包 → 解码器上下文 → 输入上下文；每一步都隔离异常并记录清理故障。
+        // 顺序与首帧探测一致：帧 → 解码器上下文 → 解复用器；每一步都隔离异常并记录清理故障。
         Release(ref _frame, "frame", static (ref nint handle) => av_frame_free(ref handle));
-        Release(ref _packet, "packet", static (ref nint handle) => av_packet_free(ref handle));
         Release(ref _decoderContext, "decoder context", static (ref nint handle) => avcodec_free_context(ref handle));
 
-        if (_input != 0 && _interruptInstalled)
+        if (_demuxer != null)
         {
-            // 先解注册中断回调，再关闭输入，避免关闭期间回调进入已失效的托管目标。
-            int offset = OffsetOf<AVFormatContext>(nameof(AVFormatContext.interrupt_callback));
-            Marshal.WriteIntPtr(_input, offset + OffsetOf<AVIOInterruptCB>(nameof(AVIOInterruptCB.callback)), 0);
-            Marshal.WriteIntPtr(_input, offset + OffsetOf<AVIOInterruptCB>(nameof(AVIOInterruptCB.opaque)), 0);
+            _demuxer.Dispose();
+            CleanupFault ??= _demuxer.CleanupFault;
+            _demuxer = null!;
         }
-
-        _interruptInstalled = false;
-        Release(ref _input, "input context", static (ref nint handle) => avformat_close_input(ref handle));
         _decoder = 0;
         _targetIndex = -1;
         _inputEof = _drainSent = _packetPending = _decoderNeedsInput = false;
@@ -601,7 +523,7 @@ internal sealed class MediaVideoReader : IDisposable
         }
         MediaNativeObjectTracker.Added();
 
-        nint stream = Marshal.ReadIntPtr(Marshal.ReadIntPtr(_input, OffsetOf<AVFormatContext>(nameof(AVFormatContext.streams))), track.Index * IntPtr.Size);
+        nint stream = _demuxer.StreamAt(track.Index);
         nint parameters = Marshal.ReadIntPtr(stream, OffsetOf<AVStream>(nameof(AVStream.codecpar)));
         int code = avcodec_parameters_to_context(_decoderContext, parameters);
         bool parametersFailed = code < 0;
@@ -700,82 +622,6 @@ internal sealed class MediaVideoReader : IDisposable
 
         return current;
     }
-
-    private MediaTrackSnapshot ReadSnapshot()
-    {
-        nint format = Marshal.ReadIntPtr(_input, OffsetOf<AVFormatContext>(nameof(AVFormatContext.iformat)));
-        string formatName = ReadString(Marshal.ReadIntPtr(format, OffsetOf<AVInputFormat>(nameof(AVInputFormat.name)))) ?? "unknown";
-        long containerDuration = Marshal.ReadInt64(_input, OffsetOf<AVFormatContext>(nameof(AVFormatContext.duration)));
-
-        nint streams = Marshal.ReadIntPtr(_input, OffsetOf<AVFormatContext>(nameof(AVFormatContext.streams)));
-        int count = checked((int)(uint)Marshal.ReadInt32(_input, OffsetOf<AVFormatContext>(nameof(AVFormatContext.nb_streams))));
-        var tracks = new MediaTrackInfo[count];
-        for (int i = 0; i < count; i++) tracks[i] = ReadTrack(Marshal.ReadIntPtr(streams, i * IntPtr.Size));
-        return new MediaTrackSnapshot(formatName, ReadString(Marshal.ReadIntPtr(format, OffsetOf<AVInputFormat>(nameof(AVInputFormat.long_name)))),
-                                      containerDuration == ffmpeg.AV_NOPTS_VALUE || containerDuration < 0 ? null : containerDuration, tracks, -1, []);
-    }
-
-    private MediaTrackInfo ReadTrack(nint stream)
-    {
-        nint parameters = Marshal.ReadIntPtr(stream, OffsetOf<AVStream>(nameof(AVStream.codecpar)));
-        var type = (AVMediaType)Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.codec_type)));
-        var codecId = (AVCodecID)Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.codec_id)));
-        int disposition = Marshal.ReadInt32(stream, OffsetOf<AVStream>(nameof(AVStream.disposition)));
-        long duration = Marshal.ReadInt64(stream, OffsetOf<AVStream>(nameof(AVStream.duration)));
-
-        string? language = null;
-        nint entry = av_dict_get(Marshal.ReadIntPtr(stream, OffsetOf<AVStream>(nameof(AVStream.metadata))), "language", 0, 0);
-        if (entry != 0) language = ReadString(Marshal.ReadIntPtr(entry, OffsetOf<AVDictionaryEntry>(nameof(AVDictionaryEntry.value))));
-
-        // 封面以 attached_pic 声明位为准；个别容器只填充 attached_pic 包而不置位，此时以包数据非空补充判定。
-        nint attachedPic = Marshal.ReadIntPtr(stream, OffsetOf<AVStream>(nameof(AVStream.attached_pic)) + OffsetOf<AVPacket>(nameof(AVPacket.data)));
-        bool coverArt = (disposition & ffmpeg.AV_DISPOSITION_ATTACHED_PIC) != 0 || attachedPic != 0;
-
-        MediaVideoTrackInfo? video = null;
-        if (type == AVMediaType.AVMEDIA_TYPE_VIDEO)
-        {
-            int pixelFormat = Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.format)));
-            string pixelFormatName = pixelFormat < 0 ? "none" : ReadString(av_get_pix_fmt_name((AVPixelFormat)pixelFormat)) ?? $"format({pixelFormat})";
-            (int Numerator, int Denominator) sampleAspect = ReadSampleAspect(stream);
-            (int Numerator, int Denominator) nominal = ReadRational(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.framerate)));
-            if (nominal.Numerator <= 0 || nominal.Denominator <= 0) nominal = ReadRational(stream, OffsetOf<AVStream>(nameof(AVStream.avg_frame_rate)));
-
-            // 容器的零延迟无法与「未知」区分，一律记为 -1；选中轨在解码器打开后回填确认值。
-            int delay = Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.video_delay)));
-            video = new MediaVideoTrackInfo(
-                Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.width))),
-                Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.height))),
-                pixelFormatName,
-                MediaPixelFormatMapping.TryMap(pixelFormatName, out MediaPixelFormat mapped, out _) ? mapped : null,
-                sampleAspect.Numerator, sampleAspect.Denominator, nominal.Numerator, nominal.Denominator, delay > 0 ? delay : -1,
-                MediaColorMapping.ImplyFullRange(ReadColor(parameters), pixelFormatName, MediaColorFieldSource.Stream));
-        }
-
-        return new MediaTrackInfo(
-            Marshal.ReadInt32(stream, OffsetOf<AVStream>(nameof(AVStream.index))), MapKind(type),
-            ReadString(avcodec_get_name(codecId)) ?? $"codec({(int)codecId})", (int)codecId,
-            (disposition & ffmpeg.AV_DISPOSITION_DEFAULT) != 0, coverArt, language,
-            Marshal.ReadInt32(stream, OffsetOf<AVStream>(nameof(AVStream.time_base)) + OffsetOf<AVRational>(nameof(AVRational.num))),
-            Marshal.ReadInt32(stream, OffsetOf<AVStream>(nameof(AVStream.time_base)) + OffsetOf<AVRational>(nameof(AVRational.den))),
-            duration == ffmpeg.AV_NOPTS_VALUE || duration < 0 ? null : duration, video);
-    }
-
-    private static MediaTrackKind MapKind(AVMediaType type) => type switch
-    {
-        AVMediaType.AVMEDIA_TYPE_VIDEO       => MediaTrackKind.Video,
-        AVMediaType.AVMEDIA_TYPE_AUDIO      => MediaTrackKind.Audio,
-        AVMediaType.AVMEDIA_TYPE_SUBTITLE   => MediaTrackKind.Subtitle,
-        AVMediaType.AVMEDIA_TYPE_DATA       => MediaTrackKind.Data,
-        AVMediaType.AVMEDIA_TYPE_ATTACHMENT => MediaTrackKind.Attachment,
-        _                                   => MediaTrackKind.Other
-    };
-
-    private static MediaColorInfo ReadColor(nint parameters) => new(
-        MediaColorMapping.MapMatrix(Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.color_space))), MediaColorFieldSource.Stream),
-        MediaColorMapping.MapPrimaries(Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.color_primaries))), MediaColorFieldSource.Stream),
-        MediaColorMapping.MapTransfer(Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.color_trc))), MediaColorFieldSource.Stream),
-        MediaColorMapping.MapRange(Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.color_range))), MediaColorFieldSource.Stream),
-        MediaColorMapping.ChromaLocationName(Marshal.ReadInt32(parameters, OffsetOf<AVCodecParameters>(nameof(AVCodecParameters.chroma_location)))));
 
     /// <summary>
     ///     <para>把接收帧的像素数据独立复制进会话帧池的托管槽，并构造交给调用方的帧；绝不把接收对象指针写入返回的帧。</para>
@@ -881,77 +727,11 @@ internal sealed class MediaVideoReader : IDisposable
 
     private static string? Join(string? first, string? second) => first is null ? second : second is null ? first : first + " " + second;
 
-    private static (int Numerator, int Denominator) ReadRational(nint structure, int offset) => (
-        Marshal.ReadInt32(structure, offset + OffsetOf<AVRational>(nameof(AVRational.num))),
-        Marshal.ReadInt32(structure, offset + OffsetOf<AVRational>(nameof(AVRational.den))));
-
-    // 流级像素宽高比取自 AVStream.sample_aspect_ratio：容器的取值落在流的字段上，编解码参数里的副本在本机
-    // FFmpeg 版本恒为未知。未指定的写法不统一（0/1 或 0/0），统一归一为 0/0 表示未知，与明确的 1:1 区分。
-    private static (int Numerator, int Denominator) ReadSampleAspect(nint stream)
-    {
-        (int numerator, int denominator) = ReadRational(stream, OffsetOf<AVStream>(nameof(AVStream.sample_aspect_ratio)));
-        return MediaColorMapping.Reduce(numerator, denominator);
-    }
-
-    private static int OffsetOf<T>(string field) where T : struct => (int)Marshal.OffsetOf<T>(field);
-
-    private static string? ReadString(nint pointer) => pointer == 0 ? null : Marshal.PtrToStringUTF8(pointer);
-
-    private static nint Required(nint handle, string source) => handle != 0 ? handle : throw new InvalidDataException($"{source} returned null.");
-
     /// <summary>
     ///     <para>原生调用失败时保留函数名和返回码。</para>
     ///     <para>Preserves the function name and return code when a native call fails.</para>
     /// </summary>
-    internal static void Check(int code, string function)
-    {
-        if (code < 0) throw new MediaNativeException(code, function);
-    }
-
-    private static bool IsExpected(Exception error) =>
-        error is MediaFrameFormatException or MediaNativeException or
-               IOException or OperationCanceledException or InvalidDataException or NotSupportedException or InvalidOperationException or
-               ArgumentException or DllNotFoundException or BadImageFormatException or EntryPointNotFoundException or KeyNotFoundException or
-               TypeInitializationException or MarshalDirectiveException or OverflowException or UnauthorizedAccessException;
-
-    // 打开失败的分类：中断为取消；探测到不允许的容器格式（播放列表等）为拒绝输入；
-    // 其余按返回码区分数据无效与读取失败。细节一律带 av_strerror 原文，不把打开失败笼统归为白名单问题。
-    private static (MediaErrorKind Kind, string? Detail) DescribeOpenFailure(int code, string fullPath)
-    {
-        string text = DescribeError(code);
-        if (code == ffmpeg.AVERROR_EXIT) return (MediaErrorKind.Canceled, text);
-
-        string? name = ProbeFormatName(fullPath);
-        if (name is not null && !IsAllowedFormat(name))
-            return (MediaErrorKind.RejectedInput, $"Container format '{name}' is not in the allowed list. {text}");
-        return code == ffmpeg.AVERROR_INVALIDDATA ? (MediaErrorKind.InvalidData, text) : (MediaErrorKind.IoError, text);
-    }
-
-    private static MediaErrorKind ClassifyException(Exception error, string stage) => error switch
-    {
-        OperationCanceledException => MediaErrorKind.Canceled,
-        FileNotFoundException or InvalidDataException when stage == "Binding" => MediaErrorKind.NativeLibraryUnavailable,
-        DllNotFoundException or BadImageFormatException or EntryPointNotFoundException => MediaErrorKind.NativeLibraryUnavailable,
-        IOException or UnauthorizedAccessException => MediaErrorKind.IoError,
-        InvalidDataException => MediaErrorKind.InvalidData,
-        ArgumentOutOfRangeException or OverflowException => MediaErrorKind.InvalidParameters,
-        _ => MediaErrorKind.Unknown
-    };
-
-    private static string DescribeError(int code)
-    {
-        nint buffer = Marshal.AllocHGlobal(ErrorTextCapacity);
-        try
-        {
-            for (int i = 0; i < ErrorTextCapacity; i++) Marshal.WriteByte(buffer, i, 0);
-            if (av_strerror(code, buffer, (nuint)ErrorTextCapacity) < 0) return $"error {code}";
-            return Marshal.PtrToStringUTF8(buffer) ?? $"error {code}";
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
-        }
-    }
+    internal static void Check(int code, string function) => MediaDemuxer.Check(code, function);
 
     private static string? DescribeRejections(IReadOnlyList<MediaTrackRejection> rejected)
     {
@@ -966,103 +746,6 @@ internal sealed class MediaVideoReader : IDisposable
         return text.ToString();
     }
 
-    /// <summary>
-    ///     <para>判断探测到的容器格式是否在允许清单内；格式的公开名称可含逗号分隔的别名，任一别名命中即视为允许。</para>
-    ///     <para>Decides whether a probed container format is in the allowed list; a public format name may list comma separated aliases and any matching alias counts as allowed.</para>
-    /// </summary>
-    private static bool IsAllowedFormat(string probedName)
-    {
-        foreach (string alias in probedName.Split(','))
-            if (AllowedFormats.Split(',').Contains(alias, StringComparer.Ordinal)) return true;
-        return false;
-    }
-
-    /// <summary>
-    ///     <para>只做格式探测而不执行解复用器的打开流程，用于在打开失败时报告实际探测到的容器格式。</para>
-    ///     <para>Probes the format without running the demuxer open sequence, to report the actual container format when an open fails.</para>
-    /// </summary>
-    /// <remarks>
-    ///     <para>
-    ///         <c>av_probe_input_format</c> 按「是否已打开」分两类解复用器：未打开时只凭文件名判断不需要自行 I/O 的
-    ///         解复用器（如 concat），已打开时用已读数据判断其余解复用器（如 HLS、DASH）。播放列表类输入两者都可能，
-    ///         所以先按内容再按文件名各探测一次；全程只读取这一个文件，不扫描同目录。
-    ///     </para>
-    ///     <para>
-    ///         <c>av_probe_input_format</c> splits demuxers by whether the input is already open: when not open it decides only by
-    ///         filename for demuxers that need no I/O of their own (such as concat), and when open it uses the data already read for
-    ///         all others (such as HLS and DASH). Playlist-like input may be either, so the data is probed first and the filename
-    ///         second; only this one file is read and the directory is never scanned.
-    ///     </para>
-    /// </remarks>
-    private static string? ProbeFormatName(string fullPath)
-    {
-        try
-        {
-            using var file = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            var buffer = new byte[ProbeBufferBytes + ffmpeg.AVPROBE_PADDING_SIZE];
-            int read = file.Read(buffer.AsSpan(0, ProbeBufferBytes));
-            nint probe = Marshal.AllocHGlobal(Marshal.SizeOf<AVProbeData>());
-            nint data = Marshal.AllocHGlobal(buffer.Length);
-            nint name = 0;
-            try
-            {
-                // 探测接口按 UTF-8 读取文件名，自行写入以零结尾的原生字符串。
-                byte[] nameBytes = Encoding.UTF8.GetBytes(fullPath);
-                name = Marshal.AllocHGlobal(nameBytes.Length + 1);
-                Marshal.Copy(nameBytes, 0, name, nameBytes.Length);
-                Marshal.WriteByte(name, nameBytes.Length, 0);
-                Marshal.Copy(buffer, 0, data, buffer.Length);
-                Marshal.WriteIntPtr(probe, OffsetOf<AVProbeData>(nameof(AVProbeData.filename)), name);
-                Marshal.WriteIntPtr(probe, OffsetOf<AVProbeData>(nameof(AVProbeData.buf)), data);
-                Marshal.WriteInt32(probe, OffsetOf<AVProbeData>(nameof(AVProbeData.buf_size)), read);
-                Marshal.WriteIntPtr(probe, OffsetOf<AVProbeData>(nameof(AVProbeData.mime_type)), 0);
-                return NameOf(av_probe_input_format(probe, 1)) ?? NameOf(av_probe_input_format(probe, 0));
-            }
-            finally
-            {
-                if (name != 0) Marshal.FreeHGlobal(name);
-                Marshal.FreeHGlobal(data);
-                Marshal.FreeHGlobal(probe);
-            }
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-
-        static string? NameOf(nint format) =>
-            format == 0 ? null : ReadString(Marshal.ReadIntPtr(format, OffsetOf<AVInputFormat>(nameof(AVInputFormat.name))));
-    }
-
-    /// <summary>
-    ///     <para>校验本地文件路径，返回拒绝原因，成功时返回 null。</para>
-    ///     <para>Validates a local file path and returns the rejection reason or null on success.</para>
-    /// </summary>
-    private static string? ValidateLocalPath(string path, out string fullPath)
-    {
-        // 播放列表与间接外部资源由协议和格式白名单拦截。
-        fullPath = string.Empty;
-        if (string.IsNullOrWhiteSpace(path)) return "The input path is empty.";
-        if (path.Contains("://", StringComparison.Ordinal)) return "URL-style input is not allowed.";
-        if (path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal))
-            return "UNC and device paths are not allowed.";
-        if (path.StartsWith("/dev/", StringComparison.Ordinal) || path.StartsWith("/proc/", StringComparison.Ordinal))
-            return "Device and pseudo-filesystem paths are not allowed.";
-        if (!Path.IsPathFullyQualified(path)) return "The input path must be fully qualified.";
-
-        try
-        {
-            fullPath = Path.GetFullPath(path);
-        }
-        catch (Exception error) when (error is ArgumentException or PathTooLongException or NotSupportedException)
-        {
-            return $"The input path is invalid: {error.Message}";
-        }
-
-        // File.Exists 对目录返回 false，因此目录在此时同样被拒绝。
-        return File.Exists(fullPath) ? null : $"Missing local file: {fullPath}";
-    }
-
     private delegate void RefReleaser(ref nint handle);
 
     /// <summary>
@@ -1070,24 +753,4 @@ internal sealed class MediaVideoReader : IDisposable
     ///     <para>Native action performed in one iteration of the decoding loop.</para>
     /// </summary>
     private enum DecodeAction { Receive, Send, Read, Drain }
-
-    /// <summary>
-    ///     <para>打开输入或读取数据包时的原生失败，保留 FFmpeg 的错误码以便映射为具体错误类别。</para>
-    ///     <para>Native failure while opening input or reading a packet, keeping the FFmpeg error code so it can be mapped to a specific error category.</para>
-    /// </summary>
-    private sealed class MediaNativeException(int code, string function) : Exception($"{function} failed ({code}).")
-    {
-        /// <summary>
-        ///     <para>原生返回码对应的错误类别。</para>
-        ///     <para>Error category corresponding to the native return code.</para>
-        /// </summary>
-        internal MediaErrorKind Kind => Code == ffmpeg.AVERROR_EXIT ? MediaErrorKind.Canceled
-            : Code == ffmpeg.AVERROR_INVALIDDATA ? MediaErrorKind.InvalidData : MediaErrorKind.IoError;
-
-        /// <summary>
-        ///     <para>FFmpeg 返回的原始错误码。</para>
-        ///     <para>Original error code returned by FFmpeg.</para>
-        /// </summary>
-        internal int Code { get; } = code;
-    }
 }
