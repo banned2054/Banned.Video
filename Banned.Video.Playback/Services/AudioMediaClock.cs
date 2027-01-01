@@ -69,6 +69,14 @@ internal sealed class AudioMediaClock : IMediaClockSource
     private long _generationFloor;
     private long _sampleFrame, _sampleTime, _sampleLimit, _media;
     private bool _sampled;
+    private bool _handoffPaused;
+    private long _retiredContent;
+
+    /// <summary>
+    ///     <para>本锚点以来实测播放头经过的内容帧数，排除欠载段。</para>
+    ///     <para>Measured content frames since anchoring, excluding underrun segments.</para>
+    /// </summary>
+    internal long MeasuredContentFrames { get; private set; }
 
     /// <summary>
     ///     <para>注入共同原点与单调时钟，默认允许一百毫秒采样间隔。</para>
@@ -98,7 +106,7 @@ internal sealed class AudioMediaClock : IMediaClockSource
     /// <inheritdoc />
     public bool TryGetMediaTicks(out long ticks)
     {
-        ticks = _segments.Count == 0 ? 0 : Now;
+        ticks = _segments.Count == 0 && State != AudioClockState.Monotonic ? 0 : Now;
         return State is AudioClockState.Running or AudioClockState.Paused or AudioClockState.Monotonic;
     }
 
@@ -117,9 +125,9 @@ internal sealed class AudioMediaClock : IMediaClockSource
     {
         get
         {
-            if (_segments.Count == 0) throw new InvalidOperationException("Missing audio anchor.");
             Int128 age = (Int128)_clock.Now - _sampleTime;
-            if (State == AudioClockState.Monotonic) return checked((long)(_media + age));
+            if (State == AudioClockState.Monotonic) return _handoffPaused ? _media : checked((long)(_media + age));
+            if (_segments.Count == 0) throw new InvalidOperationException("Missing audio anchor.");
             if (State is not (AudioClockState.Running or AudioClockState.InvalidSample or AudioClockState.Waiting)) return _media;
             if (age < 0 || age > _timeout)
             {
@@ -149,6 +157,7 @@ internal sealed class AudioMediaClock : IMediaClockSource
         _segments.Enqueue(first);
         _tail = first;
         _sampled = false;
+        MeasuredContentFrames = _retiredContent = 0;
         _sampleTime = _clock.Now;
         _sampleFrame = first.StartFrame;
         _media = first.Map(first.StartFrame, OriginTicks);
@@ -221,7 +230,13 @@ internal sealed class AudioMediaClock : IMediaClockSource
         if (frame < _segments.Peek().StartFrame) return Freeze(AudioClockState.PositionJump);
 
         // 只有实测位置可以淘汰旧段，插值不能改变可校正范围。
-        while (_segments.Count > 1 && _segments.Peek().EndFrame <= frame) _segments.Dequeue();
+        while (_segments.Count > 1 && _segments.Peek().EndFrame <= frame)
+        {
+            var past = _segments.Dequeue();
+            if (!past.IsUnderrun) _retiredContent += past.FrameCount;
+        }
+        var current = _segments.Peek();
+        MeasuredContentFrames = _retiredContent + (current.IsUnderrun ? 0 : frame - current.StartFrame);
         _sampled = true;
         _sampleFrame = frame;
         _sampleTime = sample.SampledAtClockTicks;
@@ -237,10 +252,52 @@ internal sealed class AudioMediaClock : IMediaClockSource
     /// </summary>
     internal void Handoff()
     {
-        if (State is not (AudioClockState.Running or AudioClockState.Paused) || _sampleFrame != _tail.EndFrame)
+        if (State is not (AudioClockState.Running or AudioClockState.Paused) || !AtContentEnd())
             throw new InvalidOperationException("Audio tail not confirmed.");
+        StartMonotonic(_media);
+    }
+
+    /// <summary>
+    ///     <para>尾部仅余欠载补零时有效内容已播完。</para>
+    ///     <para>Content is complete when only trailing underrun silence remains.</para>
+    /// </summary>
+    private bool AtContentEnd() => _sampleFrame == _tail.EndFrame ||
+        (_sampled && _segments.Peek().IsUnderrun && _segments.Peek().EndMediaTicks == _tail.EndMediaTicks);
+
+    /// <summary>
+    ///     <para>设备失效时撤销旧映射，等待重新锚定。</para>
+    ///     <para>Revokes stale mappings on device loss until reanchored.</para>
+    /// </summary>
+    internal void Invalidate()
+    {
+        _segments.Clear();
+        State = AudioClockState.GenerationChanged;
+    }
+
+    /// <summary>
+    ///     <para>从已确认的末端或空音轨起点启动单调钟。</para>
+    ///     <para>Starts monotonic time at a confirmed end or empty track origin.</para>
+    /// </summary>
+    internal void StartMonotonic(long mediaTicks)
+    {
+        if (_segments.Count != 0 && !AtContentEnd())
+            throw new InvalidOperationException("Audio tail not confirmed.");
+        _media = mediaTicks;
         _sampleTime = _clock.Now;
         State = AudioClockState.Monotonic;
+        _handoffPaused = false;
+    }
+
+    /// <summary>
+    ///     <para>移交后从单调时间中扣除暂停区间。</para>
+    ///     <para>Excludes pauses from monotonic time after handoff.</para>
+    /// </summary>
+    internal void PauseHandoff(bool paused)
+    {
+        if (State != AudioClockState.Monotonic || paused == _handoffPaused) return;
+        _media = Now;
+        _sampleTime = _clock.Now;
+        _handoffPaused = paused;
     }
 
     /// <summary>

@@ -138,6 +138,20 @@ internal sealed class SimulatedAudioOutput : IAudioOutput
     }
 
     /// <summary>
+    ///     <para>模拟设备提前填入欠载静音，播放头尚未经过。</para>
+    ///     <para>Queues underrun silence ahead of the playback head.</para>
+    /// </summary>
+    internal void QueueUnderrun(long generation, int frames)
+    {
+        lock (_gate)
+        {
+            RequireOpen(generation);
+            ArgumentOutOfRangeException.ThrowIfNegative(frames);
+            (_queued, _underruns) = (checked(_queued + frames), checked(_underruns + frames));
+        }
+    }
+
+    /// <summary>
     ///     <para>注入无效位置，直到下一次运行推进。</para>
     ///     <para>Injects an invalid position until the next running advance.</para>
     /// </summary>
