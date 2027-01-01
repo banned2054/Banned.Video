@@ -58,6 +58,19 @@ internal interface IAudioOutput
 }
 
 /// <summary>
+///     <para>输出端的运行时增益与静音控制，供系统中断策略压低或恢复实际 PCM 幅度。</para>
+///     <para>Runtime gain and mute control on an output, allowing interruption policies to duck or restore actual PCM amplitude.</para>
+/// </summary>
+internal interface IAudioGainControl
+{
+    /// <summary>
+    ///     <para>设置零到一的增益倍率与静音状态，由输出端平滑渐变生效。</para>
+    ///     <para>Sets a gain multiplier from zero to one and mute state, applied with a smooth ramp by the output.</para>
+    /// </summary>
+    void SetGain(float multiplier, bool muted = false);
+}
+
+/// <summary>
 ///     <para>设备关闭与恢复的通用失败分类，不依赖具体平台类型。</para>
 ///     <para>Platform-neutral failure classification for device closing and recovery.</para>
 /// </summary>
