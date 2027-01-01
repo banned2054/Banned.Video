@@ -90,6 +90,10 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         }
     }
 
+    /// <summary><para>当前代次的设备失效分类，健康时为 None。</para>
+    /// <para>Classified device failure of the current generation, or None when healthy.</para></summary>
+    internal WasapiFailureKind FailureKind => WasapiErrors.Classify(_failure);
+
     /// <summary><para>取消打开时也须等待所有者线程退出。</para>
     /// <para>Waits for owner exit even on open cancellation.</para></summary>
     private async ValueTask<AudioFormat> AwaitOpen(Task<AudioFormat> ready, long generation, CancellationToken token)
@@ -184,12 +188,20 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         }
     }
 
-    /// <summary><para>暂停并保留设备与软件队列。</para>
-    /// <para>Pauses and preserves device and software queues.</para></summary>
+    /// <summary><para>暂停并保留设备与软件队列；设备已故障时只唤醒所有者线程退出。</para>
+    /// <para>Pauses while preserving queues; on a failed device only wakes the owner thread to exit.</para></summary>
     public void Pause(long generation)
     {
         lock (_gate)
         {
+            if (_thread == null || generation != _generation) throw new InvalidOperationException("Inactive generation.");
+            if (_failure != null && WasapiErrors.IsRecoverable(_failure))
+            {
+                // 设备失效时不再等待停流确认，避免阻塞后续隔离与关闭。
+                _closing = true;
+                if (_ring != null) _endpoint.Wake();
+                return;
+            }
             Require(generation);
             Invoke(Stop);
         }
@@ -310,6 +322,7 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         }
         catch (Exception error)
         {
+            // 保留原始 HRESULT，供路由控制器区分设备失效与格式/占用失败。
             _failure = error;
             ready.TrySetException(error);
             _drain?.TrySetException(error);

@@ -198,6 +198,8 @@ internal sealed class AudioMediaClock : IMediaClockSource
         if (NeedsReanchor) return false;
 
         long now = _clock.Now;
+        // 同代重锚也要隔离在新锚点之前采集的旧位置，迟到的无效快照不得冻结新锚点。
+        if (sample.SampledAtClockTicks < _sampleTime) return false;
         if (State is AudioClockState.Running or AudioClockState.InvalidSample or AudioClockState.Waiting &&
             (Int128)now - _sampleTime > _timeout) return Freeze(AudioClockState.TimedOut);
         if (!sample.IsValid ||
@@ -205,8 +207,6 @@ internal sealed class AudioMediaClock : IMediaClockSource
             sample.Position < 0 ||
             sample.Frequency <= 0 ||
             sample.SampledAtClockTicks > now) return Freeze(AudioClockState.InvalidSample);
-        // 同代重锚也要隔离在新锚点之前采集的旧位置。
-        if (sample.SampledAtClockTicks < _sampleTime) return false;
         if ((Int128)now - sample.SampledAtClockTicks > _timeout) return Freeze(AudioClockState.TimedOut);
 
         int rate = _tail.SampleRate;

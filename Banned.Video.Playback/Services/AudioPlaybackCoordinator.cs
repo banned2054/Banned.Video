@@ -10,8 +10,10 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
 {
     private readonly object _gate = new();
     private readonly IAudioOutput _output;
-    private readonly AudioFormat _format;
-    private readonly byte[] _window;
+    private readonly IPlaybackClock _time;
+    private readonly Func<AudioFormat, AudioFormat, ReadOnlyMemory<byte>, byte[]>? _replayConverter;
+    private AudioFormat _format;
+    private byte[] _window;
     private readonly CancellationTokenSource _stop = new();
     private readonly AudioMediaClock _clock;
     private long _generation, _written, _confirmed, _deviceBase, _sent, _zeros;
@@ -23,15 +25,18 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     private int _offset;
 
     /// <summary>
-    ///     <para>使用同一原点创建调度器，音频排空后才允许自然结束。</para>
-    ///     <para>Creates a scheduler with a shared origin and gates natural completion on audio drain.</para>
+    ///     <para>使用同一原点创建调度器，音频排空后才允许自然结束；可选注入同采样率重放格式转换器。</para>
+    ///     <para>Creates a scheduler with a shared origin, gating natural completion on audio drain with an optional same-rate replay format converter.</para>
     /// </summary>
     internal AudioPlaybackCoordinator(
         IAudioOutput output, long generation, AudioFormat format, IFrameSource<TFrame> source,
-        IFrameSubmitter<TFrame> submitter, IPlaybackClock time, long originTicks, PlaybackCoreOptions options)
+        IFrameSubmitter<TFrame> submitter, IPlaybackClock time, long originTicks, PlaybackCoreOptions options,
+        Func<AudioFormat, AudioFormat, ReadOnlyMemory<byte>, byte[]>? replayConverter = null)
     {
         if (!format.IsInterleaved || format.BytesPerFrame <= 0) throw new ArgumentException(nameof(format));
         _output = output;
+        _time = time;
+        _replayConverter = replayConverter;
         _generation = generation;
         _format = format;
         _window = new byte[checked(2 * format.SampleRate * format.BytesPerFrame)];
@@ -287,70 +292,219 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     }
 
     /// <summary>
-    ///     <para>隔离失效设备，忽略旧代通知。</para>
-    ///     <para>Isolates a failed device and ignores stale notifications.</para>
+    ///     <para>当前已提交的代次，用于与路由控制器对齐所有权。</para>
+    ///     <para>Currently committed generation used to align ownership with the route controller.</para>
     /// </summary>
-    internal void DeviceLost(long generation)
+    internal long ActiveGeneration
+    {
+        get { lock (_gate) return _generation; }
+    }
+
+    /// <summary>
+    ///     <para>已确认播放位置，用于与路由可信位置对齐。</para>
+    ///     <para>Confirmed playback position used to align trusted route positions.</para>
+    /// </summary>
+    internal long ConfirmedFrames
+    {
+        get { lock (_gate) return _confirmed; }
+    }
+
+    /// <summary>
+    ///     <para>已提交内容末端，用于计算未播重放范围。</para>
+    ///     <para>End of submitted content used to compute the unplayed replay range.</para>
+    /// </summary>
+    internal long WrittenFrames
+    {
+        get { lock (_gate) return _written; }
+    }
+
+    /// <summary>
+    ///     <para>有限重放窗口容量，以帧计。</para>
+    ///     <para>Capacity of the bounded replay window in frames.</para>
+    /// </summary>
+    internal long ReplayWindowFrames => _window.Length / _format.BytesPerFrame;
+
+    /// <summary>
+    ///     <para>按当前代设备相对坐标校验快照并经时钟映射推进已确认位置。</para>
+    ///     <para>Validates a snapshot in current-generation device-relative coordinates and advances the confirmed position through the clock mapping.</para>
+    /// </summary>
+    internal bool TryConfirmSnapshot(AudioPositionSnapshot snapshot)
     {
         lock (_gate)
         {
-            if (_done || _lost || generation != _generation) return;
-            _lost = true;
-            _running = false;
-            _clock.Invalidate();
-            ApplyPause();
+            if (snapshot.DeviceGeneration != _generation || !snapshot.IsValid ||
+                snapshot.Reliability == AudioClockReliability.Unavailable ||
+                snapshot.Frequency <= 0 || snapshot.Position < 0 ||
+                _clock.NeedsReanchor || _clock.State == AudioClockState.Monotonic) return false;
+            // 快照位置相对本代设备起点，时钟内容帧也相对 _deviceBase，避免跨代混用全局坐标。
+            Int128 frames = (Int128)snapshot.Position * _format.SampleRate / snapshot.Frequency;
+            long submitted = _sent - _deviceBase;
+            long tolerance = Math.Max(1, _format.SampleRate / 100) + _zeros;
+            if (frames + tolerance < _clock.MeasuredContentFrames || frames > submitted + tolerance) return false;
+            // 时钟尚无映射段时 Update 直接返回 false 且不冻结，此处单独执行严格零起始校验。
+            if (!_mapped)
+            {
+                if (frames != 0 || submitted != 0 || snapshot.SampledAtClockTicks > _time.Now) return false;
+                _confirmed = Math.Max(_confirmed, _deviceBase);
+                return true;
+            }
+            if (_clock.Update(snapshot, _running))
+            {
+                _confirmed = Math.Max(_confirmed, _deviceBase + _clock.MeasuredContentFrames);
+                return true;
+            }
+            // 致命采样冻结必须拒绝恢复；迟到同代快照或微小回退可沿用已确认位置。
+            return !_clock.NeedsReanchor && _clock.State != AudioClockState.InvalidSample;
         }
     }
+
+    /// <summary>
+    ///     <para>原子标记系统阻塞与设备失效，不调用失效设备的 Pause。</para>
+    ///     <para>Atomically marks system blocking and device loss without calling Pause on the failed device.</para>
+    /// </summary>
+    internal void MarkRouteInterrupted(long generation)
+    {
+        lock (_gate)
+        {
+            if (!_done && !_lost && generation == _generation)
+            {
+                _lost = true;
+                _running = false;
+                _clock.Invalidate();
+            }
+            _clock.PauseHandoff(true);
+            Video.Suspend();
+        }
+    }
+
+    /// <summary>
+    ///     <para>隔离失效设备，忽略旧代通知，不依赖设备响应停流。</para>
+    ///     <para>Isolates a failed device and ignores stale notifications without relying on device pause.</para>
+    /// </summary>
+    internal void DeviceLost(long generation) => MarkRouteInterrupted(generation);
 
     /// <summary>
     ///     <para>从最后可信位置恢复，超窗时明确拒绝跳过内容。</para>
     ///     <para>Recovers from the last trusted position and explicitly refuses to skip expired content.</para>
     /// </summary>
-    internal Task RecoverAsync(long generation)
+    internal Task RecoverAsync(long generation, CancellationToken cancellationToken = default)
     {
         lock (_gate)
         {
             _stop.Token.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_lost || generation <= _generation || !_opening.IsCompleted) throw new InvalidOperationException();
             if (_written - _confirmed > _window.Length / _format.BytesPerFrame)
                 throw new InvalidOperationException("Unrecoverable: PCM replay window exceeded.");
-            return _opening = ReopenAsync(generation);
+            return _opening = ReopenAsync(generation, cancellationToken);
         }
     }
 
     /// <summary>
-    ///     <para>关闭旧代并在相同格式下重建未播放后缀。</para>
-    ///     <para>Closes the old generation and rebuilds the unplayed suffix in the same format.</para>
+    ///     <para>关闭旧代并重协商格式后重建未播放后缀；格式不可转换时立即关闭新设备。</para>
+    ///     <para>Closes the old generation, renegotiates format and rebuilds the unplayed suffix, closing a new device immediately when conversion is unavailable.</para>
     /// </summary>
-    private async Task ReopenAsync(long generation)
+    private async Task ReopenAsync(long generation, CancellationToken cancellationToken)
     {
         await _output.CloseAsync(_generation).ConfigureAwait(false);
         lock (_gate) _generation = generation;
-        var format = await _output.OpenAsync(generation, _format, _stop.Token).ConfigureAwait(false);
-        lock (_gate)
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
+        var format = await _output.OpenAsync(generation, _format, linked.Token).ConfigureAwait(false);
+        try
         {
-            _stop.Token.ThrowIfCancellationRequested();
-            if (format != _format) throw new InvalidOperationException("Replay requires the original format.");
-            _drain = null;
-            _replay?.Dispose();
-            _replay = null;
-            _offset = 0;
-            _sent = _deviceBase = _confirmed;
-            _zeros = 0;
-            _mapped = false;
-            _buffering = true;
-            int length = checked((int)(_written - _confirmed) * _format.BytesPerFrame);
-            if (length > 0)
+            lock (_gate)
+            {
+                linked.Token.ThrowIfCancellationRequested();
+                int length = checked((int)(_written - _confirmed) * _format.BytesPerFrame);
+                byte[]? data = length > 0 ? ExtractReplayLocked(length) : null;
+                if (format != _format)
+                {
+                    if (_replayConverter is null || format.SampleRate != _format.SampleRate)
+                        throw new InvalidOperationException(
+                            "Unrecoverable: negotiated format differs and cannot convert the replay window.");
+                    if (data is not null)
+                    {
+                        data = _replayConverter(_format, format, data);
+                        int expectedBytes = length / _format.BytesPerFrame * format.BytesPerFrame;
+                        if (data.Length != expectedBytes)
+                            throw new InvalidOperationException(
+                                "Unrecoverable: replay converter changed the frame count.");
+                    }
+                }
+                ApplyReopenLocked(generation, format, data);
+            }
+        }
+        catch
+        {
+            await CloseReopenedAsync(generation).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     <para>从环形重放窗口提取未播放字节后缀。</para>
+    ///     <para>Extracts the unplayed byte suffix from the circular replay window.</para>
+    /// </summary>
+    private byte[] ExtractReplayLocked(int length)
+    {
+        int start = WindowIndex(_confirmed);
+        int split = Math.Min(length, _window.Length - start);
+        byte[] data = new byte[length];
+        _window.AsSpan(start, split).CopyTo(data);
+        _window.AsSpan(0, length - split).CopyTo(data.AsSpan(split));
+        return data;
+    }
+
+    /// <summary>
+    ///     <para>提交重开后的代次、格式与重放块并恢复阻塞状态。</para>
+    ///     <para>Commits reopened generation, format and replay block, then restores blocking state.</para>
+    /// </summary>
+    private void ApplyReopenLocked(long generation, AudioFormat format, byte[]? data)
+    {
+        _drain = null;
+        _replay?.Dispose();
+        _replay = null;
+        _offset = 0;
+        _sent = _deviceBase = _confirmed;
+        _zeros = 0;
+        _mapped = false;
+        _buffering = true;
+        if (format != _format)
+        {
+            _format = format;
+            _window = new byte[checked(2 * format.SampleRate * format.BytesPerFrame)];
+            // 转换后的重放内容按全局帧坐标写回新环形窗口，供下一次中断提取。
+            if (data is { Length: > 0 })
             {
                 int start = WindowIndex(_confirmed);
-                int split = Math.Min(length, _window.Length - start);
-                byte[] data = new byte[length];
-                _window.AsSpan(start, split).CopyTo(data);
-                _window.AsSpan(0, length - split).CopyTo(data.AsSpan(split));
-                _replay = new AudioBlock(generation, TimeSpan.FromTicks(Pts(_confirmed)), format, data);
+                int split = Math.Min(data.Length, _window.Length - start);
+                data.AsSpan(0, split).CopyTo(_window.AsSpan(start));
+                data.AsSpan(split).CopyTo(_window);
             }
-            _lost = false;
-            ApplyPause();
+        }
+        if (data is { Length: > 0 })
+            _replay = new AudioBlock(generation, TimeSpan.FromTicks(Pts(_confirmed)), format, data);
+        _lost = false;
+        ApplyPause();
+    }
+
+    /// <summary>
+    ///     <para>重开失败后关闭刚打开的新设备，关闭超时必须继续上报。</para>
+    ///     <para>Closes the newly opened device after a failed reopen, always propagating a close timeout.</para>
+    /// </summary>
+    private async Task CloseReopenedAsync(long generation)
+    {
+        try
+        {
+            await _output.CloseAsync(generation).ConfigureAwait(false);
+        }
+        catch (Exception error) when (AudioDeviceFailureClassifier.IsCloseTimeout(error))
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // 新设备已退出并释放，保留原始恢复错误。
         }
     }
 

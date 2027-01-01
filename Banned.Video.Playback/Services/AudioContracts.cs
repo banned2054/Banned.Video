@@ -56,3 +56,21 @@ internal interface IAudioOutput
     /// </summary>
     ValueTask CloseAsync(long generation);
 }
+
+/// <summary>
+///     <para>设备关闭与恢复的通用失败分类，不依赖具体平台类型。</para>
+///     <para>Platform-neutral failure classification for device closing and recovery.</para>
+/// </summary>
+internal static class AudioDeviceFailureClassifier
+{
+    /// <summary>
+    ///     <para>沿异常链判断是否为旧设备线程仍持有资源的关闭超时。</para>
+    ///     <para>Walks the exception chain to detect a close timeout where the old worker still owns resources.</para>
+    /// </summary>
+    internal static bool IsCloseTimeout(Exception? error)
+    {
+        for (Exception? current = error; current != null; current = current.InnerException)
+            if (current is TimeoutException) return true;
+        return false;
+    }
+}

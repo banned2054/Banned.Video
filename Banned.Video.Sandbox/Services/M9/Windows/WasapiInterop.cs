@@ -46,6 +46,136 @@ internal interface ISharedEndpoint
     void CloseEvent();
 }
 
+/// <summary>
+///     <para>WASAPI 共享模式错误的设备恢复分类。</para>
+///     <para>Device recovery classification for shared-mode WASAPI errors.</para>
+/// </summary>
+internal enum WasapiFailureKind
+{
+    /// <summary>
+    ///     <para>成功或无故障。</para>
+    ///     <para>Success or no fault.</para>
+    /// </summary>
+    None,
+    /// <summary>
+    ///     <para>端点或资源失效，可按新代次重开恢复。</para>
+    ///     <para>Endpoint or resources invalidated; reopening a new generation can recover.</para>
+    /// </summary>
+    DeviceInvalidated,
+    /// <summary>
+    ///     <para>设备被占用，稍后重试可恢复。</para>
+    ///     <para>Device in use; a bounded retry can recover.</para>
+    /// </summary>
+    DeviceInUse,
+    /// <summary>
+    ///     <para>混音格式不受支持，须转换后重开。</para>
+    ///     <para>Mix format unsupported; conversion is required before reopening.</para>
+    /// </summary>
+    UnsupportedFormat,
+    /// <summary>
+    ///     <para>未分类失败。</para>
+    ///     <para>Unclassified failure.</para>
+    /// </summary>
+    Other
+}
+
+/// <summary>
+///     <para>按公开 WASAPI / Win32 HRESULT 常量分类可恢复设备失效，零 unsafe。</para>
+///     <para>Classifies recoverable device invalidation from public WASAPI and Win32 HRESULT constants without unsafe code.</para>
+/// </summary>
+internal static class WasapiErrors
+{
+    /// <summary>
+    ///     <para>AUDCLNT_E_DEVICE_INVALIDATED。</para>
+    ///     <para>AUDCLNT_E_DEVICE_INVALIDATED.</para>
+    /// </summary>
+    internal const int DeviceInvalidated = unchecked((int)0x88890004);
+    /// <summary>
+    ///     <para>AUDCLNT_E_UNSUPPORTED_FORMAT。</para>
+    ///     <para>AUDCLNT_E_UNSUPPORTED_FORMAT.</para>
+    /// </summary>
+    internal const int UnsupportedFormat = unchecked((int)0x88890008);
+    /// <summary>
+    ///     <para>AUDCLNT_E_DEVICE_IN_USE。</para>
+    ///     <para>AUDCLNT_E_DEVICE_IN_USE.</para>
+    /// </summary>
+    internal const int DeviceInUse = unchecked((int)0x8889000A);
+    /// <summary>
+    ///     <para>AUDCLNT_E_ENDPOINT_CREATE_FAILED。</para>
+    ///     <para>AUDCLNT_E_ENDPOINT_CREATE_FAILED.</para>
+    /// </summary>
+    internal const int EndpointCreateFailed = unchecked((int)0x8889000F);
+    /// <summary>
+    ///     <para>AUDCLNT_E_RESOURCES_INVALIDATED。</para>
+    ///     <para>AUDCLNT_E_RESOURCES_INVALIDATED.</para>
+    /// </summary>
+    internal const int ResourcesInvalidated = unchecked((int)0x88890026);
+    /// <summary>
+    ///     <para>ERROR_DEV_NOT_EXIST 的 HRESULT。</para>
+    ///     <para>HRESULT for ERROR_DEV_NOT_EXIST.</para>
+    /// </summary>
+    internal const int ErrorDevNotExist = unchecked((int)0x80070037);
+    /// <summary>
+    ///     <para>ERROR_NO_SUCH_DEVICE 的 HRESULT。</para>
+    ///     <para>HRESULT for ERROR_NO_SUCH_DEVICE.</para>
+    /// </summary>
+    internal const int ErrorNoSuchDevice = unchecked((int)0x800701B1);
+    /// <summary>
+    ///     <para>ERROR_DEVICE_NOT_CONNECTED 的 HRESULT。</para>
+    ///     <para>HRESULT for ERROR_DEVICE_NOT_CONNECTED.</para>
+    /// </summary>
+    internal const int ErrorDeviceNotConnected = unchecked((int)0x8007048F);
+
+    /// <summary>
+    ///     <para>按 HRESULT 分类设备恢复类别。</para>
+    ///     <para>Classifies a HRESULT into a device recovery category.</para>
+    /// </summary>
+    internal static WasapiFailureKind Classify(int hr) => hr switch
+    {
+        0 => WasapiFailureKind.None,
+        DeviceInvalidated or ResourcesInvalidated or ErrorDevNotExist or ErrorNoSuchDevice or ErrorDeviceNotConnected
+            => WasapiFailureKind.DeviceInvalidated,
+        DeviceInUse or EndpointCreateFailed => WasapiFailureKind.DeviceInUse,
+        UnsupportedFormat => WasapiFailureKind.UnsupportedFormat,
+        _ => WasapiFailureKind.Other
+    };
+
+    /// <summary>
+    ///     <para>沿异常链查找首个可识别的 HRESULT 分类；无异常时返回 None。</para>
+    ///     <para>Walks the exception chain for the first recognizable HRESULT classification, returning None for no error.</para>
+    /// </summary>
+    internal static WasapiFailureKind Classify(Exception? error)
+    {
+        if (error is null) return WasapiFailureKind.None;
+        for (Exception? current = error; current != null; current = current.InnerException)
+        {
+            var kind = Classify(current.HResult);
+            if (kind != WasapiFailureKind.Other) return kind;
+        }
+        return WasapiFailureKind.Other;
+    }
+
+    /// <summary>
+    ///     <para>判断 HRESULT 是否属于可重开恢复的设备失效或占用。</para>
+    ///     <para>Determines whether a HRESULT represents a recoverable device invalidation or busy state.</para>
+    /// </summary>
+    internal static bool IsRecoverable(int hr) =>
+        Classify(hr) is WasapiFailureKind.DeviceInvalidated or WasapiFailureKind.DeviceInUse;
+
+    /// <summary>
+    ///     <para>判断异常链是否属于可重开恢复的设备失效或占用。</para>
+    ///     <para>Determines whether an exception chain represents a recoverable device invalidation or busy state.</para>
+    /// </summary>
+    internal static bool IsRecoverable(Exception? error) =>
+        Classify(error) is WasapiFailureKind.DeviceInvalidated or WasapiFailureKind.DeviceInUse;
+
+    /// <summary>
+    ///     <para>生成含十六进制失败码与分类的精简诊断文本。</para>
+    ///     <para>Produces compact diagnostics containing the hexadecimal code and classification.</para>
+    /// </summary>
+    internal static string Describe(int hr) => $"0x{hr:X8}/{Classify(hr)}";
+}
+
 /// <summary><para>通过显式虚表槽调用 WASAPI，共享模式不使用运行时 COM 包装器。</para>
 /// <para>Calls shared WASAPI through explicit vtable slots without runtime COM wrappers.</para></summary>
 internal sealed class WasapiInterop(IPlaybackClock clock) : ISharedEndpoint
@@ -134,11 +264,11 @@ internal sealed class WasapiInterop(IPlaybackClock clock) : ISharedEndpoint
     /// <para>Binds a concrete delegate by slot including IUnknown.</para></summary>
     private static nint Slot(nint self, int slot) => Marshal.ReadIntPtr(Marshal.ReadIntPtr(self), slot * IntPtr.Size);
 
-    /// <summary><para>保留原始失败码。</para>
-    /// <para>Preserves the original failure code.</para></summary>
-    private static void Check(int hr)
+    /// <summary><para>保留原始失败码与可恢复分类。</para>
+    /// <para>Preserves the original failure code and its recovery classification.</para></summary>
+    internal static void Check(int hr)
     {
-        if (hr < 0) throw new COMException("WASAPI failure", hr);
+        if (hr < 0) throw new COMException($"WASAPI failure {WasapiErrors.Describe(hr)}.", hr);
     }
 
     /// <summary><para>解析小端混音格式，仅接受有效位数等于容器位数的交错 PCM。</para>
