@@ -84,7 +84,11 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
     private readonly PlaybackCoreOptions _options;
     private readonly CancellationTokenSource _cancellation = new();
     private readonly BoundedFrameQueue<TFrame> _queue;
-    private readonly PlaybackTimeline _timeline = new();
+    private readonly PlaybackTimeline _timeline;
+    private readonly IMediaClockSource? _mediaClock;
+    private long _mediaTicks, _sampledAt;
+    private bool _confirmationNeedsSample;
+    private bool _mediaValid, _videoCompleted, _allowEnd;
     private readonly TaskCompletionSource _opening = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly long _sessionId = Interlocked.Increment(ref s_nextSessionId);
@@ -118,7 +122,7 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
     private ulong _replacedBits;
     private bool _hasSubmitted;
     private long _lastSubmittedIndex;
-    private long _lastSubmittedMediaTicks;
+    private long _lastSubmittedActiveTicks;
     private long _lastConfirmedMediaTicks;
 
     // 结束
@@ -172,15 +176,29 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
     ///     <para>调度选项。</para>
     ///     <para>The scheduling options.</para>
     /// </param>
+    /// <param name="mediaClock">
+    ///     <para>可选媒体时间源，仅由调度节拍读取。</para>
+    ///     <para>Optional media clock sampled only by scheduler ticks.</para>
+    /// </param>
+    /// <param name="sharedOriginTicks">
+    ///     <para>原始视频时间戳的共同原点。外部时钟下省略表示输入已对齐。</para>
+    ///     <para>Shared origin of raw video timestamps. Omission with an external clock means input is already aligned.</para>
+    /// </param>
+    /// <param name="endOnVideoCompletion">
+    ///     <para>关闭时须由协调方显式允许会话结束。</para>
+    ///     <para>When false, the coordinator must explicitly permit session completion.</para>
+    /// </param>
     /// <exception cref="ArgumentNullException">
-    ///     <para>任一参数为 <see langword="null" />。</para>
-    ///     <para>Any argument is <see langword="null" />.</para>
+    ///     <para>必需参数为空。</para>
+    ///     <para>A required argument is null.</para>
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     ///     <para><see cref="PlaybackCoreOptions.QueueCapacity" /> 小于 1 或 <see cref="PlaybackCoreOptions.DeliveryTimeoutTicks" /> 不为正。</para>
     ///     <para><see cref="PlaybackCoreOptions.QueueCapacity" /> is less than 1 or <see cref="PlaybackCoreOptions.DeliveryTimeoutTicks" /> is not positive.</para>
     /// </exception>
-    public PlaybackCore(IFrameSource<TFrame> source, IFrameSubmitter<TFrame> submitter, IPlaybackClock clock, PlaybackCoreOptions options)
+    public PlaybackCore(
+        IFrameSource<TFrame> source, IFrameSubmitter<TFrame> submitter, IPlaybackClock clock, PlaybackCoreOptions options,
+        IMediaClockSource? mediaClock = null, long? sharedOriginTicks = null, bool endOnVideoCompletion = true)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(submitter);
@@ -191,6 +209,9 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
         _source = source;
         _submitter = submitter;
         _clock = clock;
+        _mediaClock = mediaClock;
+        _timeline = new PlaybackTimeline(sharedOriginTicks ?? (mediaClock == null ? null : 0L));
+        _allowEnd = endOnVideoCompletion;
         _options = options;
         _queue = new BoundedFrameQueue<TFrame>(options.QueueCapacity, _gate);
 
@@ -278,6 +299,25 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
     ///     <para>Cleanup has finished once the source is closed and every frame obtained from it has been released. A source that ignores cancellation keeps this task pending until it returns.</para>
     /// </remarks>
     public Task Completion => _completion.Task;
+
+    /// <summary>
+    ///     <para>视频已完成末帧确认和保持或为空流，不代表音频结束。</para>
+    ///     <para>Video has completed final delivery and hold or is empty, independently of audio completion.</para>
+    /// </summary>
+    internal bool VideoCompleted
+    {
+        get { lock (_gate) return _videoCompleted; }
+    }
+
+    /// <summary>
+    ///     <para>允许两轨协调后的自然结束，仍须满足视频完成条件。</para>
+    ///     <para>Allows coordinated natural completion, still subject to video completion.</para>
+    /// </summary>
+    internal void AllowEnd()
+    {
+        lock (_gate) _allowEnd = true;
+        TryFinish(_clock.Now);
+    }
 
     /// <summary>
     ///     <para>生产者是否已完成帧源关闭尝试。</para>
@@ -818,7 +858,9 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
             if (_stopPending || !_producerDone || _outstandingReferences != 0 || _terminalNotifications != 0) return;
             if (!IsTerminal(_state))
             {
-                if (!now.HasValue || !CanEnd(now.Value)) return;
+                if (!_videoCompleted && (!now.HasValue || !CanEnd(now.Value))) return;
+                _videoCompleted = true;
+                if (!_allowEnd) return;
                 _state = PlaybackState.Ended;
             }
             _terminalNotifications++;
@@ -851,17 +893,30 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
         {
             if (IsTerminal(_state)) return TerminalResult();
             // 挂起期间媒体时间冻结，不得让任何帧变为到期。
-            if (_suspended) return NoDueResult();
+            if (_suspended || _videoCompleted) return NoDueResult();
+            if (_mediaClock != null)
+            {
+                _mediaValid = _mediaClock.TryGetMediaTicks(out long ticks);
+                if (!_mediaValid) return NoDueResult();
+                _mediaTicks = ticks;
+                _sampledAt = now;
+                if (_confirmationNeedsSample)
+                {
+                    _confirmationNeedsSample = false;
+                    _lastConfirmedMediaTicks = ticks;
+                    if (_endConfirmed) UpdateEndHold();
+                }
+            }
             if (!_originSet)
             {
                 if (_queue.Count == 0) return NoDueResult();
 
-                // 首帧此刻可被提交：这一刻的时钟读数即媒体时间原点，首帧到达前的加载延迟不计入播放进度。
+                // 单调计时从首个可调度节拍起算，外部媒体时间保留两轨起始差。
                 _originSet = true;
                 _originClockTicks = now;
                 if (_state is PlaybackState.Opening or PlaybackState.Priming) _state = PlaybackState.Running;
             }
-            mediaNow = now - _originClockTicks;
+            mediaNow = MediaNow(now);
             remaining = _queue.Count;
         }
         return SubmitDueFrames(mediaNow, remaining);
@@ -947,7 +1002,8 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
                     }
                     _hasSubmitted = true;
                     _lastSubmittedIndex = frameIndex;
-                    _lastSubmittedMediaTicks = MediaNow(acceptedAt);
+                    _confirmationNeedsSample = false;
+                    _lastSubmittedActiveTicks = ActiveTicks(acceptedAt);
                     TrackSubmitted(frameIndex);
                 }
 
@@ -1017,7 +1073,6 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
         {
             if (IsTerminal(_state) || !_producerCompleted || _endFrameIndex < 0 || _outstandingReferences != 0) return;
 
-            long mediaNow = MediaNow(now);
             if (!_hasSubmitted || _lastSubmittedIndex != _endFrameIndex)
             {
                 // 末帧不可丢：它已出队却没有被提交端接受，之后也不会再有帧。
@@ -1025,8 +1080,7 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
             }
             else if (!_endConfirmed)
             {
-                // 交付超时按冻结感知的媒体时间计，挂起不消耗超时。
-                if (mediaNow - _lastSubmittedMediaTicks > _options.DeliveryTimeoutTicks) fault = CreateEndDeliveryFault();
+                if (DeliveryExpired(now)) fault = CreateEndDeliveryFault();
             }
         }
 
@@ -1080,7 +1134,7 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
                 frameIndex == _lastSubmittedIndex &&
                 frameIndex == _lastFrameIndex &&
                 presented == (_options.DeliveryConfirmation == PlaybackDeliveryConfirmation.Presented) &&
-                MediaNow(now) - _lastSubmittedMediaTicks > _options.DeliveryTimeoutTicks)
+                DeliveryExpired(now))
             {
                 // EOF 可能晚于确认，先保留超时结果，等末帧身份确定再报错。
                 _lateConfirmationIndex = frameIndex;
@@ -1094,6 +1148,8 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
                 presented != (_options.DeliveryConfirmation == PlaybackDeliveryConfirmation.Presented)) return true;
 
             _lastConfirmedMediaTicks = MediaNow(now);
+            // 异步确认不能回溯到较早的采样点，等下一次有效节拍再起算保持时长。
+            _confirmationNeedsSample = _mediaClock != null && (!_mediaValid || now > _sampledAt);
             if (!_producerCompleted || frameIndex != _endFrameIndex) return true;
             _endConfirmed = true;
             UpdateEndHold();
@@ -1130,7 +1186,8 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
                _queue.Count == 0 &&
                _pendingFrame is null &&
                _hasSubmitted && _lastSubmittedIndex == _endFrameIndex &&
-               _endConfirmed &&
+               _endConfirmed && !_confirmationNeedsSample &&
+               (_mediaClock == null || _mediaValid) &&
                MediaNow(now) >= _endHoldUntilTicks;
     }
 
@@ -1175,5 +1232,21 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
 
     private static ulong ShiftOut(ulong bits, int shift) => shift >= ConfirmationWindowBits ? 0 : bits >> shift;
 
-    private long MediaNow(long now) => _suspended ? _suspendClockTicks - _originClockTicks : now - _originClockTicks;
+    /// <summary>
+    ///     <para>扣除显式暂停的单调时间，音频欠载不会冻结交付期限。</para>
+    ///     <para>Monotonic time excluding explicit suspension, unaffected by audio underruns.</para>
+    /// </summary>
+    private long ActiveTicks(long now) => (_suspended ? _suspendClockTicks : now) - _originClockTicks;
+
+    /// <summary>
+    ///     <para>节拍与异步确认共用同一交付期限。</para>
+    ///     <para>Uses the same delivery deadline for ticks and asynchronous confirmation.</para>
+    /// </summary>
+    private bool DeliveryExpired(long now) => ActiveTicks(now) - _lastSubmittedActiveTicks > _options.DeliveryTimeoutTicks;
+
+    /// <summary>
+    ///     <para>跨线程确认只使用调度线程缓存的外部读数。</para>
+    ///     <para>Cross-thread confirmation uses only the external reading cached by the scheduler.</para>
+    /// </summary>
+    private long MediaNow(long now) => _mediaClock == null ? ActiveTicks(now) : _mediaTicks;
 }

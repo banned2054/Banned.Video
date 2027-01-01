@@ -5,8 +5,8 @@ using System.Numerics;
 namespace Banned.Video.Playback.Services;
 
 /// <summary>
-///     <para>时间轴归一化器：把帧源的原始时间戳换算为归零后的呈现时间。基准与流逝时间保持为精确有理数，只在写出单帧起点时舍入一次。</para>
-///     <para>Timeline normalizer that converts raw source timestamps into zero-based presentation times. The origin and elapsed time are kept as exact rationals and rounded only once, when a frame start is written out.</para>
+///     <para>将原始时间戳换算为相对指定或推算原点的呈现时间，保留精确有理数直到写出帧起点。</para>
+///     <para>Converts timestamps relative to a supplied or inferred origin, retaining exact rationals until emitting frame starts.</para>
 /// </summary>
 /// <remarks>
 ///     <para>
@@ -31,6 +31,17 @@ internal sealed class PlaybackTimeline
     private long _lastIntervalTicks;
     private bool _previousExactValid;
     private PlaybackRational _previousExact = PlaybackRational.Zero;
+
+    /// <summary>
+    ///     <para>指定共同原点时保留首帧偏移，省略时沿用视频自身的时间基准。</para>
+    ///     <para>Preserves the first frame offset with a shared origin, otherwise inferring the video origin as before.</para>
+    /// </summary>
+    internal PlaybackTimeline(long? sharedOriginTicks = null)
+    {
+        if (sharedOriginTicks is not long origin) return;
+        _origin = PlaybackRational.FromRatio(origin, 1);
+        _originSet = true;
+    }
 
     /// <summary>
     ///     <para>最近一次有效帧间隔（滴答）：相邻两帧之间由时间戳、已知时长或标称帧率得到的最后一个正间隔；未知时为 0。</para>

@@ -59,7 +59,7 @@ internal enum AudioClockState
 ///     <para>由调度线程串行使用，按设备实际播放位置映射共同时间线。所有媒体输入均为未归零的百纳秒刻度。</para>
 ///     <para>Serialized by the scheduler, mapping actual playback to the shared timeline. All media inputs use raw 100 ns ticks.</para>
 /// </summary>
-internal sealed class AudioMediaClock
+internal sealed class AudioMediaClock : IMediaClockSource
 {
     private const long Second = TimeSpan.TicksPerSecond;
     private readonly IPlaybackClock _clock;
@@ -94,6 +94,13 @@ internal sealed class AudioMediaClock
     ///     <para>Last observed state.</para>
     /// </summary>
     internal AudioClockState State { get; private set; }
+
+    /// <inheritdoc />
+    public bool TryGetMediaTicks(out long ticks)
+    {
+        ticks = _segments.Count == 0 ? 0 : Now;
+        return State is AudioClockState.Running or AudioClockState.Paused or AudioClockState.Monotonic;
+    }
 
     /// <summary>
     ///     <para>不连续后须显式建立新映射。</para>

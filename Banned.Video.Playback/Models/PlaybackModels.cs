@@ -164,8 +164,8 @@ internal sealed class PlaybackCoreOptions
     public PlaybackDeliveryConfirmation DeliveryConfirmation { get; init; } = PlaybackDeliveryConfirmation.Presented;
 
     /// <summary>
-    ///     <para>末帧提交后等待交付确认的时长（滴答，按冻结感知的媒体时间计），必须为正。</para>
-    ///     <para>How long to wait for the last frame's delivery confirmation after submission, in freeze-aware media time ticks; must be positive.</para>
+    ///     <para>末帧提交后的交付确认期限，按扣除暂停的单调滴答计，必须为正。</para>
+    ///     <para>Positive last-frame delivery deadline in monotonic ticks excluding suspension.</para>
     /// </summary>
     public long DeliveryTimeoutTicks { get; init; } = TimeSpan.FromSeconds(10).Ticks;
 }

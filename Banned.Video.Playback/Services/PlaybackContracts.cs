@@ -3,6 +3,19 @@ using Banned.Video.Playback.Models;
 namespace Banned.Video.Playback.Services;
 
 /// <summary>
+///     <para>调度线程读取的媒体时间源，与单调测量时钟独立。</para>
+///     <para>Scheduler media time source independent of the monotonic measurement clock.</para>
+/// </summary>
+internal interface IMediaClockSource
+{
+    /// <summary>
+    ///     <para>读取相对共同原点的百纳秒刻度，无有效位置时返回假。</para>
+    ///     <para>Reads 100 ns ticks relative to the shared origin, returning false without a valid position.</para>
+    /// </summary>
+    bool TryGetMediaTicks(out long ticks);
+}
+
+/// <summary>
 ///     <para>播放调度使用的单调时钟。只要求读数单调不减，测试可注入手动推进的实现。</para>
 ///     <para>The monotonic clock used by playback scheduling. Readings only need to be non-decreasing; tests may inject a manually advanced implementation.</para>
 /// </summary>
