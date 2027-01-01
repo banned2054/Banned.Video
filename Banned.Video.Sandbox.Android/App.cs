@@ -4,8 +4,12 @@ using Android.Runtime;
 using Avalonia;
 using Avalonia.Android;
 using Avalonia.Controls.ApplicationLifetimes;
+using Banned.Video.FFmpeg.Models;
+using Banned.Video.Playback.Models;
+using Banned.Video.Playback.Services;
 using Banned.Video.Sandbox.Android.Presentation.Controls;
 using Banned.Video.Sandbox.Android.Services;
+using Banned.Video.Sandbox.Android.Services.M9;
 
 namespace Banned.Video.Sandbox.Android;
 
@@ -79,6 +83,50 @@ public abstract class PlaybackActivity : AvaloniaMainActivity
     private WindowSamples? _samples;
 #endif
     internal static PlaybackRun Run;
+    private PlaybackPage? _audioPage;
+    private AndroidAudioHostBridge? _audioBridge;
+    private bool _resumed;
+
+    /// <summary>
+    ///     <para>仅在前台为明确选中的音轨绑定已打开的音频会话。调用方在关闭输出前解除绑定。</para>
+    ///     <para>Binds an open audio session to an explicitly selected track in the foreground. Unbind before closing the output.</para>
+    /// </summary>
+    internal bool BindM9AudioSession<TFrame>(
+        MediaTrackInfo? selectedTrack, AndroidAudioSessionPolicy policy,
+        AudioPlaybackCoordinator<TFrame> coordinator, AAudioOutput output) where TFrame : class, System.IDisposable
+    {
+        UnbindM9AudioSession();
+        if (!_resumed ||
+            Content is not PlaybackPage { IsLoaded: true } page ||
+            selectedTrack is not { Kind: MediaTrackKind.Audio } ||
+            !policy.WantsPlay ||
+            !output.IsOpen) return false;
+
+        policy.OnVisibilityChange(AndroidHostVisibility.Foreground);
+        _audioBridge = new AndroidAudioHostBridge(this, policy, () => policy.ApplyTo(coordinator, output));
+        _audioPage = page;
+        page.DetachedFromVisualTree += OnAudioPageDetached;
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>页面移出可视树时立即归还焦点。</para>
+    ///     <para>Releases focus as soon as the page leaves the visual tree.</para>
+    /// </summary>
+    private void OnAudioPageDetached(object? sender, VisualTreeAttachmentEventArgs args) => UnbindM9AudioSession();
+
+    /// <summary>
+    ///     <para>解除宿主监听，协调器和设备仍由会话所有者释放。</para>
+    ///     <para>Removes host listeners while leaving coordinator and device disposal to the session owner.</para>
+    /// </summary>
+    internal void UnbindM9AudioSession()
+    {
+        if (_audioPage != null) _audioPage.DetachedFromVisualTree -= OnAudioPageDetached;
+        _audioPage = null;
+        var bridge = _audioBridge;
+        _audioBridge = null;
+        bridge?.Dispose();
+    }
 
     /// <inheritdoc />
     protected override void OnCreate(Bundle? savedInstanceState)
@@ -102,6 +150,8 @@ public abstract class PlaybackActivity : AvaloniaMainActivity
     protected override void OnResume()
     {
         base.OnResume();
+        _resumed = true;
+        _audioBridge?.OnResume();
 #if M85_ACCEPTANCE
         CurrentRoot = Window?.DecorView;
         if (!SynthMode && Intent?.GetBooleanExtra("pixels", false) == true && Window?.DecorView is { } root)
@@ -119,12 +169,24 @@ public abstract class PlaybackActivity : AvaloniaMainActivity
     /// </summary>
     protected override void OnPause()
     {
+        _resumed = false;
+        _audioBridge?.OnPause();
         (Content as PlaybackPage)?.SetResumed(false);
 #if M85_ACCEPTANCE
         _samples?.Stop();
         _samples = null;
 #endif
         base.OnPause();
+    }
+
+    /// <summary>
+    ///     <para>活动销毁时兜底释放音频焦点与广播监听。</para>
+    ///     <para>Releases focus and broadcast listeners on activity destruction even if the page did not detach.</para>
+    /// </summary>
+    protected override void OnDestroy()
+    {
+        try { UnbindM9AudioSession(); }
+        finally { base.OnDestroy(); }
     }
 }
 
