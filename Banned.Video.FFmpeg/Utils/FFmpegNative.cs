@@ -23,6 +23,8 @@ internal static class FFmpegNative
               nameof(avcodec_free_context), nameof(avcodec_find_decoder), nameof(av_packet_unref), nameof(avcodec_get_name));
         Check("avutil", nameof(av_frame_alloc), nameof(av_frame_free), nameof(av_frame_unref), nameof(av_strerror),
               nameof(av_get_pix_fmt_name), nameof(av_dict_set), nameof(av_dict_get), nameof(av_dict_free));
+        Check("avutil", nameof(av_channel_layout_from_mask), nameof(av_channel_layout_check), nameof(av_channel_layout_uninit));
+        Check("swresample", nameof(swr_alloc_set_opts2), nameof(swr_init), nameof(swr_get_delay), nameof(swr_convert), nameof(swr_free));
 
         void Check(string name, params ReadOnlySpan<string> symbols)
         {
@@ -31,6 +33,65 @@ internal static class FFmpegNative
                     throw new EntryPointNotFoundException($"{name}: missing {symbol}.");
         }
     }
+
+    /// <summary>
+    ///     <para>从掩码初始化声道布局。</para>
+    ///     <para>Initializes a layout from a mask.</para>
+    /// </summary>
+    [DllImport("avutil", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int av_channel_layout_from_mask(ref AVChannelLayout layout, ulong mask);
+
+    /// <summary>
+    ///     <para>检查声道布局。</para>
+    ///     <para>Checks a channel layout.</para>
+    /// </summary>
+    [DllImport("avutil", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int av_channel_layout_check(in AVChannelLayout layout);
+
+    /// <summary>
+    ///     <para>释放声道布局。</para>
+    ///     <para>Releases a channel layout.</para>
+    /// </summary>
+    [DllImport("avutil", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern void av_channel_layout_uninit(ref AVChannelLayout layout);
+
+    /// <summary>
+    ///     <para>配置输入输出布局与采样参数。</para>
+    ///     <para>Configures input and output layouts and sampling parameters.</para>
+    /// </summary>
+    [DllImport("swresample", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int swr_alloc_set_opts2(
+        ref nint context, in AVChannelLayout output, AVSampleFormat outputFormat, int outputRate,
+        in AVChannelLayout input, AVSampleFormat inputFormat, int inputRate, int offset, nint log);
+
+    /// <summary>
+    ///     <para>初始化转换器。</para>
+    ///     <para>Initializes the converter.</para>
+    /// </summary>
+    [DllImport("swresample", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int swr_init(nint context);
+
+    /// <summary>
+    ///     <para>按指定时基读取延迟。</para>
+    ///     <para>Reads delay in the requested time base.</para>
+    /// </summary>
+    [DllImport("swresample", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern long swr_get_delay(nint context, long timeBase);
+
+    /// <summary>
+    ///     <para>按帧转换，空输入表触发排空。</para>
+    ///     <para>Converts frames or drains with a null input table.</para>
+    /// </summary>
+    [DllImport("swresample", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern int swr_convert(
+        nint context, [In] nint[] output, int capacity, [In] nint[]? input, int frames);
+
+    /// <summary>
+    ///     <para>释放并清空上下文句柄。</para>
+    ///     <para>Frees and clears the context handle.</para>
+    /// </summary>
+    [DllImport("swresample", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern void swr_free(ref nint context);
 
     /// <summary>
     ///     <para>选择受控输入格式。</para>
