@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using Banned.Video.FFmpeg.Models;
+using Banned.Video.FFmpeg.Services;
 using Banned.Video.FFmpeg.Utils;
 using FFmpeg.AutoGen.Abstractions;
 using static Banned.Video.FFmpeg.Utils.FFmpegNative;
@@ -22,6 +23,7 @@ internal sealed class MediaDemuxer : IDisposable
     private const int ErrorTextCapacity = 128;
     private const int ProbeBufferBytes = 64 * 1024;
     private nint _input, _packet;
+    private MediaTrackSnapshot? _snapshot;
     private bool _attempted, _disposed, _interruptInstalled, _borrowed;
     private CancellationToken _activeToken;
     private readonly MediaInterruptCallback _interruptCallback;
@@ -100,6 +102,7 @@ internal sealed class MediaDemuxer : IDisposable
             stage = "Allocate";
             _packet = Required(av_packet_alloc(), nameof(av_packet_alloc));
             MediaNativeObjectTracker.Added();
+            _snapshot = snapshot;
             return new MediaOpenResult(true, snapshot, MediaError.None);
         }
         catch (MediaNativeException error)
@@ -115,6 +118,25 @@ internal sealed class MediaDemuxer : IDisposable
             _activeToken = default;
         }
     }
+
+    /// <summary>
+    ///     <para>按默认优先规则试开音轨，调用方独占成功的解码器。无音轨时不分配解码器。</para>
+    ///     <para>Tries default audio first and transfers the decoder to the caller. No audio allocates no decoder.</para>
+    /// </summary>
+    internal MediaAudioDecoder? OpenAudio(PcmFormat target, out MediaTrackSelectionResult selection)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_snapshot == null) throw new InvalidOperationException("Open the input first.");
+        MediaAudioDecoder? decoder = null;
+        selection = MediaTrackSelection.SelectAudio(_snapshot.Tracks,
+            track => avcodec_find_decoder((AVCodecID)track.CodecId) != 0,
+            track => MediaAudioDecoder.TryOpen(this, track, target, out decoder));
+        return decoder;
+    }
+
+    /// <summary><para>当前借用包的流索引。</para>
+    /// <para>Stream index of the currently borrowed packet.</para></summary>
+    internal int PacketIndex => Marshal.ReadInt32(Packet, OffsetOf<AVPacket>(nameof(AVPacket.stream_index)));
 
     /// <summary><para>借用指定流的元数据直至关闭。</para>
     /// <para>Borrows stream metadata until close.</para></summary>

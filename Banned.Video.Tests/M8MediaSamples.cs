@@ -765,8 +765,11 @@ internal static class M8MediaSamples
         return output.GetAwaiter().GetResult() + error.GetAwaiter().GetResult();
     }
 
-    // 不经 shell，逐个参数传递；非零退出码使测试失败并附 stderr。
-    private static void Run(string[] arguments)
+    /// <summary>
+    ///     <para>不经 shell 运行样本生成命令，非零退出码附带错误输出。</para>
+    ///     <para>Runs sample generation without a shell and reports stderr on nonzero exit.</para>
+    /// </summary>
+    internal static void Run(string[] arguments)
     {
         Assert.That(Tools.Value, Is.Not.Null, "The sample fixture requires the ffmpeg command line.");
         string output = Capture(Tools.Value!.Path, [.. CliPrefix, .. arguments], out int exitCode);
