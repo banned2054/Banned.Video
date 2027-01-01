@@ -132,6 +132,53 @@ public sealed class AudioMediaClockTests
     }
 
     /// <summary>
+    ///     <para>同代迟到的无效快照早于上次已接受采样时仅忽略，不冻结新锚点。</para>
+    ///     <para>Late invalid same-generation snapshots older than the last accepted sample are ignored without freezing the new anchor.</para>
+    /// </summary>
+    [Test]
+    public void LateInvalidSnapshotDoesNotFreezeAnchor()
+    {
+        var time = new ManualPlaybackClock();
+        var clock = new AudioMediaClock(time, 0);
+        var segment = new AudioClockSegment(1, Rate, 0, Rate, 0, 1000 * Ms);
+        time.Set(10 * Ms);
+        clock.Reanchor(segment);
+        var staleInvalid = Sample(48, 5 * Ms) with
+        {
+            IsValid = false, Reliability = AudioClockReliability.Unavailable
+        };
+        Assert.That(clock.Update(staleInvalid, true), Is.False);
+        Assert.That(clock.State, Is.EqualTo(AudioClockState.Waiting));
+        Assert.That(clock.Update(Sample(48, 10 * Ms), true), Is.True);
+        time.Advance(10 * Ms);
+        Assert.That(clock.Update(staleInvalid, true), Is.False);
+        Assert.That(clock.State, Is.EqualTo(AudioClockState.Running));
+        Assert.That(clock.NeedsReanchor, Is.False);
+        Assert.That(clock.Update(Sample(144, time.Now), true), Is.True);
+        Assert.That(clock.Now, Is.EqualTo(3 * Ms));
+    }
+
+    /// <summary>
+    ///     <para>同时间戳的无效快照不是过期采样，必须冻结锚点而非被忽略。</para>
+    ///     <para>An invalid snapshot at the same timestamp is not stale and must freeze the anchor instead of being ignored.</para>
+    /// </summary>
+    [Test]
+    public void SameTimestampInvalidSnapshotFreezesAnchor()
+    {
+        var time = new ManualPlaybackClock();
+        var clock = new AudioMediaClock(time, 0);
+        var segment = new AudioClockSegment(1, Rate, 0, Rate, 0, 1000 * Ms);
+        clock.Reanchor(segment);
+        Assert.That(clock.Update(Sample(0, time.Now), true), Is.True);
+        var invalid = Sample(0, time.Now) with
+        {
+            IsValid = false, Reliability = AudioClockReliability.Unavailable
+        };
+        Assert.That(clock.Update(invalid, true), Is.False);
+        Assert.That(clock.State, Is.EqualTo(AudioClockState.InvalidSample));
+    }
+
+    /// <summary>
     ///     <para>暂停和无效报告禁止外推，过期后锁定最后已返回值。</para>
     ///     <para>Pause and invalid reports disable interpolation and timeout holds the last reading.</para>
     /// </summary>
