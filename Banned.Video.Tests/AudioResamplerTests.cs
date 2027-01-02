@@ -154,4 +154,68 @@ public sealed class AudioResamplerTests
         Assert.Throws<ObjectDisposedException>(() => converter.Convert(input, 2, output));
         Assert.Throws<ObjectDisposedException>(() => converter.Flush(output));
     }
+
+    /// <summary>
+    ///     <para>多块 44.1 kHz 到 48 kHz 非整比重采样并循环 Flush 至返回 0，核对累计输出帧数精确匹配采样率比。</para>
+    ///     <para>Feeds multiple 44.1 kHz chunks into a 48 kHz resampler, loops Flush until zero, and checks exact total output frames.</para>
+    /// </summary>
+    [Test]
+    public void MultiChunkNonIntegerResample_LoopFlushUntilZero_MatchesTotalFrames()
+    {
+        var source = new PcmFormat(44100, PcmLayout.Stereo, PcmEncoding.Float32, false);
+        var target = new PcmFormat(48000, PcmLayout.Stereo, PcmEncoding.Float32, false);
+        using var converter = new AudioResampler(source, target);
+        byte[][] input = Allocate(source, 441);
+        Span<float> srcSamples = MemoryMarshal.Cast<byte, float>(input[0].AsSpan());
+        for (int i = 0; i < srcSamples.Length; i++) srcSamples[i] = 0.25f;
+
+        int totalOut = 0;
+        for (int chunk = 0; chunk < 20; chunk++)
+        {
+            byte[][] output = Allocate(target, converter.Capacity(441));
+            totalOut += converter.Convert(input, 441, output);
+        }
+
+        int flushCalls = 0;
+        int flushedTotal = 0;
+        while (true)
+        {
+            byte[][] tail = Allocate(target, converter.Capacity(0));
+            int flushed = converter.Flush(tail);
+            flushCalls++;
+            if (flushed == 0) break;
+            flushedTotal += flushed;
+        }
+
+        Assert.That(flushedTotal, Is.Positive);
+        Assert.That(flushCalls, Is.GreaterThanOrEqualTo(2));
+        Assert.That(totalOut + flushedTotal, Is.EqualTo(9600));
+    }
+
+    /// <summary>
+    ///     <para>验证重复平面拒绝、容量整数溢出与原生初始化失败后的资源安全回收。</para>
+    ///     <para>Verifies duplicate plane rejection, capacity integer overflow and safe cleanup when native initialization fails.</para>
+    /// </summary>
+    [Test]
+    public void DuplicatePlanesCapacityOverflowAndNativeInitFailure_CleanUpSafely()
+    {
+        var planar = new PcmFormat(48000, PcmLayout.Stereo, PcmEncoding.Float32, true);
+        using (var converter = new AudioResampler(planar, planar))
+        {
+            byte[] shared = new byte[16 * planar.Stride];
+            byte[][] dup = [shared, shared];
+            byte[][] valid = Allocate(planar, 16);
+            Assert.Throws<ArgumentException>(() => converter.Convert(dup, 16, valid));
+            Assert.Throws<ArgumentException>(() => converter.Convert(valid, 16, dup));
+        }
+
+        using (var up = new AudioResampler(Mono with { Rate = 44100 }, Mono))
+            Assert.Throws<OverflowException>(() => up.Capacity(int.MaxValue));
+
+        // 超大采样率使 swr_init 失败，核对失败路径释放部分分配且不影响后续正常构造
+        var invalidNative = new PcmFormat(int.MaxValue, PcmLayout.Mono, PcmEncoding.Float32, false);
+        Assert.Throws<InvalidDataException>(() => _ = new AudioResampler(invalidNative, Mono));
+        using var recovered = new AudioResampler(Mono, Mono);
+        Assert.That(recovered.Capacity(8), Is.GreaterThanOrEqualTo(8));
+    }
 }

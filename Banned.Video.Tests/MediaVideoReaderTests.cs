@@ -52,6 +52,51 @@ public sealed class MediaVideoReaderTests
         Assert.That(fallback.SelectedIndex, Is.EqualTo(1));
         Assert.That(fallback.Rejected.Select(r => r.Reason),
                     Is.EqualTo(new[] { MediaTrackRejectionReason.DecoderOpenFailed, MediaTrackRejectionReason.NoDecoder }));
+
+        // 无音轨时返回负索引且无故障、无拒绝记录
+        var videoOnly = new MediaTrackInfo(0, MediaTrackKind.Video, "h264", 1, true, false, null, 1, 1000, null, null);
+        var noAudio = MediaTrackSelection.SelectAudio([videoOnly], _ => true, _ => null);
+        Assert.That(noAudio.SelectedIndex, Is.EqualTo(-1));
+        Assert.That(noAudio.Failure, Is.EqualTo(MediaErrorKind.None));
+        Assert.That(noAudio.Rejected, Is.Empty);
+
+        // 全部音轨均不可解码时，按最接近可解码的失败原因汇总并记录全部拒绝项
+        var allNoDecoder = MediaTrackSelection.SelectAudio(tracks, _ => false, _ => null);
+        Assert.That(allNoDecoder.SelectedIndex, Is.EqualTo(-1));
+        Assert.That(allNoDecoder.Failure, Is.EqualTo(MediaErrorKind.NoDecoder));
+        Assert.That(allNoDecoder.Rejected, Has.Count.EqualTo(3));
+
+        var allFailed = MediaTrackSelection.SelectAudio(
+            tracks,
+            t => t.Index == 2,
+            _ => MediaTrackRejectionReason.DecoderOpenFailed);
+        Assert.That(allFailed.SelectedIndex, Is.EqualTo(-1));
+        Assert.That(allFailed.Failure, Is.EqualTo(MediaErrorKind.DecoderError));
+        Assert.That(allFailed.Rejected.Select(r => (r.StreamIndex, r.Reason)), Is.EqualTo(new[]
+        {
+            (2, MediaTrackRejectionReason.DecoderOpenFailed),
+            (0, MediaTrackRejectionReason.NoDecoder),
+            (1, MediaTrackRejectionReason.NoDecoder)
+        }));
+    }
+
+    /// <summary>
+    ///     <para>解复用器在仍持有未归还包时直接释放，必须安全清理且原生对象计数归零。</para>
+    ///     <para>Disposing MediaDemuxer while holding an unreturned packet cleans up safely with zero native leaks.</para>
+    /// </summary>
+    [Test]
+    public void Demuxer_DisposeWhileHoldingUnreturnedPacket_ReleasesCleanly()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        var demux = new MediaDemuxer();
+        Assert.That(demux.Open(M8MediaSamples.S02AudioVideo(), default).Succeeded, Is.True);
+        Assert.That(demux.ReadPacket(default), Is.Not.Null);
+
+        // 不调用 UnrefPacket 直接释放，验证内部释放借用包并归零原生对象
+        demux.Dispose();
+        demux.Dispose();
+        Assert.That(demux.CleanupFault, Is.Null);
+        Assert.That(MediaNativeObjectTracker.LiveCount, Is.EqualTo(baseline));
     }
 
     /// <summary>

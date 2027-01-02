@@ -185,4 +185,53 @@ public sealed class MediaAudioDecoderTests
         Assert.That(blocks[^1].PtsTicks, Is.EqualTo(-500000));
         Assert.That(blocks[^1].FrameCount, Is.EqualTo(10));
     }
+
+    /// <summary>
+    ///     <para>跨格式变化且新段缺失 PTS 时，已锚定段保持非估计语义并衔接旧段末尾，未锚定段保持估计语义。</para>
+    ///     <para>When format changes with missing PTS, an already-anchored stream stays non-estimated from the previous end while an unanchored stream stays estimated.</para>
+    /// </summary>
+    [Test]
+    public void FormatChangeWithMissingPts_PreservesEstimatedSemantics()
+    {
+        var source44k = Mono with { Rate = 44100 };
+
+        // 场景 A：首段已有真实 PTS（非估计），跨格式变化后新段缺失 PTS，继续沿已锚定累计时间推进且保持非估计
+        using (var anchored = new AudioSegmentWriter(Mono, 1, 1000, 0))
+        {
+            List<DecodedAudioBlock> blocks = [];
+            anchored.Write(source44k, [new byte[8820]], 4410, 100, blocks.Add);
+            Assert.That(blocks[^1].IsEstimated, Is.False);
+            Assert.That(blocks[^1].FormatGeneration, Is.EqualTo(1));
+
+            anchored.Write(Mono, [new byte[20]], 10, ffmpeg.AV_NOPTS_VALUE, blocks.Add);
+            anchored.Flush(blocks.Add);
+
+            DecodedAudioBlock tail = blocks[^2];
+            DecodedAudioBlock next = blocks[^1];
+            Assert.That(tail.IsResamplerTail, Is.True);
+            Assert.That(tail.IsEstimated, Is.False);
+            Assert.That(next.FormatGeneration, Is.EqualTo(2));
+            Assert.That(next.IsEstimated, Is.False);
+            Assert.That(next.PtsTicks, Is.EqualTo(tail.PtsTicks + tail.DurationTicks));
+            Assert.That(next.PtsTicks, Is.EqualTo(2_000_000));
+        }
+
+        // 场景 B：首段缺失 PTS（估计），跨格式变化后新段仍缺失 PTS，继续保持估计标记并衔接旧段末尾
+        using (var estimated = new AudioSegmentWriter(Mono, 1, 1000, 50))
+        {
+            List<DecodedAudioBlock> blocks = [];
+            estimated.Write(source44k, [new byte[8820]], 4410, ffmpeg.AV_NOPTS_VALUE, blocks.Add);
+            Assert.That(blocks[^1].IsEstimated, Is.True);
+
+            estimated.Write(Mono, [new byte[20]], 10, ffmpeg.AV_NOPTS_VALUE, blocks.Add);
+            estimated.Flush(blocks.Add);
+
+            DecodedAudioBlock tail = blocks[^2];
+            DecodedAudioBlock next = blocks[^1];
+            Assert.That(next.FormatGeneration, Is.EqualTo(2));
+            Assert.That(next.IsEstimated, Is.True);
+            Assert.That(next.PtsTicks, Is.EqualTo(tail.PtsTicks + tail.DurationTicks));
+            Assert.That(next.PtsTicks, Is.EqualTo(1_500_000));
+        }
+    }
 }

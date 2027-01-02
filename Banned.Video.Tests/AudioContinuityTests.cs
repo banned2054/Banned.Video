@@ -169,6 +169,60 @@ public sealed class AudioContinuityTests
     }
 
     /// <summary>
+    ///     <para>在设备每次仅接收部分帧的背压下，验证前向空洞补静音与反向重叠裁剪计数均精确无重复累计。</para>
+    ///     <para>Verifies exact InsertedSilenceFrames and SkippedOverlapFrames counts without double counting under partial-write backpressure.</para>
+    /// </summary>
+    [Test]
+    public async Task PartialWriteBackpressure_TracksExactInsertedSilenceAndSkippedOverlapFrames()
+    {
+        var clock = new ManualPlaybackClock();
+        var output = new SinkAudioOutput { MaxAcceptPerCall = 128 };
+        await output.OpenAsync(1, Managed48kFlt);
+        await using var coordinator = new AudioPlaybackCoordinator<DummyFrame>(
+            output, 1, Managed48kFlt, new EmptyFrameSource(), new DummySubmitter(), clock, 0, new PlaybackCoreOptions());
+
+        static long TicksAt(long frames) => (long)((Int128)frames * TimeSpan.TicksPerSecond / 48000);
+        byte[] pcm1000 = new byte[1000 * Managed48kFlt.BytesPerFrame];
+        byte[] pcm300 = new byte[300 * Managed48kFlt.BytesPerFrame];
+
+        static void WriteAll(AudioPlaybackCoordinator<DummyFrame> coord, AudioBlock block)
+        {
+            int offset = 0;
+            int guard = 0;
+            while (offset < block.FrameCount)
+            {
+                int accepted = coord.TryWrite(block, offset);
+                offset += accepted;
+                Assert.That(++guard, Is.LessThan(200), "背压重试循环超出预期上限。");
+            }
+        }
+
+        // 首块写入 1000 帧（t = 0）
+        using (var first = new AudioBlock(1, TimeSpan.Zero, Managed48kFlt, pcm1000))
+            WriteAll(coordinator, first);
+        Assert.That(coordinator.InsertedSilenceFrames, Is.EqualTo(0));
+        Assert.That(coordinator.SkippedOverlapFrames, Is.EqualTo(0));
+
+        // 注入精确 6000 帧（125 ms，跨多轮 80 ms 静音块且受 128 帧背压切分）的前向空洞，再写入 1000 帧
+        using (var gapped = new AudioBlock(1, TimeSpan.FromTicks(TicksAt(7000)), Managed48kFlt, pcm1000))
+            WriteAll(coordinator, gapped);
+        Assert.That(coordinator.InsertedSilenceFrames, Is.EqualTo(6000));
+        Assert.That(coordinator.SkippedOverlapFrames, Is.EqualTo(0));
+
+        // 注入精确 350 帧部分重叠（起点 7650 < 当前 8000），剩余 650 帧受 128 帧背压分多轮写入，验证重叠仅计数一次
+        using (var partialOverlap = new AudioBlock(1, TimeSpan.FromTicks(TicksAt(7650)), Managed48kFlt, pcm1000))
+            WriteAll(coordinator, partialOverlap);
+        Assert.That(coordinator.SkippedOverlapFrames, Is.EqualTo(350));
+        Assert.That(coordinator.InsertedSilenceFrames, Is.EqualTo(6000));
+
+        // 注入完全重叠块（300 帧均早于当前 8650），单次调用全量跳过并精确累计
+        using (var fullOverlap = new AudioBlock(1, TimeSpan.FromTicks(TicksAt(8000)), Managed48kFlt, pcm300))
+            Assert.That(coordinator.TryWrite(fullOverlap), Is.EqualTo(300));
+        Assert.That(coordinator.SkippedOverlapFrames, Is.EqualTo(650));
+        Assert.That(coordinator.InsertedSilenceFrames, Is.EqualTo(6000));
+    }
+
+    /// <summary>
     ///     <para>用于纯音频协调器离线测试的占位视频帧。</para>
     ///     <para>Placeholder video frame for offline audio coordinator tests.</para>
     /// </summary>
@@ -228,6 +282,12 @@ public sealed class AudioContinuityTests
         private AudioFormat _format;
 
         /// <summary>
+        ///     <para>单次 TryWrite 最多接收的帧数上限，用于模拟部分写入背压。</para>
+        ///     <para>Maximum frames accepted per TryWrite call for simulating partial-write backpressure.</para>
+        /// </summary>
+        internal int MaxAcceptPerCall { get; set; } = int.MaxValue;
+
+        /// <summary>
         ///     <para>按请求格式记录并返回协商格式。</para>
         ///     <para>Records and returns the requested format as negotiated.</para>
         /// </summary>
@@ -238,10 +298,11 @@ public sealed class AudioContinuityTests
         }
 
         /// <summary>
-        ///     <para>同步接收全部剩余帧。</para>
-        ///     <para>Synchronously accepts all remaining frames.</para>
+        ///     <para>按单次上限同步接收剩余帧。</para>
+        ///     <para>Synchronously accepts remaining frames up to MaxAcceptPerCall.</para>
         /// </summary>
-        public AudioWriteResult TryWrite(AudioBlock block, int frameOffset = 0) => new(block.FrameCount - frameOffset);
+        public AudioWriteResult TryWrite(AudioBlock block, int frameOffset = 0) =>
+            new(Math.Min(block.FrameCount - frameOffset, MaxAcceptPerCall));
 
         /// <summary>
         ///     <para>无操作启动。</para>
