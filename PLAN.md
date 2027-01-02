@@ -10,7 +10,7 @@
 
 **`Banned.Video`** 的目标是面向 .NET 开发者的跨平台嵌入式媒体播放引擎。应用只需引用对应 GUI 框架的一个 NuGet 包（首个为 `Banned.Video.Avalonia`），即可通过普通控件播放视频，在同一窗口叠加半透明控制栏、字幕和弹幕。项目原创代码采用 Apache-2.0，第三方依赖保留各自许可。
 
-**当前进度**　M1～M8.5 主线已完成。[M8 验收归档](Docs/Archive/M8-VideoDecoding.md) 记录持续解复用与视频软解、Windows 后台与窗口回归，以及 Android ARM64 最终包检查和较早 APK 的真机验证；[M8.5 Android 共享纹理合成](Docs/Archive/Android-SharedTextureComposition.md) 已将 Skia 三槽直采收编入 `Banned.Video.Avalonia` 并默认在 Android EGL 宿主启用。下一阶段由 M9 接入音频解码与输出，M10 交付本地音视频播放与 Avalonia 单包接入，M17 按已验证的支持范围准备稳定版 NuGet。
+**当前进度**　M1～M9 主线已完成。[M8 验收归档](Docs/Archive/M8-VideoDecoding.md) 与 [M8.5 Android 共享纹理合成](Docs/Archive/Android-SharedTextureComposition.md) 已收编视频解码与 Skia 三槽直采；[M9 验收归档](Docs/Archive/M9-AudioSync.md) 已完成双流音频解码/重采样/同步与路由恢复，并覆盖 Windows Debug/Release/NativeAOT 三产物实机回归、Android ARM64 完整打包签名与 Xperia 1 双轨自然结束（剩余 5 项平台与专项补验转入 [§5](#deferred)）。下一阶段推进 M10（Batch 10.1a 纯托管播放状态机已先期落地），交付本地音视频播放与 Avalonia 单包接入，M17 按已验证的支持范围准备稳定版 NuGet。
 
 核心定位：
 
@@ -263,7 +263,7 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
   - [x] M7.8 独立消费。通过单一 Avalonia 入口包还原并验证 Windows 与 Android 产物。
 - [x] **[M8　解复用与视频软解](Docs/Archive/M8-VideoDecoding.md)**。读取本地媒体和轨道，只播放视频，不打开音频设备。按时间戳调度有界帧队列，将真实 8/10-bit 视频帧、色彩及 HDR 元数据接入现有渲染管线，验证变帧率、宽高比和播放结束。
 - [x] **[M8.5　Android 共享纹理合成](Docs/Archive/Android-SharedTextureComposition.md)**。2026-12-29 主线验收通过并归档。Skia 三槽直采（Vulkan → AHardwareBuffer → EGLImage → `AndroidSkiaVisual`）已收编入 `Banned.Video.Avalonia` 并设为 Android EGL 宿主默认优先路径（保留自动回读回退）。6 场景 `SyntheticTestBench` 像素对照逐像素零误差、144 分区条码零回跳零混帧、32 轮 A/B/C/D 矩阵全屏 C/D 均 539～540 帧且 ≥29.58 fps（零回读零回退）、10 分钟 D 组长稳（34 轮 / 18,359 帧）无泄漏无回退、Windows Debug（170/170）/ NativeAOT（168/2 跳过）与独立消费者回归全部通过。受设备条件限制的仅 GLES 3.0 / GLES 2.0 回退 / 16 KB 页设备补验见 §5。
-- [ ] **[M9　音频与音画同步](Docs/M9-AudioSync.md)**。完成音频解码、重采样、设备输出、音量与静音，以音频时钟同步视频，覆盖无音轨、设备切换、系统中断及恢复。
+- [x] **[M9　音频与音画同步](Docs/Archive/M9-AudioSync.md)**。2027-01-02 主线验收通过并归档（受限与待补验范围见 [§5](#deferred)）。已完成音频解码、重采样、WASAPI / AAudio 输出、音量与静音、音频主时钟同步及路由恢复，覆盖 Windows 三产物实机回归、Android ARM64 打包签名与 Xperia 1 双轨自然结束。
 - [ ] **[M10　播放控制与 Avalonia 单包接入](Docs/M10-PlaybackControls.md)**。统一异步打开、取消、播放、暂停、停止、定位、变速、循环和状态通知。独立应用只引用 `Banned.Video.Avalonia` 即可通过可绑定的 `VideoView` 播放本地音视频，按平台记录接入结果。
 
 ### M11～M14　媒体能力与硬件加速
@@ -300,6 +300,12 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
 - 共享合成中，在呈现目标仍附着时切换内部 `FrameTick` 可能短暂显示旧帧。现有 Windows 与 Android 播放宿主均在会话交替前排空。支持同一附件内切换时补齐帧隔离。
 - 可恢复拒帧已有计数，部分路径未保留逐帧原因和索引。逐帧诊断留待后续完善。
 - Windows 系统默认音频设备热切换的主动 COM `IMMNotificationClient` 监听（受 Sandbox 零 `unsafe` 与 NativeAOT 回调生命周期风险限制延后；当前由流失效 HRESULT 与可注入 `NotifyRouteChanged` 覆盖路由恢复）。
+- **M9 补验与受限项**（详见 [M9 归档](Docs/Archive/M9-AudioSync.md)）：
+  - 完整片长（23 min+）实机长跑及 55 ms 长音频尾帧保持实测（需在用户方便时单实例连续播放完整剧集核验长期漂移与尾帧保持）。
+  - 物理热切换音频设备/蓝牙路由与听感验证（需在物理插拔/切换输出设备条件下单实例有声实测；前述 `IMMNotificationClient` 主动监听另行延后）。
+  - 外部光学/声学仪器校准的物理声画同步偏差测量与 30 分钟稳定有线门槛（当前仅软件调度偏差；需外部光电/麦克风同步采集设备补测）。
+  - Android 真机系统中断（来电/焦点/拔耳机/后台）、多机型 HAL 回归及 16 KB 页真机验证（`zipalign -c -P 16 4` 仅证明对齐检查通过；另注 Xperia 1 `1c89644` 运行时媒体音量归零仅验证链路/排空，且存在约 14.3% 跳帧的性能限制）。
+  - Linux、macOS、iOS 音频输出、路由与中断待验（待对应平台环境就绪后按下方平台顺序补验）。
 
 **M7 起跨阶段的平台补验**　[平台边界与复测条件](Docs/Archive/M7-CrossPlatformComposition.md#51-平台代码边界与复测顺序) · [逐平台结果与证据](Docs/Archive/M7-CrossPlatformComposition.md#m7-results)
 

@@ -1,6 +1,6 @@
 # M10　播放控制与 Avalonia 单包接入
 
-**参考草案 · 未实施。** 以独立应用开发者能完成的操作为验收入口。应用只直接引用一个 Banned.Video 包，绑定本地路径后可播放、暂停、定位、变速、循环、停止和换源，能显示进度并处理错误。属性名、默认行为、变速策略和测试次数为建议值，实施前结合 [M9](M9-AudioSync.md) 的实际设备能力复核。
+**实施中（Batch 10.1a 纯托管状态机已落地 `05edb7a`、`8dc7cb1`）。** 以独立应用开发者能完成的操作为验收入口。应用只直接引用一个 Banned.Video 包，绑定本地路径后可播放、暂停、定位、变速、循环、停止和换源，能显示进度并处理错误。属性名、默认行为、变速策略和测试次数为建议值，实施前结合 [M9](Archive/M9-AudioSync.md) 的实际设备能力复核。
 
 前置依据为 [总计划](../PLAN.md)、[M7 消费者验收](Archive/M7-CrossPlatformComposition.md)、[M8 视频会话](Archive/M8-VideoDecoding.md) 和 [M8.5 呈现归档](Archive/Android-SharedTextureComposition.md)。网络、Stream、自定义输入、字幕与轨道切换按 M11、M12 分开交付。M10 不要求硬解、无缝循环或稳定版发布。
 
