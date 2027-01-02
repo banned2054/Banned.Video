@@ -136,7 +136,7 @@ internal sealed class MediaAvSource : IDisposable
     ///     <para>将交错托管音频格式映射为 FFmpeg 侧 PCM 描述。</para>
     ///     <para>Maps an interleaved managed audio format to an FFmpeg PCM format.</para>
     /// </summary>
-    private static PcmFormat ToPcmFormat(AudioFormat format)
+    internal static PcmFormat ToPcmFormat(AudioFormat format)
     {
         if (!format.IsInterleaved) throw new ArgumentException("Expected interleaved PCM.", nameof(format));
         var layout = format.ChannelLayout switch

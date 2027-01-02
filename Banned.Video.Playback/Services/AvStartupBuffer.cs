@@ -318,14 +318,14 @@ internal sealed class AvStartupBuffer
     ///     <para>Drains staged audio and pending audio EOF with backpressure retry while honoring the supplied internal linked token.</para>
     /// </summary>
     internal void DrainAudioBlocking(
-        AudioPlaybackCoordinator<DecodedVideoFrame> coordinator,
-        long generation,
+        Func<AudioBlock, int, int> writeBlock,
+        Func<bool> tryFinishAudio,
         object audioWriteGate,
         object sessionGate,
         Func<bool> isStopping,
         CancellationToken token)
     {
-        while (!TryPumpAudio(coordinator, generation, audioWriteGate, sessionGate, isStopping))
+        while (!TryPumpAudio(writeBlock, tryFinishAudio, audioWriteGate, sessionGate, isStopping))
         {
             token.ThrowIfCancellationRequested();
             if (token.WaitHandle.WaitOne(2)) token.ThrowIfCancellationRequested();
@@ -333,12 +333,12 @@ internal sealed class AvStartupBuffer
     }
 
     /// <summary>
-    ///     <para>按 FIFO 顺序非阻塞推送暂存音频，排空后发送待处理的音频 EOF；始终先取音频写入锁再短持会话锁。</para>
-    ///     <para>Pushes staged audio in FIFO order without blocking and signals pending audio EOF once empty, always acquiring the audio write lock before the session lock.</para>
+    ///     <para>按 FIFO 顺序非阻塞推送暂存音频，仅在 <paramref name="tryFinishAudio" /> 返回真后才清除待发送 EOF 标志；始终先取音频写入锁再短持会话锁。</para>
+    ///     <para>Pushes staged audio in FIFO order without blocking and clears the pending EOF flag only after <paramref name="tryFinishAudio" /> returns true, always acquiring audioWriteGate before sessionGate.</para>
     /// </summary>
     internal bool TryPumpAudio(
-        AudioPlaybackCoordinator<DecodedVideoFrame> coordinator,
-        long generation,
+        Func<AudioBlock, int, int> writeBlock,
+        Func<bool> tryFinishAudio,
         object audioWriteGate,
         object sessionGate,
         Func<bool> isStopping)
@@ -356,8 +356,7 @@ internal sealed class AvStartupBuffer
                     if (_stagedAudio.Count == 0)
                     {
                         finishAudio = _audioEofPending;
-                        _audioEofPending = false;
-                        Volatile.Write(ref _hasPendingAudioFlag, 0);
+                        if (!finishAudio) Volatile.Write(ref _hasPendingAudioFlag, 0);
                         head = null;
                         offset = 0;
                     }
@@ -370,10 +369,16 @@ internal sealed class AvStartupBuffer
                 }
                 if (head is null)
                 {
-                    if (finishAudio) coordinator.FinishAudio(generation);
+                    if (!finishAudio) return true;
+                    if (!tryFinishAudio()) return false;
+                    lock (sessionGate)
+                    {
+                        _audioEofPending = false;
+                        if (_stagedAudio.Count == 0) Volatile.Write(ref _hasPendingAudioFlag, 0);
+                    }
                     return true;
                 }
-                int accepted = coordinator.TryWrite(head, offset);
+                int accepted = writeBlock(head, offset);
                 if (accepted == 0) return false;
                 lock (sessionGate)
                 {

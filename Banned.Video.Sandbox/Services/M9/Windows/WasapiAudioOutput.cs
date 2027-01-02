@@ -49,6 +49,7 @@ internal sealed class WasapiAudioOutput : IAudioOutput, IGracefulAudioStop
     private byte[] _lastFrameBytes = null!;
     private volatile Action? _command;
     private volatile TaskCompletionSource<AudioGracefulStopOutcome>? _pendingFade;
+    private Action<long, Exception>? _faultHandler;
     private volatile Exception? _failure;
     private volatile bool _closing;
     private volatile bool _fadingOut;
@@ -148,6 +149,12 @@ internal sealed class WasapiAudioOutput : IAudioOutput, IGracefulAudioStop
     /// <summary><para>当前代次的设备失效分类，健康时为 None。</para>
     /// <para>Classified device failure of the current generation, or None when healthy.</para></summary>
     internal WasapiFailureKind FailureKind => WasapiErrors.Classify(_failure);
+
+    /// <summary>
+    ///     <para>注册或清除异步设备故障回调；仅在工作线程已成功打开、非主动关闭且释放原生接口之后经线程池异步派发。</para>
+    ///     <para>Registers or clears an asynchronous fault callback dispatched on the thread pool only after an opened worker fails unprompted and releases native interfaces.</para>
+    /// </summary>
+    internal void SetFaultHandler(Action<long, Exception>? handler) => Volatile.Write(ref _faultHandler, handler);
 
     /// <summary>
     ///     <para>读取当前或最近一次关闭前的只读诊断快照，不触发原生调用，且绝不阻塞实时音频线程。</para>
@@ -536,6 +543,8 @@ internal sealed class WasapiAudioOutput : IAudioOutput, IGracefulAudioStop
     /// <para>Opens, runs the event loop and releases COM after stopping on the dedicated thread.</para></summary>
     private void Run(TaskCompletionSource<AudioFormat> ready)
     {
+        long generation = Volatile.Read(ref _generation);
+        bool opened = false;
         try
         {
             var (format, frames) = _endpoint.Open();
@@ -547,7 +556,11 @@ internal sealed class WasapiAudioOutput : IAudioOutput, IGracefulAudioStop
             _negotiatedFormat = new FormatBox(format);
             Interlocked.Increment(ref _openCount);
             if (_closing) ready.TrySetCanceled();
-            else ready.SetResult(format);
+            else
+            {
+                opened = true;
+                ready.SetResult(format);
+            }
             while (!_closing)
             {
                 _endpoint.Wait();
@@ -591,6 +604,13 @@ internal sealed class WasapiAudioOutput : IAudioOutput, IGracefulAudioStop
             catch (Exception error)
             {
                 _failure ??= error;
+            }
+            if (opened && !_closing && _failure is { } fault && Volatile.Read(ref _faultHandler) is { } handler)
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(
+                    static state => state.Handler(state.Gen, state.Fault),
+                    (Handler: handler, Gen: generation, Fault: fault),
+                    preferLocal: false);
             }
         }
     }

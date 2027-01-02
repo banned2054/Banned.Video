@@ -134,6 +134,49 @@ internal interface IGracefulAudioStop
 }
 
 /// <summary>
+///     <para>设备重协商后的混音格式无法在播放侧无损/同采样率转换时抛出的不可恢复异常。</para>
+///     <para>Unrecoverable exception thrown when a renegotiated device mix format cannot be converted by the playback session.</para>
+/// </summary>
+internal sealed class AudioFormatUnavailableException : InvalidOperationException
+{
+    /// <summary>
+    ///     <para>以描述信息构造格式不可用异常。</para>
+    ///     <para>Creates a format-unavailable exception with the specified message.</para>
+    /// </summary>
+    internal AudioFormatUnavailableException(string message) : base(message) { }
+}
+
+/// <summary>
+///     <para>平台无关的音频路由恢复宿主契约：将底层输出故障与路由切换桥接到双轨播放会话，保持 Playback 零 WASAPI 依赖。</para>
+///     <para>Platform-neutral audio route recovery host contract bridging output faults and route changes to dual-track playback without WASAPI dependencies in Playback.</para>
+/// </summary>
+internal interface IAudioRouteHandler
+{
+    /// <summary>
+    ///     <para>绑定已打开的音频输出与播放协调器，注册阻塞态与不可恢复故障回调。</para>
+    ///     <para>Attaches an open audio output and playback coordinator with blocking and unrecoverable-fault callbacks.</para>
+    /// </summary>
+    void Attach<TFrame>(
+        IAudioOutput output,
+        AudioPlaybackCoordinator<TFrame> coordinator,
+        long initialGeneration,
+        Action<bool> onRouteBlockedChanged,
+        Action<Exception> onUnrecoverableFault) where TFrame : class, IDisposable;
+
+    /// <summary>
+    ///     <para>同步兜底拦截输出写入或采样异常；若已交由路由恢复接管返回真，否则返回假。</para>
+    ///     <para>Synchronously intercepts an output write or sample error, returning true when route recovery takes ownership.</para>
+    /// </summary>
+    bool TryHandleOutputError(long failedGeneration, Exception error);
+
+    /// <summary>
+    ///     <para>幂等停止路由恢复并等待全部在途恢复续体退出；不关闭底层音频输出。</para>
+    ///     <para>Idempotently stops route recovery and awaits in-flight continuations without closing the audio output.</para>
+    /// </summary>
+    ValueTask StopAsync();
+}
+
+/// <summary>
 ///     <para>设备关闭与恢复的通用失败分类，不依赖具体平台类型。</para>
 ///     <para>Platform-neutral failure classification for device closing and recovery.</para>
 /// </summary>

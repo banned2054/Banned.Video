@@ -29,6 +29,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     private readonly MediaAvSource _source;
     private readonly AvVideoFrameSource _videoSource;
     private readonly AvStartupBuffer _startup;
+    private readonly IAudioRouteHandler? _routeHandler;
     private readonly Action<AvSessionStage, CancellationToken>? _stageHook;
     private readonly Func<MediaAvOpenInfo, MediaAvOpenInfo>? _openInfoOverride;
     private readonly CancellationTokenSource _cts = new();
@@ -43,6 +44,13 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     private AudioFormat? _negotiatedFormat;
     private AudioPlaybackCoordinator<DecodedVideoFrame>? _coordinator;
     private PlaybackCore<DecodedVideoFrame>? _videoCore;
+    private AudioResampler? _blockConverter;
+    private AudioFormat _blockConverterSrc, _blockConverterDst;
+    private byte[]? _blockScratch;
+    private AudioBlock? _adaptedSource;
+    private AudioBlock? _adaptedBlock;
+    private long _adaptedGen;
+    private AudioFormat _adaptedFormat;
     private PlaybackFault? _fault;
     private PlaybackFault? _cleanupFault;
     private Task? _cleanupTask;
@@ -50,8 +58,10 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     private int _activeTicks;
     private bool _hasAudio;
     private bool _audioOutputClosed;
+    private bool _committing;
     private bool _started;
     private bool _paused;
+    private bool _routeBlocked;
     private bool _stopping;
     private bool _workersJoined;
     private bool _videoCleaned;
@@ -65,7 +75,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         string path, IVideoRenderEngine engine, Func<IAudioOutput> audioOutputFactory, IPlaybackClock clock,
         PlaybackCoreOptions options, AudioFormat requestedAudioFormat, Action<DecodedVideoFrame>? beforeSubmit,
         PacketLimits? packetLimits, int videoBridgeCapacity, Action<AvSessionStage, CancellationToken>? stageHook,
-        Func<MediaAvOpenInfo, MediaAvOpenInfo>? openInfoOverride)
+        Func<MediaAvOpenInfo, MediaAvOpenInfo>? openInfoOverride, IAudioRouteHandler? routeHandler)
     {
         _path = path;
         _audioOutputFactory = audioOutputFactory;
@@ -73,6 +83,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         _clock = clock;
         _options = options;
         _requestedAudioFormat = requestedAudioFormat;
+        _routeHandler = routeHandler;
         _stageHook = stageHook;
         _openInfoOverride = openInfoOverride;
         _source = new MediaAvSource(packetLimits);
@@ -91,7 +102,8 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         Action<DecodedVideoFrame>? beforeSubmit = null, PacketLimits? packetLimits = null,
         int videoBridgeCapacity = AvVideoFrameSource.DefaultCapacity,
         Action<AvSessionStage, CancellationToken>? stageHook = null,
-        Func<MediaAvOpenInfo, MediaAvOpenInfo>? openInfoOverride = null)
+        Func<MediaAvOpenInfo, MediaAvOpenInfo>? openInfoOverride = null,
+        IAudioRouteHandler? routeHandler = null)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(engine);
@@ -101,7 +113,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         return new AvPlaybackSession(
             path, engine, audioOutputFactory, clock, resolvedOptions,
             requestedAudioFormat ?? DefaultRequestedAudioFormat, beforeSubmit, packetLimits,
-            videoBridgeCapacity, stageHook, openInfoOverride);
+            videoBridgeCapacity, stageHook, openInfoOverride, routeHandler);
     }
 
     /// <summary>
@@ -183,10 +195,19 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     }
 
     /// <summary>
-    ///     <para>音频输出协商后的实际格式；无音轨时为空。</para>
-    ///     <para>Actual audio format negotiated with the output, or null when video-only.</para>
+    ///     <para>音频输出协商后的当前有效格式（含路由切换后重协商的格式）；无音轨时为空。</para>
+    ///     <para>Active negotiated audio format including any renegotiated format after route recovery, or null when video-only.</para>
     /// </summary>
-    internal AudioFormat? NegotiatedAudioFormat { get { lock (_gate) return _negotiatedFormat; } }
+    internal AudioFormat? NegotiatedAudioFormat
+    {
+        get
+        {
+            AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator;
+            AudioFormat? negotiated;
+            lock (_gate) (coordinator, negotiated) = (_coordinator, _negotiatedFormat);
+            return coordinator?.Format ?? negotiated;
+        }
+    }
 
     /// <summary>
     ///     <para>双轨模式确立的共同原点（百纳秒刻度）；纯视频或尚未提交启动时为空。</para>
@@ -366,8 +387,16 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
             if (coordinator is not null)
             {
                 if (_startup.HasPendingAudioFast)
-                    _startup.TryPumpAudio(coordinator, AudioGeneration, _audioWriteGate, _gate, IsStoppingLocked);
-                return coordinator.Tick(out audioQueryMs);
+                    PumpStagedAudio(coordinator);
+                try
+                {
+                    return coordinator.Tick(out audioQueryMs);
+                }
+                catch (Exception error) when (_routeHandler is not null &&
+                                              _routeHandler.TryHandleOutputError(coordinator.ActiveGeneration, error))
+                {
+                    return new PlaybackTickResult(PlaybackTickKind.NoDueFrame, -1, -1, null);
+                }
             }
             return videoCore is not null
                 ? videoCore.Tick()
@@ -428,8 +457,8 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     }
 
     /// <summary>
-    ///     <para>设置暂停意图，同步冻结解复用包队列停滞计时并转发调度核心或协调器。</para>
-    ///     <para>Sets pause intent, freezing packet-queue stall timers and forwarding to the scheduler or coordinator.</para>
+    ///     <para>设置暂停意图，合并路由阻塞态冻结解复用包队列停滞计时并转发调度核心或协调器。</para>
+    ///     <para>Sets pause intent, combines with route blocking to freeze packet-queue stall timers and forwards to the scheduler or coordinator.</para>
     /// </summary>
     internal void SetPaused(bool paused)
     {
@@ -439,9 +468,9 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         {
             if (_stopping) return;
             _paused = paused;
+            _source.SetPaused(_paused || _routeBlocked);
             (coordinator, videoCore) = (_coordinator, _videoCore);
         }
-        _source.SetPaused(paused);
         if (coordinator is not null) coordinator.SetPaused(paused);
         else if (videoCore is not null)
         {
@@ -451,20 +480,29 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     }
 
     /// <summary>
-    ///     <para>若当前音频输出支持优雅淡出停止，则在取消与销毁会话前执行有界淡出停流；否则返回未尝试。</para>
-    ///     <para>Performs a bounded graceful audio fade-out stop before canceling and disposing the session when supported by the output; otherwise returns NotAttempted.</para>
+    ///     <para>幂等停止路由恢复并等待全部在途恢复续体退出；须在调用 <see cref="GracefulStopAudioAsync" /> 或关闭前执行。</para>
+    ///     <para>Idempotently stops route recovery and awaits in-flight continuations before graceful fade-out or shutdown.</para>
+    /// </summary>
+    internal ValueTask StopRouteRecoveryAsync() =>
+        _routeHandler is not null ? _routeHandler.StopAsync() : ValueTask.CompletedTask;
+
+    /// <summary>
+    ///     <para>若当前音频输出支持优雅淡出停止，则在取消与销毁会话前以协调器当前有效代次执行有界淡出停流；否则返回未尝试。</para>
+    ///     <para>Performs a bounded graceful audio fade-out stop using the active coordinator generation before canceling and disposing the session when supported; otherwise returns NotAttempted.</para>
     /// </summary>
     internal ValueTask<AudioGracefulStopOutcome> GracefulStopAudioAsync(
         int timeoutMs = 400, CancellationToken cancellationToken = default)
     {
         IAudioOutput? output;
+        AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator;
         lock (_gate)
         {
             if (!_hasAudio || _audioOutputClosed) return ValueTask.FromResult(AudioGracefulStopOutcome.SkippedNotRunning);
-            output = _audioOutput;
+            (output, coordinator) = (_audioOutput, _coordinator);
         }
+        long activeGeneration = coordinator?.ActiveGeneration ?? AudioGeneration;
         return output is IGracefulAudioStop graceful
-            ? graceful.FadeOutAndStopAsync(AudioGeneration, timeoutMs, cancellationToken)
+            ? graceful.FadeOutAndStopAsync(activeGeneration, timeoutMs, cancellationToken)
             : ValueTask.FromResult(AudioGracefulStopOutcome.NotAttempted);
     }
 
@@ -479,25 +517,35 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         {
             _stopping = true;
             videoCore = _videoCore;
+            Monitor.PulseAll(_gate);
         }
         RequestCancelInternal();
         videoCore?.Cancel();
     }
 
     /// <summary>
-    ///     <para>按固定顺序异步等待工作线程与在途节拍退出、清理暂存并关闭协调器或输出；关闭超时保留所有权并在再次调用时重试。</para>
-    ///     <para>Asynchronously awaits worker and in-flight tick exit, cleans staging and closes the coordinator or output in order, retaining ownership on close timeout for retry.</para>
+    ///     <para>按固定锁序（先在会话锁外停止路由恢复）异步等待工作线程与在途节拍退出、清理暂存并关闭协调器或输出；关闭超时保留所有权并在再次调用时重试。</para>
+    ///     <para>Stops route recovery outside the session lock, then awaits workers and in-flight ticks, cleans staging and closes the coordinator or output, retaining ownership on close timeout for retry.</para>
     /// </summary>
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
+        // 严格遵守 L1/L2 < L4 锁序：必须在获取 _gate 前先停止路由恢复。
+        await StopRouteRecoveryAsync().ConfigureAwait(false);
+        Task cleanup;
         lock (_gate)
         {
-            if (_disposed) return ValueTask.CompletedTask;
-            if (_cleanupTask is { IsCompleted: false } inFlight) return new ValueTask(inFlight);
-            Task task = CloseAsync();
-            if (!task.IsCompleted) _cleanupTask = task;
-            return new ValueTask(task);
+            if (_disposed) return;
+            if (_cleanupTask is { IsCompleted: false } inFlight)
+            {
+                cleanup = inFlight;
+            }
+            else
+            {
+                cleanup = CloseAsync();
+                if (!cleanup.IsCompleted) _cleanupTask = cleanup;
+            }
         }
+        await cleanup.ConfigureAwait(false);
     }
 
     /// <summary>
@@ -629,6 +677,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         long? ptsTicks = frame.RawPts != long.MinValue ? AvStartupBuffer.VideoPtsToTicks(frame) : null;
         lock (_gate)
         {
+            while (_committing && !_stopping) Monitor.Wait(_gate);
             if (_stopping) throw new OperationCanceledException(token);
             if (_started)
             {
@@ -660,6 +709,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator = null;
         lock (_gate)
         {
+            while (_committing && !_stopping) Monitor.Wait(_gate);
             if (_stopping) throw new OperationCanceledException(token);
             _firstAudioBlockTicks ??= block.StartMediaTime.Ticks;
             if (!_started)
@@ -681,12 +731,11 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         using (block)
         {
             if (coordinator is null) return;
-            _startup.DrainAudioBlocking(coordinator, AudioGeneration, _audioWriteGate, _gate, IsStoppingLocked, token);
+            DrainStagedAudioBlocking(coordinator, token);
             for (int offset = 0; offset < block.FrameCount;)
             {
                 token.ThrowIfCancellationRequested();
-                int accepted;
-                lock (_audioWriteGate) accepted = coordinator.TryWrite(block, offset);
+                int accepted = WriteBlockWithRecovery(coordinator, block, offset);
                 if (accepted > 0)
                 {
                     offset += accepted;
@@ -706,6 +755,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         bool completeNow = false;
         lock (_gate)
         {
+            while (_committing && !_stopping) Monitor.Wait(_gate);
             if (_stopping) return;
             if (_started) completeNow = true;
             else _startup.MarkVideoEofBeforeStart();
@@ -731,14 +781,17 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         {
             lock (_gate)
             {
+                while (_committing && !_stopping) Monitor.Wait(_gate);
                 if (_stopping) return;
                 alreadyStarted = _started;
                 _startup.MarkAudioEofPending(!alreadyStarted);
-                coordinator = alreadyStarted ? _coordinator : (_startup.CanCommit() ? CommitAudioStartupLocked() : null);
+                coordinator = alreadyStarted ? _coordinator : null;
             }
+            if (!alreadyStarted)
+                coordinator = CommitAudioStartupIfReady();
             if (coordinator is null) return;
             if (!alreadyStarted) _stageHook?.Invoke(AvSessionStage.StartupCommitted, token);
-            _startup.DrainAudioBlocking(coordinator, AudioGeneration, _audioWriteGate, _gate, IsStoppingLocked, token);
+            DrainStagedAudioBlocking(coordinator, token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -758,16 +811,11 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     {
         try
         {
-            AudioPlaybackCoordinator<DecodedVideoFrame>? newlyStarted = null;
-            lock (_gate)
-            {
-                if (!_stopping && !_started && _startup.CanCommit())
-                    newlyStarted = CommitAudioStartupLocked();
-            }
+            AudioPlaybackCoordinator<DecodedVideoFrame>? newlyStarted = CommitAudioStartupIfReady();
             if (newlyStarted is not null)
             {
                 _stageHook?.Invoke(AvSessionStage.StartupCommitted, token);
-                _startup.TryPumpAudio(newlyStarted, AudioGeneration, _audioWriteGate, _gate, IsStoppingLocked);
+                PumpStagedAudio(newlyStarted);
             }
         }
         catch (Exception error)
@@ -777,21 +825,260 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     }
 
     /// <summary>
-    ///     <para>锁内提交启动暂存并创建音频播放协调器。</para>
-    ///     <para>Commits startup staging and creates the audio playback coordinator under lock.</para>
+    ///     <para>在会话锁外构造协调器并绑定路由宿主（遵守 L2 &lt; L4 锁序），随后回到锁内原子发布会话状态。</para>
+    ///     <para>Constructs the coordinator and attaches the route handler outside the session lock (preserving L2 &lt; L4), then publishes session state atomically under lock.</para>
     /// </summary>
-    private AudioPlaybackCoordinator<DecodedVideoFrame> CommitAudioStartupLocked()
+    private AudioPlaybackCoordinator<DecodedVideoFrame>? CommitAudioStartupIfReady()
     {
-        long originTicks = _startup.Commit(_videoSource, _stopping || _cts.IsCancellationRequested);
-        var coordinator = new AudioPlaybackCoordinator<DecodedVideoFrame>(
-            _audioOutput!, AudioGeneration, _negotiatedFormat!.Value,
-            _videoSource, _submitter, _clock, originTicks, _options);
-        if (_paused) coordinator.SetPaused(true);
-        _coordinator = coordinator;
-        _videoCore = coordinator.Video;
-        _started = true;
-        _ = WatchCoreCompletionAsync(coordinator.Video);
+        long originTicks;
+        IAudioOutput output;
+        AudioFormat negotiated;
+        bool paused;
+        lock (_gate)
+        {
+            if (_stopping || _started || _committing || !_startup.CanCommit()) return null;
+            _committing = true;
+            try
+            {
+                originTicks = _startup.Commit(_videoSource, _stopping || _cts.IsCancellationRequested);
+                output = _audioOutput!;
+                negotiated = _negotiatedFormat!.Value;
+                paused = _paused;
+            }
+            catch
+            {
+                _committing = false;
+                Monitor.PulseAll(_gate);
+                throw;
+            }
+        }
+
+        // 在 L4 之外创建协调器并绑定路由宿主，防止 Attach 获取 L2 时与 L4 形成环路。
+        AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator = null;
+        try
+        {
+            coordinator = new AudioPlaybackCoordinator<DecodedVideoFrame>(
+                output, AudioGeneration, negotiated,
+                _videoSource, _submitter, _clock, originTicks, _options, ConvertReplayWindow);
+            if (paused) coordinator.SetPaused(true);
+            _routeHandler?.Attach(output, coordinator, AudioGeneration, OnRouteBlockedChanged, OnRouteUnrecoverableFault);
+        }
+        catch
+        {
+            // Attach 失败时仅取消已构造的视频核心，保留 output 所有权交由 HandleDemuxStopped 统一关闭。
+            coordinator?.Video.Cancel();
+            lock (_gate)
+            {
+                _committing = false;
+                Monitor.PulseAll(_gate);
+            }
+            throw;
+        }
+
+        bool pausedNow;
+        bool stoppingNow;
+        lock (_gate)
+        {
+            _coordinator = coordinator;
+            _videoCore = coordinator.Video;
+            _started = true;
+            _committing = false;
+            pausedNow = _paused;
+            stoppingNow = _stopping;
+            Monitor.PulseAll(_gate);
+            _ = WatchCoreCompletionAsync(coordinator.Video);
+        }
+        if (stoppingNow) coordinator.Video.Cancel();
+        else if (pausedNow != paused) coordinator.SetPaused(pausedNow);
         return coordinator;
+    }
+
+    /// <summary>
+    ///     <para>接收路由阻塞状态变化回调，在会话锁内合并用户暂停与路由阻塞并透传至解复用包队列（L2 &lt; L4 &lt; L6）。</para>
+    ///     <para>Handles route blocking state changes under the session lock, combining with user pause and forwarding to packet queues (L2 &lt; L4 &lt; L6).</para>
+    /// </summary>
+    private void OnRouteBlockedChanged(bool blocked)
+    {
+        lock (_gate)
+        {
+            _routeBlocked = blocked;
+            _source.SetPaused(_paused || _routeBlocked);
+        }
+    }
+
+    /// <summary>
+    ///     <para>接收路由恢复不可恢复故障回调并转入会话运行时故障通道。</para>
+    ///     <para>Receives unrecoverable route failure notifications and routes them into the session fault channel.</para>
+    /// </summary>
+    private void OnRouteUnrecoverableFault(Exception error) => FailRuntime(PlaybackFaultStage.Read, error);
+
+    /// <summary>
+    ///     <para>阻塞排空暂存音频与待发送 EOF，兼容路由恢复期间的代次/格式适配与同步故障兜底。</para>
+    ///     <para>Blocks draining staged audio and pending EOF with generation/format adaptation and synchronous route fault fallback.</para>
+    /// </summary>
+    private void DrainStagedAudioBlocking(AudioPlaybackCoordinator<DecodedVideoFrame> coordinator, CancellationToken token)
+    {
+        while (!PumpStagedAudio(coordinator))
+        {
+            token.ThrowIfCancellationRequested();
+            if (token.WaitHandle.WaitOne(2)) token.ThrowIfCancellationRequested();
+        }
+    }
+
+    /// <summary>
+    ///     <para>非阻塞推送暂存音频；仅在退出 L3 音频写入锁后调用路由故障兜底，严守 L2 &lt; L3 锁序。</para>
+    ///     <para>Non-blockingly pumps staged audio, invoking route error fallback only after releasing L3 to preserve L2 &lt; L3 ordering.</para>
+    /// </summary>
+    private bool PumpStagedAudio(AudioPlaybackCoordinator<DecodedVideoFrame> coordinator)
+    {
+        long failedGen = coordinator.ActiveGeneration;
+        try
+        {
+            return _startup.TryPumpAudio(
+                (block, offset) => WriteAdaptedBlockLocked(coordinator, block, offset, out failedGen),
+                () => coordinator.TryFinishAudio(coordinator.ActiveGeneration),
+                _audioWriteGate, _gate, IsStoppingLocked);
+        }
+        catch (Exception error) when (_routeHandler is not null && _routeHandler.TryHandleOutputError(failedGen, error))
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     <para>在 L3 内写入单块音频并在退出 L3 后执行路由故障兜底。</para>
+    ///     <para>Writes one audio block under L3 and executes route error fallback only after releasing L3.</para>
+    /// </summary>
+    private int WriteBlockWithRecovery(AudioPlaybackCoordinator<DecodedVideoFrame> coordinator, AudioBlock block, int offset)
+    {
+        long failedGen = coordinator.ActiveGeneration;
+        try
+        {
+            lock (_audioWriteGate)
+                return WriteAdaptedBlockLocked(coordinator, block, offset, out failedGen);
+        }
+        catch (Exception error) when (_routeHandler is not null && _routeHandler.TryHandleOutputError(failedGen, error))
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    ///     <para>在 L3 音频写入锁内按协调器当前目标代次与格式适配整块音频并缓存（保留原始 StartMediaTime，避免截断丢帧与重试风暴）。</para>
+    ///     <para>Adapts and caches a full audio block under L3 for the active generation and format, preserving the exact StartMediaTime across backpressure retries.</para>
+    /// </summary>
+    private int WriteAdaptedBlockLocked(
+        AudioPlaybackCoordinator<DecodedVideoFrame> coordinator, AudioBlock block, int offset, out long targetGeneration)
+    {
+        var (activeGen, activeFormat, ready) = coordinator.GetWriteTarget();
+        targetGeneration = activeGen;
+        if (!ready) return 0;
+
+        if (block.Generation == activeGen && block.Format == activeFormat)
+        {
+            ClearAdaptedBlockLocked();
+            return coordinator.TryWrite(block, offset);
+        }
+
+        AudioBlock adapted = GetOrCreateAdaptedBlockLocked(block, activeGen, activeFormat);
+        int accepted = coordinator.TryWrite(adapted, offset);
+        if (offset + accepted >= block.FrameCount) ClearAdaptedBlockLocked();
+        return accepted;
+    }
+
+    /// <summary>
+    ///     <para>按整块 (source, activeGen, activeFormat) 复用或生成完整适配块，同采样率格式变化严格校验 1:1 帧数。</para>
+    ///     <para>Reuses or builds a full adapted block for (source, activeGen, activeFormat), strictly verifying 1:1 frame count on same-rate conversion.</para>
+    /// </summary>
+    private AudioBlock GetOrCreateAdaptedBlockLocked(AudioBlock block, long activeGen, AudioFormat activeFormat)
+    {
+        if (_adaptedBlock is not null &&
+            ReferenceEquals(_adaptedSource, block) &&
+            _adaptedGen == activeGen &&
+            _adaptedFormat == activeFormat)
+            return _adaptedBlock;
+
+        ClearAdaptedBlockLocked();
+        ReadOnlySpan<byte> full = block.GetFrames(0);
+        AudioBlock created;
+        if (block.Format == activeFormat)
+        {
+            created = new AudioBlock(activeGen, block.StartMediaTime, activeFormat, full);
+        }
+        else
+        {
+            if (block.Format.SampleRate != activeFormat.SampleRate)
+                throw new AudioFormatUnavailableException(
+                    "Unrecoverable: negotiated format differs and cannot convert the replay window.");
+
+            if (_blockConverter is null || _blockConverterSrc != block.Format || _blockConverterDst != activeFormat)
+            {
+                _blockConverter?.Dispose();
+                _blockConverter = null;
+                _blockConverter = new AudioResampler(
+                    MediaAvSource.ToPcmFormat(block.Format), MediaAvSource.ToPcmFormat(activeFormat));
+                _blockConverterSrc = block.Format;
+                _blockConverterDst = activeFormat;
+            }
+
+            int totalFrames = block.FrameCount;
+            int neededBytes = checked(_blockConverter.Capacity(totalFrames) * activeFormat.BytesPerFrame);
+            if (_blockScratch is null || _blockScratch.Length < neededBytes)
+                _blockScratch = new byte[neededBytes];
+            byte[][] input = [full.ToArray()];
+            byte[][] output = [_blockScratch];
+            int writtenFrames = _blockConverter.Convert(input, totalFrames, output);
+            if (writtenFrames != totalFrames)
+                throw new AudioFormatUnavailableException(
+                    $"Unrecoverable: same-rate block conversion produced {writtenFrames} frames instead of {totalFrames}.");
+
+            created = new AudioBlock(
+                activeGen, block.StartMediaTime, activeFormat, _blockScratch.AsSpan(0, writtenFrames * activeFormat.BytesPerFrame));
+        }
+
+        _adaptedSource = block;
+        _adaptedBlock = created;
+        _adaptedGen = activeGen;
+        _adaptedFormat = activeFormat;
+        return created;
+    }
+
+    /// <summary>
+    ///     <para>释放当前缓存的整块适配音频并重置索引字段。</para>
+    ///     <para>Disposes the currently cached adapted audio block and resets its cache keys.</para>
+    /// </summary>
+    private void ClearAdaptedBlockLocked()
+    {
+        _adaptedBlock?.Dispose();
+        _adaptedBlock = null;
+        _adaptedSource = null;
+        _adaptedGen = 0;
+        _adaptedFormat = default;
+    }
+
+    /// <summary>
+    ///     <para>同采样率 1:1 转换协调器重放窗口，严格校验转换后帧数一致，不符则抛出格式不可用异常。</para>
+    ///     <para>Performs 1:1 same-sample-rate conversion of the coordinator replay window, strictly verifying identical frame count.</para>
+    /// </summary>
+    private static byte[] ConvertReplayWindow(AudioFormat source, AudioFormat destination, ReadOnlyMemory<byte> data)
+    {
+        if (source.SampleRate != destination.SampleRate)
+            throw new AudioFormatUnavailableException(
+                "Unrecoverable: negotiated format differs and cannot convert the replay window.");
+        int frames = data.Length / source.BytesPerFrame;
+        int expectedBytes = checked(frames * destination.BytesPerFrame);
+        if (frames == 0) return [];
+        using var resampler = new AudioResampler(
+            MediaAvSource.ToPcmFormat(source), MediaAvSource.ToPcmFormat(destination));
+        byte[][] input = [data.ToArray()];
+        byte[][] output = [new byte[checked(resampler.Capacity(frames) * destination.BytesPerFrame)]];
+        int converted = resampler.Convert(input, frames, output);
+        if (converted != frames)
+            throw new AudioFormatUnavailableException(
+                $"Unrecoverable: replay window conversion produced {converted} frames instead of {frames}.");
+        byte[] result = new byte[expectedBytes];
+        output[0].AsSpan(0, expectedBytes).CopyTo(result);
+        return result;
     }
 
     /// <summary>
@@ -811,6 +1098,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
                 _fault ??= new PlaybackFault(
                     openPending ? PlaybackFaultStage.Open : PlaybackFaultStage.Read,
                     error.Message, error, 0);
+                Monitor.PulseAll(_gate);
             }
             fault = _fault;
             core = _videoCore;
@@ -854,6 +1142,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
             _stopping = true;
             _fault ??= fault;
             core = _videoCore;
+            Monitor.PulseAll(_gate);
         }
         RequestCancelInternal();
         _videoSource.Fail(fault);
@@ -939,6 +1228,13 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
             }
             _stageHook?.Invoke(AvSessionStage.WaitingInFlightTicks, CancellationToken.None);
             await WaitForInFlightTicksAsync().ConfigureAwait(false);
+            lock (_audioWriteGate)
+            {
+                ClearAdaptedBlockLocked();
+                _blockConverter?.Dispose();
+                _blockConverter = null;
+                _blockScratch = null;
+            }
             lock (_gate) _startup.DisposeAll();
             _stageHook?.Invoke(AvSessionStage.StagedDisposed, CancellationToken.None);
 

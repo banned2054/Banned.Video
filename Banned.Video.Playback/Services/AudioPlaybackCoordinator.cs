@@ -24,6 +24,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     private Task? _drain, _cleanup;
     private Task _opening = Task.CompletedTask;
     private AudioBlock? _replay;
+    private AudioPositionSnapshot? _lastTrustedSnapshot;
     private int _offset;
 
     /// <summary>
@@ -134,13 +135,41 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     }
 
     /// <summary>
+    ///     <para>尝试标记本代音频输入结束；若协调器处于设备失效或代次不匹配状态返回假，不丢失 EOF 信号。</para>
+    ///     <para>Attempts to mark audio input EOF for the generation, returning false when lost or mismatched so EOF is not dropped.</para>
+    /// </summary>
+    internal bool TryFinishAudio(long generation)
+    {
+        lock (_gate)
+        {
+            if (_lost || generation != _generation) return false;
+            _eof = true;
+            return true;
+        }
+    }
+
+    /// <summary>
     ///     <para>标记本代音频输入结束。</para>
     ///     <para>Marks the end of audio input for this generation.</para>
     /// </summary>
-    internal void FinishAudio(long generation)
+    internal void FinishAudio(long generation) => _ = TryFinishAudio(generation);
+
+    /// <summary>
+    ///     <para>单锁原子读取当前写入目标代次、协商格式以及是否允许直接写入。</para>
+    ///     <para>Atomically reads the active write generation, negotiated format and write-readiness under a single lock.</para>
+    /// </summary>
+    internal (long Generation, AudioFormat Format, bool ReadyForWrite) GetWriteTarget()
     {
-        lock (_gate)
-            if (!_lost && generation == _generation) _eof = true;
+        lock (_gate) return (_generation, _format, !_lost && _replay == null);
+    }
+
+    /// <summary>
+    ///     <para>当前代次最近一次经时钟验证通过的可信设备位置快照；跨代重开后重置为空。</para>
+    ///     <para>Latest clock-verified trusted device position snapshot of the active generation, reset to null on reopen.</para>
+    /// </summary>
+    internal AudioPositionSnapshot? LastTrustedSnapshot
+    {
+        get { lock (_gate) return _lastTrustedSnapshot; }
     }
 
     /// <summary>
@@ -215,6 +244,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
             if (_clock.NeedsReanchor) throw new InvalidOperationException($"Audio clock: {_clock.State}");
             return queryElapsed;
         }
+        _lastTrustedSnapshot = sample;
 
         _confirmed = _deviceBase + _clock.MeasuredContentFrames;
         if (_drain?.IsCompletedSuccessfully == true && _confirmed == _written)
@@ -530,7 +560,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
                 if (format != _format)
                 {
                     if (_replayConverter is null || format.SampleRate != _format.SampleRate)
-                        throw new InvalidOperationException(
+                        throw new AudioFormatUnavailableException(
                             "Unrecoverable: negotiated format differs and cannot convert the replay window.");
                     if (data is not null)
                     {
@@ -572,6 +602,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     private void ApplyReopenLocked(long generation, AudioFormat format, byte[]? data)
     {
         _drain = null;
+        _lastTrustedSnapshot = null;
         _replay?.Dispose();
         _replay = null;
         _offset = 0;

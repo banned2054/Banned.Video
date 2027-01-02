@@ -114,6 +114,12 @@ internal interface IAudioRouteSession
     long ReplayWindowFrames { get; }
 
     /// <summary>
+    ///     <para>协调器当前代次最近一次经时钟验证的可信位置快照；尚未采样或已重开时为空。</para>
+    ///     <para>Latest clock-verified trusted position snapshot of the coordinator's active generation, or null if unavailable.</para>
+    /// </summary>
+    AudioPositionSnapshot? LastTrustedSnapshot => null;
+
+    /// <summary>
     ///     <para>原子标记系统阻塞与设备失效，不调用失效设备的 Pause。</para>
     ///     <para>Atomically marks system blocking and device loss without calling Pause on the failed device.</para>
     /// </summary>
@@ -158,6 +164,9 @@ internal sealed class AudioRouteSessionAdapter<TFrame>(AudioPlaybackCoordinator<
     public long ReplayWindowFrames => coordinator.ReplayWindowFrames;
 
     /// <inheritdoc />
+    public AudioPositionSnapshot? LastTrustedSnapshot => coordinator.LastTrustedSnapshot;
+
+    /// <inheritdoc />
     public void MarkRouteInterrupted(long generation) => coordinator.MarkRouteInterrupted(generation);
 
     /// <inheritdoc />
@@ -186,6 +195,7 @@ internal sealed class WasapiRouteController : IAsyncDisposable
 
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _recovery = new(1, 1);
+    private readonly CancellationTokenSource _stopCts = new();
     private readonly Dictionary<long, Task<AudioRouteEvent>> _outcomes = new();
     private readonly IAudioOutput _output;
     private readonly IAudioRouteSession _session;
@@ -194,7 +204,8 @@ internal sealed class WasapiRouteController : IAsyncDisposable
     private AudioPositionSnapshot? _lastTrusted;
     private AudioRouteEvent? _lastEvent;
     private VerifiedRecoveryPoint? _verifiedPoint;
-    private bool _blocked, _disposing, _disposed;
+    private Task? _stopTask;
+    private bool _blocked, _stopped, _disposing, _disposed;
 
     /// <summary>
     ///     <para>绑定输出与播放协调器，并配置有上限重开次数。</para>
@@ -280,7 +291,7 @@ internal sealed class WasapiRouteController : IAsyncDisposable
         long oldGen;
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposing || _disposed, this);
+            ObjectDisposedException.ThrowIf(_stopped || _disposing || _disposed, this);
             // 省略代次时归属于在途恢复的原始失效代次，否则按当前代次判定。
             long target = failedGeneration ?? (_pendingOrigin != 0 ? _pendingOrigin : _generation);
             if (_outcomes.TryGetValue(target, out var existing))
@@ -309,7 +320,7 @@ internal sealed class WasapiRouteController : IAsyncDisposable
         long oldGen;
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposing || _disposed, this);
+            ObjectDisposedException.ThrowIf(_stopped || _disposing || _disposed, this);
             if (_pendingOrigin != 0) throw new InvalidOperationException("Recovery already in progress.");
             if (failedGeneration is { } stale && stale != _generation)
                 throw new InvalidOperationException("Stale route generation.");
@@ -319,6 +330,35 @@ internal sealed class WasapiRouteController : IAsyncDisposable
             PruneOutcomesLocked(oldGen);
         }
         return RunRecoveryAsync(resolved, hresult, oldGen, completion, cancellationToken);
+    }
+
+    /// <summary>
+    ///     <para>幂等取消在途路由恢复并等待信号量退出（并发调用共享同一单飞任务）；不关闭底层音频输出。</para>
+    ///     <para>Idempotently cancels in-flight route recovery and awaits semaphore exit with single-flight sharing across concurrent callers without closing the underlying output.</para>
+    /// </summary>
+    internal ValueTask StopAsync()
+    {
+        Task stopTask;
+        lock (_gate)
+        {
+            if (_disposed) return ValueTask.CompletedTask;
+            _stopped = true;
+            _blocked = true;
+            stopTask = _stopTask ??= StopCoreAsync();
+        }
+        return new ValueTask(stopTask);
+    }
+
+    /// <summary>
+    ///     <para>执行单飞停止：取消令牌并等待在途恢复释放信号量。</para>
+    ///     <para>Executes single-flight stop by canceling the stop token and awaiting recovery semaphore release.</para>
+    /// </summary>
+    private async Task StopCoreAsync()
+    {
+        try { _stopCts.Cancel(); }
+        catch (ObjectDisposedException) { }
+        await _recovery.WaitAsync().ConfigureAwait(false);
+        _recovery.Release();
     }
 
     /// <summary>
@@ -344,6 +384,7 @@ internal sealed class WasapiRouteController : IAsyncDisposable
             }
             await _output.CloseAsync(generation).ConfigureAwait(false);
             lock (_gate) _disposed = true;
+            _stopCts.Dispose();
         }
         catch
         {
@@ -371,12 +412,14 @@ internal sealed class WasapiRouteController : IAsyncDisposable
         long origin = 0;
         try
         {
-            await _recovery.WaitAsync(cancellationToken).ConfigureAwait(false);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopCts.Token);
+            CancellationToken token = linked.Token;
+            await _recovery.WaitAsync(token).ConfigureAwait(false);
             acquired = true;
             long gen = oldGen;
             lock (_gate)
             {
-                ObjectDisposedException.ThrowIf(_disposing || _disposed, this);
+                ObjectDisposedException.ThrowIf(_stopped || _disposing || _disposed, this);
                 if (oldGen != _generation) throw new InvalidOperationException("Stale route generation.");
                 gen = ++_generation;
                 origin = oldGen;
@@ -427,24 +470,24 @@ internal sealed class WasapiRouteController : IAsyncDisposable
             bool retryable = IsRetryable(reason, hresult, lastError);
             while (retryable && attempts < _maxRetries)
             {
-                lock (_gate) ObjectDisposedException.ThrowIf(_disposing || _disposed, this);
-                cancellationToken.ThrowIfCancellationRequested();
+                lock (_gate) ObjectDisposedException.ThrowIf(_stopped || _disposing || _disposed, this);
+                token.ThrowIfCancellationRequested();
                 attempts++;
                 try
                 {
-                    await _session.RecoverAsync(gen, cancellationToken).ConfigureAwait(false);
-                    bool disposing;
-                    lock (_gate) disposing = _disposing || _disposed;
-                    if (disposing)
+                    await _session.RecoverAsync(gen, token).ConfigureAwait(false);
+                    bool stopping;
+                    lock (_gate) stopping = _stopped || _disposing || _disposed;
+                    if (stopping)
                     {
-                        // 释放已开始：立即关闭新开设备，禁止发布成功事件或解除阻塞。
+                        // 停止或释放已开始：立即关闭新开设备，禁止发布成功事件或解除阻塞。
                         await CloseReopenedAsync(gen).ConfigureAwait(false);
                         throw new ObjectDisposedException(nameof(WasapiRouteController));
                     }
                     var success = BuildEvent(reason, hresult, oldGen, gen, attempts, "Recovered.");
                     lock (_gate)
                     {
-                        ObjectDisposedException.ThrowIf(_disposing || _disposed, this);
+                        ObjectDisposedException.ThrowIf(_stopped || _disposing || _disposed, this);
                         _verifiedPoint = null;
                         _lastEvent = success;
                         _blocked = false;
@@ -462,12 +505,25 @@ internal sealed class WasapiRouteController : IAsyncDisposable
                 {
                     throw;
                 }
+                catch (AudioFormatUnavailableException error)
+                {
+                    // 跨采样率或不可转换格式不可重试，按 FormatUnavailable 立即终止。
+                    reason = AudioRouteReason.FormatUnavailable;
+                    lastError = error;
+                    break;
+                }
                 catch (Exception error)
                 {
                     lastError = error;
                     if (AudioDeviceFailureClassifier.IsCloseTimeout(error))
                         throw Failure(reason, hresult, oldGen, gen, attempts,
                                       "Close timeout: old generation still owns device resources.", error);
+                    if (WasapiErrors.Classify(error) == WasapiFailureKind.UnsupportedFormat)
+                    {
+                        reason = AudioRouteReason.FormatUnavailable;
+                        hresult = WasapiErrors.UnsupportedFormat;
+                        break;
+                    }
                     retryable = IsRetryable(reason, hresult, error);
                     if (retryable && attempts < _maxRetries) lock (_gate) gen = ++_generation;
                 }
@@ -535,6 +591,7 @@ internal sealed class WasapiRouteController : IAsyncDisposable
     private static bool IsRetryable(AudioRouteReason reason, int hresult, Exception? error)
     {
         if (reason == AudioRouteReason.FormatUnavailable ||
+            error is AudioFormatUnavailableException ||
             WasapiErrors.Classify(hresult) == WasapiFailureKind.UnsupportedFormat ||
             WasapiErrors.Classify(error) == WasapiFailureKind.UnsupportedFormat) return false;
         // 超窗、位置不可信与关闭超时均不可重试。
@@ -573,6 +630,8 @@ internal sealed class WasapiRouteController : IAsyncDisposable
         {
             // 失效端点可能无法采样，回退到此前已验证的可信位置。
         }
+        if (_session.LastTrustedSnapshot is { } sessionSnapshot)
+            lock (_gate) AcceptTrustedLocked(sessionSnapshot, generation);
         lock (_gate) return _lastTrusted is { DeviceGeneration: var gen } && gen == generation ? _lastTrusted : null;
     }
 
