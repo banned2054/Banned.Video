@@ -382,6 +382,8 @@ internal sealed partial class PlaybackPage
         double sampleMs = timing.TickCalls > 0 ? timing.TickSampleTicks * ticksToMs / timing.TickCalls : 0;
         double pumpMs = timing.TickCalls > 0 ? timing.TickPumpTicks * ticksToMs / timing.TickCalls : 0;
         double videoMs = timing.TickCalls > 0 ? timing.TickVideoTicks * ticksToMs / timing.TickCalls : 0;
+        double twHoldMs = timing.TryWriteCalls > 0 ? timing.TryWriteHoldTicks * ticksToMs / timing.TryWriteCalls : 0;
+        double twSampleMs = timing.TryWriteSamples > 0 ? timing.TryWriteSampleTicks * ticksToMs / timing.TryWriteSamples : 0;
         Log.Info(LogTag,
             $"AudioSummary session={session.SessionId} audioUnder={output.UnderrunFrames} " +
             $"audioPauses={output.PauseCount} audioConsumed={output.ConsumedFrames} audioSubmitted={output.SubmittedFrames} " +
@@ -389,7 +391,8 @@ internal sealed partial class PlaybackPage
             $"audioMaxBuffered={output.MaxBufferedInDeviceFrames} " +
             $"avgTickMs={avgTickMs:F2} maxTickMs={maxTickMs:F2} avgQueryMs={avgQueryMs:F2} maxQueryMs={_audioQueryMaxMs:F2} queries={_audioQueryCount} " +
             $"lockWaitMs={lockWaitMs:F2} sampleMs={sampleMs:F2} pumpMs={pumpMs:F2} videoMs={videoMs:F2} " +
-            $"tryWrites={timing.TryWriteCalls} twSamples={timing.TryWriteSamples} twZero={timing.TryWriteZeroCalls}");
+            $"tryWrites={timing.TryWriteCalls} twSamples={timing.TryWriteSamples} twZero={timing.TryWriteZeroCalls} " +
+            $"twHoldMs={twHoldMs:F2} twSampleMs={twSampleMs:F2}");
     }
 
     /// <summary>
