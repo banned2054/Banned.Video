@@ -138,13 +138,36 @@ dotnet publish Banned.Video.Sandbox.Android -c Release -r android-arm64
 
 | 证据 | 当前状态 |
 | --- | --- |
-| D / R 全量 | Windows x64，.NET SDK 11.0.101，基线 `799e118` 加本批测试。Debug 构建退出 0，0 警告、0 错误。NUnit 退出 0，1837 通过、0 失败、0 跳过，56 s。Release 构建退出 0，0 警告、0 错误。NUnit 退出 0，1837 通过、0 失败、0 跳过，46 s。 |
-| N 发布 | win-x64 NativeAOT 退出 0，发布日志无警告，包含原生代码生成。实际运行结果见下。 |
-| 双流解码与模拟设备 | [M9IntegrationTests](../Banned.Video.Tests/M9IntegrationTests.cs) 专项 5/5 通过。20 轮取消、无音轨、两种尾长与 30 分钟软件调度测量见下。 |
-| Windows 默认输出 | `--m9-wasapi-silent` 预静音探针退出 0，有效设备位置大于零。真实声画偏差、设备切换、两种呈现路径及听感待验。 |
-| Android ARM64 包、ABI 与依赖 | 已安装 Android workload。上批 Android 36 引用程序集默认、M8.5 验收、EGL 探测三种配置均无编译错误，有 CS1701。完整项目报 XA5300，未找到 Android SDK 目录。JAVA_HOME 指向 jdk-26，需另核验工具链兼容性，尚未进入 Java 构建。 |
-| Android 真机输出与中断恢复 | 据前批环境记录，Sony Xperia 1 J9110（Android 11 / API 30，arm64-v8a）已接入，待重新确认连接、部署和实测。本轮未操作手机。 |
-| Linux、macOS、iOS | 输出、路由、中断及平台包均待验。 |
+| D / R 全量 | Windows x64，.NET SDK 11.0.101。Debug（@ `d8106ba`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1915/1915** 通过（0 失败、0 跳过）。Release（@ `a813131`，之后仅新增测试 `fe4895a` 与 Android 接线 `d8106ba`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1910/1910** 通过（0 失败、0 跳过）。 |
+| N 发布 | `win-x64` NativeAOT 发布（@ `a813131`）退出 0，0 AOT 警告，包含原生代码生成。 |
+| 双流解码与模拟设备 | [M9IntegrationTests](../Banned.Video.Tests/M9IntegrationTests.cs) 与离线双轨/路由/连续性单测全部通过（含 20 轮取消、无音轨、两种尾长、30 分钟软件调度测量、路由恢复与 9.16a P2 回归）。 |
+| Windows 实机真实媒体（`--m9-play`） | 30 s 有声（《异国日记 E03.mkv》与 `kaguya-dialogue-clip.mkv`）、无音轨与异常长帧、9.14a 8 ms 节拍 A/B 及 9.14b 回归均已实测通过（详见下节，均为**软件调度偏差**，非外部光学/声学仪测）；完整片长（23 min+）、55 ms 长尾保持及物理热切设备待验。 |
+| Android ARM64 包、ABI 与依赖 | 本机当前无 `Microsoft.Android.Ref.36` 与 Android SDK 目录（原 `artifacts\m7-android\sdk` 已不存在，`ANDROID_HOME` 未设），仅安装 `jdk-26`、`adb devices` 无连接设备。已完成 `Microsoft.Android.Ref.37 37.2.31 (net11.0)` + `csc.dll 11.0.101` 三种宏配置（`Default` / `M85_ACCEPTANCE` / `ANDROID_EGL_PROBE`）全部 13 份 Android 源码编译验证：0 Error、0 代码警告（仅既有 `CS1701`）。**完整 ARM64 APK 打包与真机验证仍受阻待验。** |
+| Linux、macOS、iOS | 音频输出、路由、中断及平台包均待验。 |
+
+### Batch 9.13–9.16 实机与接线证据
+
+以下 Windows `--m9-play` 报告位于未跟踪本地目录 `artifacts/m9-913/`、`artifacts/m9-914a/`、`artifacts/m9-914b/`；偏差均为**软件调度偏差**（呈现确认时刻减音频媒体时钟），不包含外部光学/声学仪器实测。
+
+- **Fix C 有声与边界验证（`artifacts/m9-913/`）**：
+  - `diary-30s-audible-fixc-135315.json`（《异国日记 E03.mkv》，185 MB，HEVC Main 10 1080p23.976 + AAC 44.1 kHz 立体声 `fltp`，30 s 有声 `GpuShared`）：退出 `0`、`DurationLimit`、`720/720`、`0` 跳帧/拒帧/欠载、`reanch=0`、`ins=0`、`skpOv=0`、`maxRes=2.0204 ms`、`med=+44 ms`、`absP95=60 ms`、`max=63.125 ms`、`drift=0 ms`、`fade=Applied`、`ndelta=0`；用户实听确认无爆音、无退出闪烁。
+  - `kaguya-dialogue-30s-audible-postfix-132636.json`（`kaguya-dialogue-clip.mkv`，H.264 8-bit 1080p23.976 + E-AC-3 48 kHz `5.1(side)`，30 s 有声 `GpuShared`）：退出 `0`、`DurationLimit`、`715/715`、`skip=4`、`0` 拒帧/欠载、`med=+43 ms`、`absP95=60 ms`、`max=186.0208 ms`、`drift=0 ms`、`fade=Applied`、`ndelta=0`；用户确认画面与人声正常。
+  - `video-only-sample-123238.json`（无音轨 `sample.mkv`）：退出 `0`、`NaturalEnd`、`open=0`、`529/529`、`skip=11`、`ndelta=0`。
+  - `video-only-hold-123231.json`（异常长帧 `hold.mkv`）：预期退出 `1`、`Faulted`、`open=0`、`ndelta=0`。
+- **9.14a 8 ms 节拍 A/B（30 s 静音，`artifacts/m9-914a/`）**：
+  - `diary-shared-30s-160359.json`（`GpuShared`）：退出 `0`、`720/720`、`0` 跳/欠/重锚、`med=+23 ms`、`absP95=32 ms`、`max=37.5833 ms`、`drift=0 ms`、`rtgP95=21 ms`、`ndelta=0`。
+  - `diary-readback-30s-160359.json`（`CpuReadback`）：退出 `0`、`720/720`、`0` 跳/欠/重锚、`med=+23 ms`、`absP95=33 ms`、`max=40.2708 ms`、`drift=0 ms`、`rtgP95=21 ms`、`ndelta=0`。
+  - `kaguya-shared-30s-160359.json`（`GpuShared`）：退出 `0`、`719/719`、`0` 跳/欠/重锚、`ins=528`、`med=+22 ms`、`absP95=32 ms`、`max=36.625 ms`、`drift=0 ms`、`rtgP95=21 ms`、`ndelta=0`。
+  - `kaguya-readback-30s-160359.json`（`CpuReadback`）：退出 `0`、`719/719`、`0` 跳/欠/重锚、`ins=528`、`med=+24 ms`、`absP95=34 ms`、`max=48.6666 ms`、`drift=0 ms`、`rtgP95=21 ms`、`ndelta=0`。
+- **9.14b 路由恢复接入回归（`artifacts/m9-914b/`）**：
+  - `diary-30s-muted-914b-165904.json`（30 s 静音 `GpuShared`）：退出 `0`、`720/720`、`0` 跳/欠/重锚、`med=+23 ms`、`absP95=33 ms`、`max=47.9374 ms`、`drift=0 ms`、`route=0/None/null`、`ndelta=0`。
+- **9.16a 测试债补齐（`fe4895a`）**：已补齐 `AudioResamplerTests`、`MediaVideoReaderTests`、`MediaAudioDecoderTests`、`AudioContinuityTests` 中 4 组非阻塞 P2 测试债；仅保留 `avcodec_send_packet` 直接原生返回 `EAGAIN` 一项因不侵入生产代码未加钩子。
+- **当前明确未完成 / 待验项**：
+  1. 完整片长（23 min+）实机长跑及 55 ms 长音频尾帧保持实测；
+  2. 物理热切换音频设备/蓝牙路由与听感验证（及 `IMMNotificationClient` 主动默认设备监听延后）；
+  3. 外部光学/声学仪器校准的物理声画同步偏差测量（当前仅软件调度偏差）；
+  4. Android ARM64 完整 APK 打包与真机双轨验证（缺 Android SDK / `Microsoft.Android.Ref.36` / JDK 17–21 / 连接设备）；
+  5. Linux、macOS、iOS 音频输出、路由与中断待验。
 
 ### Batch 9.12 离线测量
 
@@ -196,4 +219,11 @@ dotnet test Banned.Video.Tests/Banned.Video.Tests.csproj -c Debug --no-build --f
 - 严格遵守 7 级无环锁序：`WasapiRouteController._recovery` (`L1`) < `WasapiRouteController._gate` / `WasapiRouteSessionHost._gate` (`L2`) < `AvPlaybackSession._audioWriteGate` (`L3`) < `AvPlaybackSession._gate` (`L4`) < `AudioPlaybackCoordinator._gate` (`L5`) < `PlaybackCore._gate` / `MediaAvReader._gate` (`L6`) < `WasapiAudioOutput._gate` (`L7`)。
 - `AvPlaybackSession` 在 `L4` 外构造协调器并绑定路由宿主，在 `L4` 外先 `StopRouteRecoveryAsync()` 再销毁；写入路径按 `(Generation, Format, ReadyForWrite)` 适配音频块（同代同格式零拷贝、同采样率格式变化经缓存 `AudioResampler` 转换、跨采样率立即按 `FormatUnavailable` 终止）；音频 EOF 仅在 `TryFinishAudio` 返回 `true` 后才清除待发标志。
 - 延后边界：系统默认设备热切换的主动 COM `IMMNotificationClient` 监听留待后续批次，本批通过 `WasapiAudioOutput.SetFaultHandler`（`AUDCLNT_E_DEVICE_INVALIDATED`）与 `WasapiRouteSessionHost.NotifyRouteChanged` 覆盖路由切换与离线验证。
+
+### 9.15 Android 可选双轨启动接线契约
+
+- **默认零干扰**：`PlaybackRun` 末尾新增默认参数 `bool Audio = false`，`PlaybackActivity.OnCreate` 读取 `Intent.GetBooleanExtra("audio", false)`；未显式传入 `audio=true` 时 100% 沿用既有 M8/M8.5 纯视频 `VideoPlaybackSession` 路径。
+- **UI 线程延迟绑定与无焦点阻断**：`audio=true` 时通过 `AvPlaybackSession` + `AAudioOutput` + `AndroidAudioSessionPolicy` 启动；在 UI 线程 `BeforeRender` 中待 `AudioCoordinator` 就绪后，按 `SelectedAudioIndex` 精确匹配音轨并绑定宿主焦点与耳机拔出广播。有音轨且协调器已就绪但未完成绑定前阻断 `_avSession.Tick()`；绑定异常或前置条件满足却失败时立即置失败标志并终止，不逐帧重试。
+- **统一策略与状态防错**：`AndroidAudioHostBridge` 回调统一经 `ApplyAudioPolicy()` 先冻结/解冻解复用包队列（防 5 s 停滞误报），再 `ApplyTo(coordinator, output)` 还原协调器独立 `paused`/`blocked` 状态与 AAudio 增益/静音，并在 UI 线程同步暂停态与计时器；`NoisyUnplugged` 下拒绝触控误恢复。
+- **弱引用所有权与清理顺序**：`PlaybackPage` 通过绑定时返回的 `WeakReference<PlaybackActivity>`（`_boundActivity`）解绑与重申焦点，避免活动旋转/重建覆写全局引用导致旧桥接漏解绑。`CleanupAsync` 必须在 UI 线程、首个 `await` 前同步解绑接收器并归还焦点，再 `DisposeAsync()` 核验 `Completion.IsCompleted`、`CleanupFault == null`、`OutstandingReferences == 0`、`QueueDepth == 0` 及 `VideoBridgeQueuedCount == 0`，最后分离呈现目标与释放引擎。
 
