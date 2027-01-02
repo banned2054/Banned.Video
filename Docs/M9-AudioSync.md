@@ -185,3 +185,8 @@ dotnet test Banned.Video.Tests/Banned.Video.Tests.csproj -c Debug --no-build --f
 4. 对断连、路由变化和暂时不可用做有界恢复。先关闭旧代，按最后可信内容帧重放最多 2 秒的未播后缀。位置不可信、超窗或协商格式无法转换时报告恢复失败，禁止跳过内容继续。
 5. 打开和排空等待可取消。取消等待不代表原生调用已退出。回调持有的块、帧和设备句柄必须等工作线程归还。关闭、等待在途重开退出及失败后的资源清理不接受外部取消，关闭超时保留所有权并阻止新旧设备重叠。
 
+### 9.14a Windows 呈现节拍与确认延迟优化契约
+
+- `VideoView` 保留默认 `16 ms` 定时器间隔不变；新增实例级 `internal SetRenderInterval(TimeSpan)`（校验 UI 线程及正值，直接更新内部 `_renderTimer.Interval`，不新建定时器、不改优先级、不修改系统计时器 `timeBeginPeriod`）与零分配 `TryConsumeRenderTimerGapMs(out double)`（仅记录自动定时器原始回调间隔，手动 `RenderSingleFrame()` 不计入，暂停/恢复/脱离/重挂接重置采样基准）。
+- `M9Window` 仅在自身实例加入可视树前配置 `8 ms` 渲染节拍，并将 `requestedRenderIntervalMs` 与 `diagnostics.renderTimerGap`（与 `tickGap` 分开统计）写入终态报告，供 `--muted` A/B 实测评估 `dueToSubmit` / `submitToDelivered` 长尾改善；不改变音频时钟、不提前提交帧。
+

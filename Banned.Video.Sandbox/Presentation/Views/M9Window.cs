@@ -27,6 +27,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
 {
     private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan NoProgressTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan RequestedRenderInterval = TimeSpan.FromMilliseconds(8);
 
     private readonly M9PlaybackRun _run;
     private readonly M9PlayArguments _arguments;
@@ -93,6 +94,8 @@ internal sealed class M9Window : Window, IVideoFrameTick
         Width = 960;
         Height = 540;
         ShowActivated = false;
+        // 仅在 M9 播放窗口实例上调整渲染定时器间隔为 8 ms，不改变 VideoView 默认 16 ms 行为。
+        _view.SetRenderInterval(RequestedRenderInterval);
         Content = _view;
         Opened += StartPlayback;
         Closing += OnWindowClosing;
@@ -382,7 +385,8 @@ internal sealed class M9Window : Window, IVideoFrameTick
         _lastTickTimestamp = tickNow;
 
         PlaybackTickResult tick = _session.Tick(out double tickAudioQueryMs);
-        _run.Diagnostics.RecordTick(tickGapMs, tickAudioQueryMs);
+        double renderTimerGapMs = _view.TryConsumeRenderTimerGapMs(out double rawGapMs) ? rawGapMs : double.NaN;
+        _run.Diagnostics.RecordTick(tickGapMs, tickAudioQueryMs, renderTimerGapMs);
         switch (tick.Kind)
         {
             case PlaybackTickKind.FrameSubmitted:
@@ -886,6 +890,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
             ActualScreenBounds = _actualBounds?.ToString(),
             ActualScreenScale = _actualBounds.HasValue && double.IsFinite(_actualScale) ? _actualScale : null,
             PresentationPath = _lastPath.ToString(),
+            RequestedRenderIntervalMs = _view.RenderIntervalSetting.TotalMilliseconds,
             SubmittedFrames = _submitted,
             ConfirmedFrames = _confirmed,
             SharedFrames = _shared,

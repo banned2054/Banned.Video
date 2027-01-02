@@ -248,6 +248,12 @@ internal sealed class M9ReportData
     internal double? ActualScreenScale { get; init; }
 
     /// <summary>
+    ///     <para>请求的渲染定时器节拍间隔（毫秒）。</para>
+    ///     <para>Requested render timer interval in milliseconds.</para>
+    /// </summary>
+    internal double RequestedRenderIntervalMs { get; init; }
+
+    /// <summary>
     ///     <para>最终呈现路径。</para>
     ///     <para>Final presentation path name.</para>
     /// </summary>
@@ -669,6 +675,7 @@ internal static class M9ReportWriter
         json.WriteString("actualScreenBounds", d.ActualScreenBounds);
         WriteNullableDouble(json, "actualScreenScale", d.ActualScreenScale);
         json.WriteString("path", d.PresentationPath);
+        WriteNullableDouble(json, "requestedRenderIntervalMs", d.RequestedRenderIntervalMs > 0 ? d.RequestedRenderIntervalMs : null);
         json.WriteNumber("submittedFrames", d.SubmittedFrames);
         json.WriteNumber("confirmedFrames", d.ConfirmedFrames);
         json.WriteNumber("sharedFrames", d.SharedFrames);
@@ -760,6 +767,7 @@ internal static class M9ReportWriter
             WriteMetric(json, "dueToSubmit", d.DueToSubmit);
             WriteMetric(json, "submitToDelivered", d.SubmitToDelivered);
             WriteMetric(json, "tickGap", d.TickGap);
+            WriteMetric(json, "renderTimerGap", d.RenderTimerGap);
             WriteMetric(json, "audioQuery", d.AudioQuery);
             if (d.MaxSkew is { } peak)
             {

@@ -66,6 +66,8 @@ public sealed partial class VideoView : Panel
     private IVideoFrameTick? _frameTick;
     private VideoFrameStamp? _pendingFrame;
     private Task<bool>? _sharedDelivery;
+    private long _lastRenderTimerTimestamp;
+    private long _lastRenderTimerGapTicks = -1;
 
 
     /// <summary>
@@ -364,6 +366,52 @@ public sealed partial class VideoView : Panel
     internal int SteadyStateFrames { get; private set; }
 
     /// <summary>
+    ///     <para>获取当前实例配置的渲染定时器间隔（默认 16 ms）。</para>
+    ///     <para>Gets the configured render timer interval for this instance (defaults to 16 ms).</para>
+    /// </summary>
+    internal TimeSpan RenderIntervalSetting => _renderTimer.Interval;
+
+    /// <summary>
+    ///     <para>在 UI 线程调整当前实例的内部帧调度定时器间隔；不新建定时器、不修改优先级、不影响其他实例。</para>
+    ///     <para>Sets the internal render timer interval for this instance on the UI thread without creating another timer, changing priority or affecting other instances.</para>
+    /// </summary>
+    internal void SetRenderInterval(TimeSpan interval)
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        if (interval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(interval), interval, "Render interval must be positive.");
+        _renderTimer.Interval = interval;
+        ResetRenderTimerGapBaseline();
+    }
+
+    /// <summary>
+    ///     <para>消耗最近一次自动定时器回调的原始间隔（毫秒）；尚无新间隔或手动单步渲染时返回假。</para>
+    ///     <para>Consumes the latest raw automatic timer callback interval in milliseconds, returning false when unavailable or after manual single-frame rendering.</para>
+    /// </summary>
+    internal bool TryConsumeRenderTimerGapMs(out double gapMs)
+    {
+        long ticks = _lastRenderTimerGapTicks;
+        if (ticks < 0)
+        {
+            gapMs = double.NaN;
+            return false;
+        }
+        _lastRenderTimerGapTicks = -1;
+        gapMs = ticks * 1000.0 / Stopwatch.Frequency;
+        return true;
+    }
+
+    /// <summary>
+    ///     <para>重置底层渲染定时器原始间隔的采样基准。</para>
+    ///     <para>Resets the raw render timer interval sampling baseline.</para>
+    /// </summary>
+    private void ResetRenderTimerGapBaseline()
+    {
+        _lastRenderTimerTimestamp = 0;
+        _lastRenderTimerGapTicks = -1;
+    }
+
+    /// <summary>
     ///     <para>暂停或恢复内部帧调度定时器，供沙盒自动化自检在单步呈现期间冻结后台帧推进。</para>
     ///     <para>Pauses or resumes the internal frame scheduling timer so sandbox self-tests can freeze background frame advancement during single-step presentation.</para>
     /// </summary>
@@ -374,6 +422,7 @@ public sealed partial class VideoView : Panel
     internal void SetRenderPaused(bool paused)
     {
         _renderPaused = paused;
+        ResetRenderTimerGapBaseline();
         if (paused)
         {
             _renderTimer.Stop();
@@ -406,6 +455,7 @@ public sealed partial class VideoView : Panel
         _inVisualTree   = true;
         _scheduleFailed = false;
         _lastError      = null;
+        ResetRenderTimerGapBaseline();
         EnsureTopLevel();
 
         if (_presentationMode == VideoPresentationMode.DirectSwapchain && _directHost is null)
@@ -426,6 +476,7 @@ public sealed partial class VideoView : Panel
     {
         _inVisualTree = false;
         _renderTimer.Stop();
+        ResetRenderTimerGapBaseline();
         if (_processExitDrain is null)
         {
             DetachEngineSurface();
@@ -527,6 +578,15 @@ public sealed partial class VideoView : Panel
     // 渲染节拍钩子只在已设置时被调用；未设置时各分支的判断顺序与返回时机不变。
     private void OnRenderTick(object? sender, EventArgs e)
     {
+        // 仅记录自动定时器回调的原始间隔；手动 RenderSingleFrame() 传入 sender=null 不计入。
+        if (ReferenceEquals(sender, _renderTimer))
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (_lastRenderTimerTimestamp != 0)
+                _lastRenderTimerGapTicks = now - _lastRenderTimerTimestamp;
+            _lastRenderTimerTimestamp = now;
+        }
+
         if (!_inVisualTree || _scheduleFailed || _shuttingDown || !IsPresentationDrainConfirmed)
         {
             if (_frameTick is { } tick) tick.OnTickSkipped(GetTickSkipReason());
@@ -548,6 +608,7 @@ public sealed partial class VideoView : Panel
         }
         if (topLevel is Window { WindowState: WindowState.Minimized })
         {
+            ResetRenderTimerGapBaseline();
             if (_frameTick is { } tick) tick.OnTickSkipped(VideoTickSkipReason.Minimized);
             return;
         }

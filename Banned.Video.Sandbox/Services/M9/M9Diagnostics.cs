@@ -147,6 +147,7 @@ internal readonly record struct M9DiagnosticsSummary(
     M9MetricSummary DueToSubmit,
     M9MetricSummary SubmitToDelivered,
     M9MetricSummary TickGap,
+    M9MetricSummary RenderTimerGap,
     M9MetricSummary AudioQuery,
     M9MaxSkewSnapshot? MaxSkew,
     M9DiagEvent[] TailEvents);
@@ -167,6 +168,7 @@ internal sealed class M9DiagnosticRing
     private readonly BoundedMetric _dueToSubmit = new(signed: true);
     private readonly BoundedMetric _submitToDelivered = new(signed: false);
     private readonly BoundedMetric _tickGap = new(signed: false);
+    private readonly BoundedMetric _renderTimerGap = new(signed: false);
     private readonly BoundedMetric _audioQuery = new(signed: false);
 
     private long _totalEvents;
@@ -180,12 +182,13 @@ internal sealed class M9DiagnosticRing
     internal long TotalEvents => _totalEvents;
 
     /// <summary>
-    ///     <para>记录单次实际节拍间隔与最近一次设备位置查询耗时（每个有效 Tick 只计一次，避免重复计数或暂停时段污染）。</para>
-    ///     <para>Records per-tick interval and latest device position query duration once per active Tick without double-counting or pause skew.</para>
+    ///     <para>记录单次实际节拍间隔、底层定时器原始回调间隔与最近一次设备位置查询耗时（每个有效 Tick 只计一次）。</para>
+    ///     <para>Records per-tick interval, raw render timer callback interval and latest device query duration once per active Tick.</para>
     /// </summary>
-    internal void RecordTick(double tickGapMs, double audioQueryMs)
+    internal void RecordTick(double tickGapMs, double audioQueryMs, double renderTimerGapMs = double.NaN)
     {
         if (double.IsFinite(tickGapMs)) _tickGap.Add(tickGapMs);
+        if (double.IsFinite(renderTimerGapMs)) _renderTimerGap.Add(renderTimerGapMs);
         if (double.IsFinite(audioQueryMs)) _audioQuery.Add(audioQueryMs);
     }
 
@@ -251,6 +254,7 @@ internal sealed class M9DiagnosticRing
             _dueToSubmit.Summarize(),
             _submitToDelivered.Summarize(),
             _tickGap.Summarize(),
+            _renderTimerGap.Summarize(),
             _audioQuery.Summarize(),
             _maxSkew,
             tail);
