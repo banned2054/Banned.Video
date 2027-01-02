@@ -17,7 +17,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     private readonly CancellationTokenSource _stop = new();
     private readonly AudioMediaClock _clock;
     private long _generation, _written, _confirmed, _deviceBase, _sent, _zeros;
-    private bool _paused, _blocked, _lost, _running, _mapped, _eof, _done;
+    private bool _paused, _blocked, _lost, _running, _mapped, _eof, _done, _disposed, _videoDisposed;
     private bool _buffering = true;
     private Task? _drain, _cleanup;
     private Task _opening = Task.CompletedTask;
@@ -325,6 +325,66 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     internal long ReplayWindowFrames => _window.Length / _format.BytesPerFrame;
 
     /// <summary>
+    ///     <para>当前生效的协商音频格式。</para>
+    ///     <para>Active negotiated audio format.</para>
+    /// </summary>
+    internal AudioFormat Format
+    {
+        get { lock (_gate) return _format; }
+    }
+
+    /// <summary>
+    ///     <para>双轨共用的原始时间起点（百纳秒刻度）。</para>
+    ///     <para>Shared raw timeline origin in 100 ns ticks.</para>
+    /// </summary>
+    internal long OriginTicks => _clock.OriginTicks;
+
+    /// <summary>
+    ///     <para>当前音频时钟状态。</para>
+    ///     <para>Current audio clock state.</para>
+    /// </summary>
+    internal AudioClockState ClockState
+    {
+        get { lock (_gate) return _clock.State; }
+    }
+
+    /// <summary>
+    ///     <para>累计观察到的欠载补零帧数。</para>
+    ///     <para>Total underrun zero-fill frames observed.</para>
+    /// </summary>
+    internal long UnderrunFrames
+    {
+        get { lock (_gate) return _zeros; }
+    }
+
+    /// <summary>
+    ///     <para>当前代音频输入是否已收到结束信号。</para>
+    ///     <para>Whether audio EOF has been signaled for the active generation.</para>
+    /// </summary>
+    internal bool AudioEnded
+    {
+        get { lock (_gate) return _eof; }
+    }
+
+    /// <summary>
+    ///     <para>音频是否已排空并移交单调时钟。</para>
+    ///     <para>Whether audio has drained and handed off to the monotonic clock.</para>
+    /// </summary>
+    internal bool AudioDrained
+    {
+        get { lock (_gate) return _done; }
+    }
+
+    /// <summary>
+    ///     <para>读取相对共同原点的当前媒体时间，无有效位置时返回假。</para>
+    ///     <para>Reads the current media time relative to the shared origin, returning false when unavailable.</para>
+    /// </summary>
+    internal bool TryGetMediaTicks(out long ticks)
+    {
+        lock (_gate) return _clock.TryGetMediaTicks(out ticks);
+    }
+
+    /// <summary>
     ///     <para>按当前代设备相对坐标校验快照并经时钟映射推进已确认位置。</para>
     ///     <para>Validates a snapshot in current-generation device-relative coordinates and advances the confirmed position through the clock mapping.</para>
     /// </summary>
@@ -509,32 +569,66 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     }
 
     /// <summary>
-    ///     <para>取消并等待同一次清理。</para>
-    ///     <para>Cancels and awaits the same cleanup operation.</para>
+    ///     <para>取消并等待清理；若设备关闭超时则保留所有权，再次调用时重新尝试关闭。</para>
+    ///     <para>Cancels and awaits cleanup; retains ownership on device close timeout so subsequent calls retry closing.</para>
     /// </summary>
     public ValueTask DisposeAsync()
     {
-        lock (_gate) return new ValueTask(_cleanup ??= CloseAsync());
+        lock (_gate)
+        {
+            if (_disposed) return ValueTask.CompletedTask;
+            if (_cleanup is { IsCompleted: false } inFlight) return new ValueTask(inFlight);
+            Task task = CloseAsync();
+            if (!task.IsCompleted) _cleanup = task;
+            return new ValueTask(task);
+        }
     }
 
     /// <summary>
-    ///     <para>先取消两轨，再等待重开退出并关闭设备。</para>
-    ///     <para>Cancels both tracks before awaiting reopen and closing the device.</para>
+    ///     <para>先取消两轨并回收视频，再等待重开退出并关闭设备；关闭失败或超时时允许重试。</para>
+    ///     <para>Cancels both tracks and releases video before awaiting reopen and closing the device, allowing retry on timeout or failure.</para>
     /// </summary>
     private async Task CloseAsync()
     {
-        _stop.Cancel();
-        Video.Cancel();
+        bool closed = false;
         try
         {
+            try
+            {
+                _stop.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            Video.Cancel();
             await _opening.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             _replay?.Dispose();
-            await _output.CloseAsync(_generation).ConfigureAwait(false);
+            _replay = null;
+            if (!_videoDisposed)
+            {
+                await Video.DisposeAsync().ConfigureAwait(false);
+                _videoDisposed = true;
+            }
+            long generation;
+            lock (_gate) generation = _generation;
+            await _output.CloseAsync(generation).ConfigureAwait(false);
+            closed = true;
         }
         finally
         {
-            await Video.DisposeAsync().ConfigureAwait(false);
-            _stop.Dispose();
+            lock (_gate)
+            {
+                if (closed)
+                {
+                    _disposed = true;
+                    _stop.Dispose();
+                }
+                else
+                {
+                    // 关闭超时或失败时保留所有权并清除在途任务，允许后续调用再次尝试关闭。
+                    _cleanup = null;
+                }
+            }
         }
     }
 }

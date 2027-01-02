@@ -169,6 +169,13 @@ dotnet test Banned.Video.Tests/Banned.Video.Tests.csproj -c Debug --no-build --f
 - 按文件版本核对 FFmpeg 9.0.2 共享库。avcodec、avdevice、avformat 为 63.1.102，avfilter 为 12.1.102，avutil 为 61.1.102，swresample 为 7.1.102，swscale 为 10.1.102。`Notices/FFmpeg.txt`（2832 字节）含版本、来源及动态库替换说明，发布根目录 `FFmpeg-THIRD-PARTY-NOTICES.txt`（653829 字节）标明 LGPLv3。
 - 实际运行发布目录中的 `Banned.Video.Sandbox.exe --m9-wasapi-silent`。默认输出由用户确认为有线耳机 `耳机(senary audio)`，程序未回报端点名称。约 100 ms 内容从第一帧开始静音，未改系统音量或默认设备。进程启动至退出 351.702 ms，退出 0，`probe.stdout`、`probe.stderr` 均 0 字节，计时见 `probe.log`。该分支要求整块写入、排空完成且位置有效并大于零，未输出位置数值。进程总时长不代表设备延迟。
 
+### 9.13 生产集成契约（双轨会话适配）
+
+1. **单次解复用与无音轨零打开**：`MediaAvReader` 在 `OpenCore` 之后、`demux.OpenAudio` 之前通过托管回调完成音频格式协商；容器无音轨时不调用设备工厂、不打开输出设备、不创建音频解码器，直接使用纯视频 `PlaybackCore` 路径。有音轨时在设备对象创建后立即登记所有权；全部候选解码失败时默认显式报错并立即关闭已登记输出。
+2. **共同原点与有界启动暂存**：`MediaDemuxer` 以 `Int128` 提取容器、选中视频流与选中音频流的有效 `start_time`（`AV_NOPTS_VALUE` 为未知，负 PTS 有效）。双轨启动不依赖单一元数据提前提交，而是经有界启动暂存（视频上限 3 帧、音频上限 8 块，音视频回调互不阻塞等待）核对真实首帧与首块后，综合流起点、实际首时间戳与容器起点取最小值一次性确立 `originTicks`；若触及暂存上限或缺少有效时间则显式标记估计状态，并对启动后出现的更早有效 PTS 记录诊断而非静默截断。启动后原点不可重写，视频保留原始 `RawPts` 与时间基，音频保留绝对 `StartMediaTime`。
+3. **视频推拉桥接、帧所有权与音频背压**：`AvVideoFrameSource` 实现 `IFrameSource<DecodedVideoFrame>`，以单写单读有界 `Channel<DecodedVideoFrame>`（默认容量 3、满时等待、禁止 `DropOldest`）桥接解码推送与 `PlaybackCore`（默认 6 帧队列）。视频帧进入暂存或桥接通道后所有权即归会话，移交后的启动或音频故障通过会话故障通道传播，不得重抛给 `ConsumeVideo` 触发二次释放。音频背压复用音频解码线程对 `AudioPlaybackCoordinator.TryWrite(block, offset)` 循环重试：部分写入推进 `offset`，零写入不持锁调用 `token.WaitHandle.WaitOne(2)` 后重试，保持 80 ms 预缓冲。
+4. **分轨正常 EOF 与可重试三态关闭**：分轨正常 EOF 回调携带读取器内部链接取消令牌（`Action<CancellationToken>`），视频 EOF 封口桥接通道，音频 EOF 在排空暂存后调用 `coordinator.FinishAudio`，任一轨故障可经内部链接令牌立即唤醒另一轨而无需外部取消。`AvPlaybackSession` 与 `AudioPlaybackCoordinator` 均采用「未清理 / 清理中 / 已完成」三态关闭：关闭超时或失败时保留设备所有权与清理故障诊断，再次调用 `DisposeAsync()` 重新尝试关闭设备。
+
 ### M10 交接契约
 
 1. 暂停时保留播放意图与系统阻塞两个独立状态，暂停设备并采样冻结媒体时钟。恢复以当前代最后可信内容位置为准，不能把已接收帧数当作已播放位置。切至单调钟后也要冻结和恢复。

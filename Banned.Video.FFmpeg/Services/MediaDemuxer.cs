@@ -138,6 +138,43 @@ internal sealed class MediaDemuxer : IDisposable
     /// <para>Stream index of the currently borrowed packet.</para></summary>
     internal int PacketIndex => Marshal.ReadInt32(Packet, OffsetOf<AVPacket>(nameof(AVPacket.stream_index)));
 
+    /// <summary>
+    ///     <para>读取容器有效起始时间（百纳秒刻度），未知返回空，允许负值。</para>
+    ///     <para>Reads the valid container start time in 100 ns ticks, returning null when unknown and preserving negative values.</para>
+    /// </summary>
+    internal long? TryReadContainerStartTicks()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_input == 0) return null;
+        long start = Marshal.ReadInt64(_input, OffsetOf<AVFormatContext>(nameof(AVFormatContext.start_time)));
+        return ToStartTicks(start, 1, ffmpeg.AV_TIME_BASE);
+    }
+
+    /// <summary>
+    ///     <para>读取指定流有效起始时间（百纳秒刻度），未知返回空，允许负值。</para>
+    ///     <para>Reads the valid stream start time in 100 ns ticks, returning null when unknown and preserving negative values.</para>
+    /// </summary>
+    internal long? TryReadStreamStartTicks(int index)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_input == 0 || index < 0) return null;
+        nint stream = StreamAt(index);
+        long start = Marshal.ReadInt64(stream, OffsetOf<AVStream>(nameof(AVStream.start_time)));
+        (int num, int den) = ReadRational(stream, OffsetOf<AVStream>(nameof(AVStream.time_base)));
+        return ToStartTicks(start, num, den);
+    }
+
+    /// <summary>
+    ///     <para>按有理时间基将有效起始时间换算为百纳秒刻度。</para>
+    ///     <para>Converts a valid start time to 100 ns ticks using a rational time base.</para>
+    /// </summary>
+    private static long? ToStartTicks(long value, int num, int den)
+    {
+        if (value == ffmpeg.AV_NOPTS_VALUE || num <= 0 || den <= 0) return null;
+        Int128 scaled = (Int128)value * num * TimeSpan.TicksPerSecond;
+        return checked((long)((scaled + Int128.Sign(scaled) * (den / 2)) / den));
+    }
+
     /// <summary><para>借用指定流的元数据直至关闭。</para>
     /// <para>Borrows stream metadata until close.</para></summary>
     internal nint StreamAt(int index)

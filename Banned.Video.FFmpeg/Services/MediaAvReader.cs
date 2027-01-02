@@ -1,7 +1,19 @@
 using Banned.Video.FFmpeg.Models;
+using Banned.Video.FFmpeg.Utils;
 using System.Runtime.ExceptionServices;
 
 namespace Banned.Video.FFmpeg.Services;
+
+/// <summary>
+///     <para>双流打开并完成选轨后的轨道与有效起始时间快照。</para>
+///     <para>Snapshot of tracks and valid start times after dual-stream open and track selection.</para>
+/// </summary>
+internal readonly record struct MediaAvOpenInfo(
+    MediaTrackSnapshot Tracks,
+    int SelectedAudioIndex,
+    long? ContainerStartTicks,
+    long? VideoStartTicks,
+    long? AudioStartTicks);
 
 /// <summary>
 ///     <para>一次性双轨生产会话，调用线程独占解复用器，每个解码器由一个独立消费者驱动。</para>
@@ -56,14 +68,37 @@ internal sealed class MediaAvReader : IDisposable
     internal MediaErrorKind AudioFailure { get; private set; }
 
     /// <summary>
+    ///     <para>打开失败时保留结构化媒体错误。</para>
+    ///     <para>Retains the structured media error when opening fails.</para>
+    /// </summary>
+    internal MediaError OpenError { get; private set; }
+
+    /// <summary>
     ///     <para>成功返回的视频回调接管帧，两个回调并行且阻塞时必须响应令牌。仅测试允许跳过不可解码音轨。</para>
     ///     <para>Successful video callbacks take ownership. Concurrent callbacks must honor cancellation when blocking. Only tests may ignore undecodable audio.</para>
     /// </summary>
     internal void Run(
         string path, PcmFormat target, Action<DecodedVideoFrame, CancellationToken> video,
         Action<DecodedAudioBlock, CancellationToken> audio, CancellationToken cancellationToken,
+        bool allowSilentFallback = false) =>
+        Run(path, (_, _) => target, null, video, audio, null, null, cancellationToken, allowSilentFallback);
+
+    /// <summary>
+    ///     <para>在单次解复用内先协商音频格式再开解码器，并携带内部链接取消令牌独立通知各轨正常结束。</para>
+    ///     <para>Negotiates audio format before opening the decoder in a single demux pass and reports per-track normal EOF with the internal linked cancellation token.</para>
+    /// </summary>
+    internal void Run(
+        string path,
+        Func<MediaTrackSnapshot, CancellationToken, PcmFormat> negotiateAudio,
+        Action<MediaAvOpenInfo, CancellationToken>? onPrepared,
+        Action<DecodedVideoFrame, CancellationToken> video,
+        Action<DecodedAudioBlock, CancellationToken> audio,
+        Action<CancellationToken>? onVideoEof,
+        Action<CancellationToken>? onAudioEof,
+        CancellationToken cancellationToken,
         bool allowSilentFallback = false)
     {
+        ArgumentNullException.ThrowIfNull(negotiateAudio);
         ArgumentNullException.ThrowIfNull(video);
         ArgumentNullException.ThrowIfNull(audio);
         lock (_gate)
@@ -85,13 +120,32 @@ internal sealed class MediaAvReader : IDisposable
             using var reader = new MediaVideoReader();
             var opened = reader.OpenCore(path, token, demux, pictures.Take);
             token.ThrowIfCancellationRequested();
-            if (!opened.Succeeded) throw new InvalidDataException($"{opened.Error.Kind}: {opened.Error.Message}");
+            if (!opened.Succeeded)
+            {
+                OpenError = opened.Error;
+                throw new InvalidDataException($"{opened.Error.Kind}: {opened.Error.Message}");
+            }
             var tracks = opened.Tracks!;
-            using var decoder = demux.OpenAudio(target, out var selection);
+            bool hasAudioTrack = HasAudioTrack(tracks);
+            MediaAudioDecoder? decoder = null;
+            MediaTrackSelectionResult selection = new(-1, [], MediaErrorKind.None);
+            if (hasAudioTrack)
+            {
+                PcmFormat target = negotiateAudio(tracks, token);
+                token.ThrowIfCancellationRequested();
+                decoder = demux.OpenAudio(target, out selection);
+            }
+            using var ownedDecoder = decoder;
             AudioFailure = selection.Failure;
             if (decoder != null) AudioDecoderCount++;
             else if (AudioFailure != MediaErrorKind.None && !allowSilentFallback)
                 throw new InvalidDataException($"Audio selection failed: {AudioFailure}. {string.Join(", ", selection.Rejected)}");
+
+            onPrepared?.Invoke(new MediaAvOpenInfo(
+                tracks, decoder != null ? selection.SelectedIndex : -1,
+                demux.TryReadContainerStartTicks(), demux.TryReadStreamStartTicks(tracks.SelectedVideoIndex),
+                decoder != null ? demux.TryReadStreamStartTicks(selection.SelectedIndex) : null), token);
+            token.ThrowIfCancellationRequested();
 
             Task? videoTask = null, audioTask = null;
             try
@@ -99,13 +153,13 @@ internal sealed class MediaAvReader : IDisposable
                 videoTask = StartWorker(() =>
                 {
                     Volatile.Write(ref _videoWorker, Environment.CurrentManagedThreadId);
-                    ConsumeVideo(reader, pictures, video, token);
+                    ConsumeVideo(reader, pictures, video, onVideoEof, token);
                 }, token);
                 if (decoder != null)
                     audioTask = StartWorker(() =>
                     {
                         Volatile.Write(ref _audioWorker, Environment.CurrentManagedThreadId);
-                        ConsumeAudio(decoder, sounds, audio, token);
+                        ConsumeAudio(decoder, sounds, audio, onAudioEof, token);
                     }, token);
 
                 while (demux.ReadPacket(token) is int index)
@@ -201,18 +255,39 @@ internal sealed class MediaAvReader : IDisposable
     }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     /// <summary>
-    ///     <para>逐帧交付，回调异常时收回未移交帧。</para>
-    ///     <para>Delivers frames and reclaims an untransferred frame on callback failure.</para>
+    ///     <para>检查轨道快照是否包含任意音频轨。</para>
+    ///     <para>Checks whether the track snapshot contains any audio track.</para>
     /// </summary>
-    private static void ConsumeVideo(
-        MediaVideoReader reader, MediaPacketQueue queue, Action<DecodedVideoFrame, CancellationToken> emit,
+    private static bool HasAudioTrack(MediaTrackSnapshot tracks)
+    {
+        for (int i = 0; i < tracks.Tracks.Count; i++)
+        {
+            if (tracks.Tracks[i].Kind == MediaTrackKind.Audio) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    ///     <para>逐帧交付，回调异常时收回未移交帧，正常结束时携带内部链接令牌通知视频 EOF。</para>
+    ///     <para>Delivers frames, reclaims an untransferred frame on callback failure, and reports video EOF with the internal linked token on normal end.</para>
+    /// </summary>
+    private void ConsumeVideo(
+        MediaVideoReader reader,
+        MediaPacketQueue queue,
+        Action<DecodedVideoFrame, CancellationToken> emit,
+        Action<CancellationToken>? onVideoEof,
         CancellationToken token)
     {
         while (true)
         {
             token.ThrowIfCancellationRequested();
             var result = reader.ReadNext(token);
-            if (result.Status == MediaReadStatus.EndOfStream) return;
+            if (result.Status == MediaReadStatus.EndOfStream)
+            {
+                if (!token.IsCancellationRequested && Volatile.Read(ref _fault) is null)
+                    onVideoEof?.Invoke(token);
+                return;
+            }
             if (result.Status != MediaReadStatus.Frame)
             {
                 token.ThrowIfCancellationRequested();
@@ -232,11 +307,14 @@ internal sealed class MediaAvReader : IDisposable
     }
 
     /// <summary>
-    ///     <para>独立消费音频，归还每包并在队列末尾排空。</para>
-    ///     <para>Consumes audio independently, returning every packet and draining at queue end.</para>
+    ///     <para>独立消费音频，归还每包并在队列末尾排空后携带内部链接令牌通知音频 EOF。</para>
+    ///     <para>Consumes audio independently, returning every packet and reporting audio EOF with the internal linked token after draining.</para>
     /// </summary>
-    private static void ConsumeAudio(
-        MediaAudioDecoder decoder, MediaPacketQueue queue, Action<DecodedAudioBlock, CancellationToken> emit,
+    private void ConsumeAudio(
+        MediaAudioDecoder decoder,
+        MediaPacketQueue queue,
+        Action<DecodedAudioBlock, CancellationToken> emit,
+        Action<CancellationToken>? onAudioEof,
         CancellationToken token)
     {
         Action<DecodedAudioBlock> deliver = block =>
@@ -250,6 +328,8 @@ internal sealed class MediaAvReader : IDisposable
             using (packet) decoder.DecodePacket(deliver, packet);
         }
         decoder.Drain(deliver);
+        if (!token.IsCancellationRequested && Volatile.Read(ref _fault) is null)
+            onAudioEof?.Invoke(token);
     }
 
     /// <summary>
