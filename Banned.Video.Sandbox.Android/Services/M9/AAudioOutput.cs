@@ -36,7 +36,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     private volatile bool _closing;
     private TaskCompletionSource? _drain;
     private bool _running;
-    private long _accepted, _consumed, _submitted, _tail, _pauseCount;
+    private long _accepted, _consumed, _submitted, _tail, _pauseCount, _maxBufferedInDevice;
     private int _capacity, _pumpChunkFrames, _pendingOffset, _pendingFrames, _pendingContent;
 
     /// <summary>
@@ -109,6 +109,24 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     internal long PauseCount => Volatile.Read(ref _pauseCount);
 
     /// <summary>
+    ///     <para>当前代次 AAudio 原生流缓冲总容量（帧）。</para>
+    ///     <para>Total native AAudio stream buffer capacity in frames for the current generation.</para>
+    /// </summary>
+    internal int StreamCapacityFrames => Volatile.Read(ref _capacity);
+
+    /// <summary>
+    ///     <para>当前代次单次泵送分块上限（帧）。</para>
+    ///     <para>Maximum frames pumped per chunk for the current generation.</para>
+    /// </summary>
+    internal int PumpChunkFrames => Volatile.Read(ref _pumpChunkFrames);
+
+    /// <summary>
+    ///     <para>冷分支观测到的设备内部最高待播缓冲帧数。</para>
+    ///     <para>Maximum device-buffered frames observed on empty-ring checks.</para>
+    /// </summary>
+    internal long MaxBufferedInDeviceFrames => Volatile.Read(ref _maxBufferedInDevice);
+
+    /// <summary>
     ///     <para>以严格递增代次打开共享输出流并返回协商格式。</para>
     ///     <para>Opens a shared output stream with a strictly increasing generation.</para>
     /// </summary>
@@ -127,6 +145,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             _accepted = _tail = _pauseCount = 0;
             Volatile.Write(ref _consumed, 0);
             Volatile.Write(ref _submitted, 0);
+            Volatile.Write(ref _maxBufferedInDevice, 0);
             _framesReadBase = _underrunBase = 0;
             _snapshot = _previousPosition = default;
             _pendingOffset = _pendingFrames = _pendingContent = 0;
@@ -405,10 +424,11 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             stream = _native.OpenStream(requested);
             _stream = stream;
             int capacity = _native.Capacity(stream);
-            _capacity = capacity > 0 ? capacity : Math.Max(1, requested.SampleRate / 20);
+            int resolvedCapacity = capacity > 0 ? capacity : Math.Max(1, requested.SampleRate / 20);
+            Volatile.Write(ref _capacity, resolvedCapacity);
             // 每次仅按不超过 20 ms 的小节拍读取环缓冲，避免大容量共享流一把抽干 80 ms 预缓冲制造假欠载。
             int maxBurst = Math.Max(64, requested.SampleRate / 50);
-            _pumpChunkFrames = Math.Max(1, Math.Min(_capacity, maxBurst));
+            Volatile.Write(ref _pumpChunkFrames, Math.Max(1, Math.Min(resolvedCapacity, maxBurst)));
             byte[] scratch = new byte[checked(_capacity * requested.BytesPerFrame)];
             pinned = GCHandle.Alloc(scratch, GCHandleType.Pinned);
             _pinned = pinned;
@@ -533,6 +553,19 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             }
             else if (!draining)
             {
+                // 仅在环缓冲暂时为空的冷分支查询原生播放头：若 AAudio 内部缓冲仍有超过 1 块有效音频待播，等待解码补充而非补零制造假欠载。
+                long framesRead = _native.FramesRead(_stream);
+                long bufferedInDevice = framesRead >= 0
+                    ? Math.Max(0, _submitted - Math.Max(0, framesRead - _framesReadBase))
+                    : 0;
+                if (bufferedInDevice > _maxBufferedInDevice)
+                    Volatile.Write(ref _maxBufferedInDevice, bufferedInDevice);
+                if (bufferedInDevice > _pumpChunkFrames)
+                {
+                    Thread.Sleep(1);
+                    return;
+                }
+
                 var result = ring.Read(chunk);
                 _gain!.Apply(chunk);
                 _pendingFrames = maxFrames;

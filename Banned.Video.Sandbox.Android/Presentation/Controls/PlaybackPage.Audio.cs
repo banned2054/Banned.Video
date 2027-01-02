@@ -349,7 +349,8 @@ internal sealed partial class PlaybackPage
         if (_audioOutput is not { } output) return;
         Log.Info(LogTag,
             $"AudioSummary session={session.SessionId} audioUnder={output.UnderrunFrames} " +
-            $"audioPauses={output.PauseCount} audioConsumed={output.ConsumedFrames} audioSubmitted={output.SubmittedFrames}");
+            $"audioPauses={output.PauseCount} audioConsumed={output.ConsumedFrames} audioSubmitted={output.SubmittedFrames} " +
+            $"audioCap={output.StreamCapacityFrames} audioChunk={output.PumpChunkFrames} audioMaxBuffered={output.MaxBufferedInDeviceFrames}");
     }
 
     /// <summary>

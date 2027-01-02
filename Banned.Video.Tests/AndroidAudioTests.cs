@@ -725,6 +725,40 @@ internal sealed class AndroidAudioTests
     }
 
     /// <summary>
+    ///     <para>验证 80 ms 预缓冲被高速写入 AAudio 内部缓冲后，只要硬件播放头尚未追上写入头就不补零、零假欠载；播放头追平后才触发有界真欠载。</para>
+    ///     <para>Verifies draining an 80 ms prebuffer into AAudio's internal buffer causes zero false underruns while device buffer holds audio, and triggers bounded underrun once playback head catches up.</para>
+    /// </summary>
+    [Test]
+    public async Task DeviceBufferedAudio_WhenRingEmpty_AvoidsFalseUnderrunUntilHeadCatchesUp()
+    {
+        var native = new FakeAAudioNative { CapacityFrames = 9600, HoldFramesRead = true };
+        var time = new ManualPlaybackClock();
+        var output = new AAudioOutput(time, native: native);
+        await output.OpenAsync(1, native.Format);
+        try
+        {
+            using var prebuffer = CreateBlock(1, native.Format, 3840);
+            Assert.That(output.TryWrite(prebuffer).AcceptedFrames, Is.EqualTo(3840));
+            output.Start(1);
+
+            // AAudio 高速吞入全部 3840 帧后环缓冲已空，但 FramesRead 仍为 0（bufferedInDevice=3840 > 960），多拍保持零欠载
+            Assert.That(SpinWait.SpinUntil(() => output.SubmittedFrames == 3840, 2000), Is.True);
+            await Task.Delay(30);
+            Assert.That(output.UnderrunFrames, Is.Zero);
+            Assert.That(output.SubmittedFrames, Is.EqualTo(3840));
+            Assert.That(output.PauseCount, Is.Zero);
+            Assert.That(output.MaxBufferedInDeviceFrames, Is.GreaterThan(output.PumpChunkFrames));
+
+            // 模拟硬件播放头追平写入头（bufferedInDevice=0 <= 960）且环缓冲仍空，触发有界真欠载补零
+            native.SetPosition(80, 3840, -1);
+            Assert.That(SpinWait.SpinUntil(() => output.UnderrunFrames >= 960, 2000), Is.True);
+            output.Pause(1);
+            Assert.That(output.UnderrunFrames, Is.LessThan(9600));
+        }
+        finally { await output.CloseAsync(1); }
+    }
+
+    /// <summary>
     ///     <para>生成单位幅度浮点样本。</para>
     ///     <para>Creates unit amplitude floating point samples.</para>
     /// </summary>
@@ -816,6 +850,12 @@ internal sealed class AndroidAudioTests
         ///     <para>Remaining wait timeouts.</para>
         /// </summary>
         internal int WaitTimeouts { get; set; }
+
+        /// <summary>
+        ///     <para>为真时 Write 不自动推进 FramesRead，用于模拟 AAudio 底层缓冲暂存未播放帧。</para>
+        ///     <para>When true, Write does not auto-advance FramesRead to simulate audio buffered inside AAudio.</para>
+        /// </summary>
+        internal bool HoldFramesRead { get; set; }
         /// <summary>
         ///     <para>剩余零写次数。</para>
         ///     <para>Remaining zero writes.</para>
@@ -892,7 +932,8 @@ internal sealed class AndroidAudioTests
             {
                 _calls.Add("write");
                 if (ZeroWrites > 0) { ZeroWrites--; return 0; }
-                int count = (int)Math.Min(Math.Min(frames, WriteLimit), Math.Max(0, WriteCeiling - _framesRead));
+                int writtenFrames = Format.Channels > 0 ? _written.Count / Format.Channels : (int)_framesRead;
+                int count = (int)Math.Min(Math.Min(frames, WriteLimit), Math.Max(0, WriteCeiling - writtenFrames));
                 if (count == 0) return 0;
                 if (Format.SampleFormat == AudioSampleFormat.Float32)
                 {
@@ -900,7 +941,7 @@ internal sealed class AndroidAudioTests
                     Marshal.Copy(pinnedBuffer, samples, 0, samples.Length);
                     _written.AddRange(samples);
                 }
-                _framesRead += count;
+                if (!HoldFramesRead) _framesRead += count;
                 _monotonicNanos += count * 1_000_000_000L / Format.SampleRate;
                 return count;
             }
