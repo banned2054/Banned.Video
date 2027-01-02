@@ -350,7 +350,8 @@ internal sealed partial class PlaybackPage
         Log.Info(LogTag,
             $"AudioSummary session={session.SessionId} audioUnder={output.UnderrunFrames} " +
             $"audioPauses={output.PauseCount} audioConsumed={output.ConsumedFrames} audioSubmitted={output.SubmittedFrames} " +
-            $"audioCap={output.StreamCapacityFrames} audioChunk={output.PumpChunkFrames} audioMaxBuffered={output.MaxBufferedInDeviceFrames}");
+            $"audioCap={output.StreamCapacityFrames} audioBurst={output.BurstFrames} audioChunk={output.PumpChunkFrames} " +
+            $"audioMaxBuffered={output.MaxBufferedInDeviceFrames}");
     }
 
     /// <summary>

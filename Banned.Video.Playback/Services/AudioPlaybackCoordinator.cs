@@ -276,8 +276,14 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
             _stop.Token.ThrowIfCancellationRequested();
             if (!_lost && !_done && !_paused && !_blocked)
             {
-                if (_running) queryTicks = Sample();
-                if (!_done)
+                bool pausedByUnderrun = false;
+                if (_running)
+                {
+                    queryTicks = Sample();
+                    pausedByUnderrun = !_running && _buffering;
+                }
+                // 本拍刚因欠载暂停时跳过同拍 Pump()，防止 1 ms 内立即重启形成 Pause/Start 振荡。
+                if (!_done && !pausedByUnderrun)
                 {
                     long pumpQuery = Pump();
                     if (pumpQuery >= 0) queryTicks = queryTicks >= 0 ? queryTicks + pumpQuery : pumpQuery;

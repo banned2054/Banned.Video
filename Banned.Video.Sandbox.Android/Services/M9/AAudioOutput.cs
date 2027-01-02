@@ -37,7 +37,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     private TaskCompletionSource? _drain;
     private bool _running;
     private long _accepted, _consumed, _submitted, _tail, _pauseCount, _maxBufferedInDevice;
-    private int _capacity, _pumpChunkFrames, _pendingOffset, _pendingFrames, _pendingContent;
+    private int _capacity, _burstFrames, _pumpChunkFrames, _pendingOffset, _pendingFrames, _pendingContent;
 
     /// <summary>
     ///     <para>仅显式打开时建立资源；可注入托管原生替身与有界超时用于离线测试。</para>
@@ -121,6 +121,12 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     internal int PumpChunkFrames => Volatile.Read(ref _pumpChunkFrames);
 
     /// <summary>
+    ///     <para>当前代次 AAudio 原生报告的硬件突发帧数。</para>
+    ///     <para>Native hardware burst size in frames reported by AAudio for the current generation.</para>
+    /// </summary>
+    internal int BurstFrames => Volatile.Read(ref _burstFrames);
+
+    /// <summary>
     ///     <para>冷分支观测到的设备内部最高待播缓冲帧数。</para>
     ///     <para>Maximum device-buffered frames observed on empty-ring checks.</para>
     /// </summary>
@@ -146,6 +152,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             Volatile.Write(ref _consumed, 0);
             Volatile.Write(ref _submitted, 0);
             Volatile.Write(ref _maxBufferedInDevice, 0);
+            Volatile.Write(ref _burstFrames, 0);
             _framesReadBase = _underrunBase = 0;
             _snapshot = _previousPosition = default;
             _pendingOffset = _pendingFrames = _pendingContent = 0;
@@ -425,10 +432,13 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             _stream = stream;
             int capacity = _native.Capacity(stream);
             int resolvedCapacity = capacity > 0 ? capacity : Math.Max(1, requested.SampleRate / 20);
+            int burst = Math.Max(0, _native.FramesPerBurst(stream));
             Volatile.Write(ref _capacity, resolvedCapacity);
-            // 每次仅按不超过 20 ms 的小节拍读取环缓冲，避免大容量共享流一把抽干 80 ms 预缓冲制造假欠载。
-            int maxBurst = Math.Max(64, requested.SampleRate / 50);
-            Volatile.Write(ref _pumpChunkFrames, Math.Max(1, Math.Min(resolvedCapacity, maxBurst)));
+            Volatile.Write(ref _burstFrames, burst);
+            // 泵送分块优先取 burst 并限制在 <= 10 ms 且 <= 流容量的 1/4，避免在 40 ms 级小缓冲流上过早触发欠载。
+            int maxChunk = Math.Max(1, Math.Min(resolvedCapacity, Math.Max(64, Math.Min(resolvedCapacity / 4, requested.SampleRate / 100))));
+            int preferred = burst > 0 ? burst : maxChunk;
+            Volatile.Write(ref _pumpChunkFrames, Math.Clamp(preferred, Math.Min(64, maxChunk), maxChunk));
             byte[] scratch = new byte[checked(_capacity * requested.BytesPerFrame)];
             pinned = GCHandle.Alloc(scratch, GCHandleType.Pinned);
             _pinned = pinned;
@@ -560,7 +570,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
                     : 0;
                 if (bufferedInDevice > _maxBufferedInDevice)
                     Volatile.Write(ref _maxBufferedInDevice, bufferedInDevice);
-                if (bufferedInDevice > _pumpChunkFrames)
+                if (bufferedInDevice > 0)
                 {
                     Thread.Sleep(1);
                     return;

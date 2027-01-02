@@ -705,19 +705,19 @@ internal sealed class AndroidAudioTests
     [Test]
     public async Task EmptyRingDuringPlayback_GeneratesBoundedUnderrunBurst()
     {
-        var native = new FakeAAudioNative { CapacityFrames = 9600, WriteCeiling = 960 };
+        var native = new FakeAAudioNative { CapacityFrames = 9600, WriteCeiling = 480 };
         var time = new ManualPlaybackClock();
         var output = new AAudioOutput(time, native: native);
         await output.OpenAsync(1, native.Format);
         try
         {
             output.Start(1);
-            Assert.That(SpinWait.SpinUntil(() => output.SubmittedFrames >= 960, 2000), Is.True);
+            Assert.That(SpinWait.SpinUntil(() => output.SubmittedFrames >= 480, 2000), Is.True);
             output.Pause(1);
 
-            Assert.That(output.SubmittedFrames, Is.EqualTo(960));
+            Assert.That(output.SubmittedFrames, Is.EqualTo(480));
             Assert.That(output.ConsumedFrames, Is.Zero);
-            Assert.That(output.UnderrunFrames, Is.GreaterThanOrEqualTo(960));
+            Assert.That(output.UnderrunFrames, Is.GreaterThanOrEqualTo(480));
             Assert.That(output.UnderrunFrames, Is.LessThan(9600));
             Assert.That(output.PauseCount, Is.EqualTo(1));
         }
@@ -725,8 +725,8 @@ internal sealed class AndroidAudioTests
     }
 
     /// <summary>
-    ///     <para>验证 80 ms 预缓冲被高速写入 AAudio 内部缓冲后，只要硬件播放头尚未追上写入头就不补零、零假欠载；播放头追平后才触发有界真欠载。</para>
-    ///     <para>Verifies draining an 80 ms prebuffer into AAudio's internal buffer causes zero false underruns while device buffer holds audio, and triggers bounded underrun once playback head catches up.</para>
+    ///     <para>验证 80 ms 预缓冲被高速写入 AAudio 内部缓冲后，只要 bufferedInDevice &gt; 0（即便小于单个 chunk）就不补零；播放头追平至 0 才触发有界真欠载。</para>
+    ///     <para>Verifies zero false underruns while device buffer still holds any audio (even &lt;= one chunk), triggering bounded underrun only once the head catches up to 0.</para>
     /// </summary>
     [Test]
     public async Task DeviceBufferedAudio_WhenRingEmpty_AvoidsFalseUnderrunUntilHeadCatchesUp()
@@ -741,19 +741,45 @@ internal sealed class AndroidAudioTests
             Assert.That(output.TryWrite(prebuffer).AcceptedFrames, Is.EqualTo(3840));
             output.Start(1);
 
-            // AAudio 高速吞入全部 3840 帧后环缓冲已空，但 FramesRead 仍为 0（bufferedInDevice=3840 > 960），多拍保持零欠载
-            Assert.That(SpinWait.SpinUntil(() => output.SubmittedFrames == 3840, 2000), Is.True);
-            await Task.Delay(30);
+            // 确认工作线程已进入空环缓冲冷分支并观测到设备内缓冲，且保持零假欠载
+            Assert.That(SpinWait.SpinUntil(() => output.MaxBufferedInDeviceFrames > 0, 2000), Is.True);
+            await Task.Delay(20);
             Assert.That(output.UnderrunFrames, Is.Zero);
             Assert.That(output.SubmittedFrames, Is.EqualTo(3840));
             Assert.That(output.PauseCount, Is.Zero);
-            Assert.That(output.MaxBufferedInDeviceFrames, Is.GreaterThan(output.PumpChunkFrames));
 
-            // 模拟硬件播放头追平写入头（bufferedInDevice=0 <= 960）且环缓冲仍空，触发有界真欠载补零
+            // 即使剩余设备缓冲降到 100 帧（<= chunk），只要仍 > 0 也不提前补零
+            native.SetPosition(78, 3740, -1);
+            await Task.Delay(20);
+            Assert.That(output.UnderrunFrames, Is.Zero);
+
+            // 模拟硬件播放头完全追平写入头（bufferedInDevice == 0）且环缓冲仍空，触发有界真欠载补零
             native.SetPosition(80, 3840, -1);
-            Assert.That(SpinWait.SpinUntil(() => output.UnderrunFrames >= 960, 2000), Is.True);
+            Assert.That(SpinWait.SpinUntil(() => output.UnderrunFrames >= output.PumpChunkFrames, 2000), Is.True);
             output.Pause(1);
             Assert.That(output.UnderrunFrames, Is.LessThan(9600));
+        }
+        finally { await output.CloseAsync(1); }
+    }
+
+    /// <summary>
+    ///     <para>验证 40 ms 级小容量流（1924 帧）按 burst 优先并受限于流容量的 1/4 与 10 ms。</para>
+    ///     <para>Verifies small 40 ms streams (1924 frames) prefer burst and cap PumpChunkFrames to both capacity/4 and 10 ms.</para>
+    /// </summary>
+    [TestCase(192, 192)]
+    [TestCase(0, 480)]
+    public async Task SmallCapacityStream_CapsPumpChunkToQuarterCapacityAnd10Ms(int burst, int expectedChunk)
+    {
+        var native = new FakeAAudioNative { CapacityFrames = 1924, BurstFrames = burst };
+        var output = new AAudioOutput(new ManualPlaybackClock(), native: native);
+        await output.OpenAsync(1, native.Format);
+        try
+        {
+            Assert.That(output.StreamCapacityFrames, Is.EqualTo(1924));
+            Assert.That(output.BurstFrames, Is.EqualTo(burst));
+            Assert.That(output.PumpChunkFrames, Is.EqualTo(expectedChunk));
+            Assert.That(output.PumpChunkFrames, Is.LessThanOrEqualTo(1924 / 4));
+            Assert.That(output.PumpChunkFrames, Is.LessThanOrEqualTo(480));
         }
         finally { await output.CloseAsync(1); }
     }
@@ -841,6 +867,11 @@ internal sealed class AndroidAudioTests
         /// </summary>
         internal int CapacityFrames { get; set; } = 256;
         /// <summary>
+        ///     <para>模拟硬件突发帧数，0 表示未报告。</para>
+        ///     <para>Simulated hardware burst size in frames, or 0 when unspecified.</para>
+        /// </summary>
+        internal int BurstFrames { get; set; }
+        /// <summary>
         ///     <para>单次写入上限。</para>
         ///     <para>Maximum frames per write.</para>
         /// </summary>
@@ -921,6 +952,12 @@ internal sealed class AndroidAudioTests
         ///     <para>Reads the stream capacity in frames.</para>
         /// </summary>
         public int Capacity(nint stream) => CapacityFrames;
+
+        /// <summary>
+        ///     <para>读取模拟硬件突发帧数。</para>
+        ///     <para>Reads simulated hardware burst frames.</para>
+        /// </summary>
+        public int FramesPerBurst(nint stream) => BurstFrames;
 
         /// <summary>
         ///     <para>写出交错 PCM，返回写出帧数或负错误码。</para>

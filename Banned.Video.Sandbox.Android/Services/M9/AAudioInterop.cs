@@ -317,6 +317,11 @@ internal interface IAAudioNative
     /// </summary>
     int Capacity(nint stream);
     /// <summary>
+    ///     <para>读取原生流单次硬件突发帧数，未知时返回 0。</para>
+    ///     <para>Reads the native stream burst size in frames, or 0 when unavailable.</para>
+    /// </summary>
+    int FramesPerBurst(nint stream) => 0;
+    /// <summary>
     ///     <para>写出交错 PCM，返回写出帧数或负错误码。</para>
     ///     <para>Writes interleaved PCM, returning frames written or a negative error code.</para>
     /// </summary>
@@ -452,6 +457,12 @@ internal static class AAudioInterop
     [DllImport("aaudio", EntryPoint = "AAudioStreamBuilder_setPerformanceMode", CallingConvention = Abi)]
     private static extern void SetPerformanceMode(nint builder, int mode);
     /// <summary>
+    ///     <para>调用原生 AAudioStreamBuilder_setBufferCapacityInFrames。</para>
+    ///     <para>Invokes native AAudioStreamBuilder_setBufferCapacityInFrames.</para>
+    /// </summary>
+    [DllImport("aaudio", EntryPoint = "AAudioStreamBuilder_setBufferCapacityInFrames", CallingConvention = Abi)]
+    private static extern void SetBufferCapacityInFrames(nint builder, int frames);
+    /// <summary>
     ///     <para>调用原生 AAudioStreamBuilder_openStream。</para>
     ///     <para>Invokes native AAudioStreamBuilder_openStream.</para>
     /// </summary>
@@ -505,6 +516,12 @@ internal static class AAudioInterop
     /// </summary>
     [DllImport("aaudio", EntryPoint = "AAudioStream_getBufferCapacityInFrames", CallingConvention = Abi)]
     private static extern int GetBufferCapacityInFrames(nint stream);
+    /// <summary>
+    ///     <para>调用原生 AAudioStream_getFramesPerBurst。</para>
+    ///     <para>Invokes native AAudioStream_getFramesPerBurst.</para>
+    /// </summary>
+    [DllImport("aaudio", EntryPoint = "AAudioStream_getFramesPerBurst", CallingConvention = Abi)]
+    private static extern int GetFramesPerBurst(nint stream);
     /// <summary>
     ///     <para>调用原生 AAudioStream_getState。</para>
     ///     <para>Invokes native AAudioStream_getState.</para>
@@ -597,6 +614,8 @@ internal static class AAudioInterop
             SetChannelCount(builder, requested.Channels);
             SetFormat(builder, aaudioFormat);
             SetPerformanceMode(builder, PerformanceModeNone);
+            // 请求 200 ms 流容量，避免系统默认分配 40 ms 极小缓冲；实际容量仍以流打开后查询为准。
+            SetBufferCapacityInFrames(builder, Math.Max(1, requested.SampleRate / 5));
             result = OpenStreamNative(builder, out stream);
             Check(result, "AAudioStreamBuilder_openStream");
             if (stream == 0) throw new AAudioException(AAudioErrors.NoMemory, "AAudioStreamBuilder_openStream");
@@ -623,6 +642,11 @@ internal static class AAudioInterop
     ///     <para>Reads stream capacity in frames, returning zero when unavailable.</para>
     /// </summary>
     internal static int Capacity(nint stream) => IsSupported && stream != 0 ? GetBufferCapacityInFrames(stream) : 0;
+    /// <summary>
+    ///     <para>读取硬件突发帧数，不可用时返回零。</para>
+    ///     <para>Reads hardware burst size in frames, returning zero when unavailable.</para>
+    /// </summary>
+    internal static int FramesPerBurst(nint stream) => IsSupported && stream != 0 ? GetFramesPerBurst(stream) : 0;
     /// <summary>
     ///     <para>有界写出交错 PCM，返回写出帧数或负错误码。</para>
     ///     <para>Writes interleaved PCM with a bounded wait, returning frames or a negative error code.</para>
@@ -703,6 +727,11 @@ internal sealed class AAudioNative : IAAudioNative
     ///     <para>Reads the stream capacity in frames.</para>
     /// </summary>
     public int Capacity(nint stream) => AAudioInterop.Capacity(stream);
+    /// <summary>
+    ///     <para>读取原生流单次硬件突发帧数。</para>
+    ///     <para>Reads the native stream burst size in frames.</para>
+    /// </summary>
+    public int FramesPerBurst(nint stream) => AAudioInterop.FramesPerBurst(stream);
     /// <summary>
     ///     <para>写出交错 PCM，返回写出帧数或负错误码。</para>
     ///     <para>Writes interleaved PCM, returning frames written or a negative error code.</para>
