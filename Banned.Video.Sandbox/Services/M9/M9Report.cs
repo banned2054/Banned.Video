@@ -1,6 +1,7 @@
 using Banned.Video.FFmpeg.Models;
 using Banned.Video.FFmpeg.Services;
 using Banned.Video.Playback.Models;
+using Banned.Video.Playback.Services;
 using Banned.Video.Sandbox.Services.M9.Windows;
 using Banned.Video.Sandbox.Utils;
 using System.Text.Json;
@@ -145,6 +146,42 @@ internal sealed class M9ReportData
     internal long EarlierPtsAfterStartCount { get; init; }
 
     /// <summary>
+    ///     <para>共同原点提交原因。</para>
+    ///     <para>Reason why the shared origin was committed.</para>
+    /// </summary>
+    internal OriginCommitReason OriginCommitReason { get; init; }
+
+    /// <summary>
+    ///     <para>提交瞬间暂存的视频帧数。</para>
+    ///     <para>Staged video frame count at origin commit.</para>
+    /// </summary>
+    internal int StagedVideoFramesAtCommit { get; init; }
+
+    /// <summary>
+    ///     <para>提交瞬间暂存的音频块数。</para>
+    ///     <para>Staged audio block count at origin commit.</para>
+    /// </summary>
+    internal int StagedAudioBlocksAtCommit { get; init; }
+
+    /// <summary>
+    ///     <para>提交瞬间是否已观察到真实视频时间戳。</para>
+    ///     <para>Whether an actual video PTS was observed at commit.</para>
+    /// </summary>
+    internal bool VideoPtsObservedAtCommit { get; init; }
+
+    /// <summary>
+    ///     <para>提交瞬间是否已观察到真实音频时间戳。</para>
+    ///     <para>Whether an actual audio PTS was observed at commit.</para>
+    /// </summary>
+    internal bool AudioPtsObservedAtCommit { get; init; }
+
+    /// <summary>
+    ///     <para>启动后迟到轨首个真实有效时间到达且未打破原点时为真。</para>
+    ///     <para>Whether a late-arriving track verified the committed origin after startup.</para>
+    /// </summary>
+    internal bool OriginVerifiedAfterStartup { get; init; }
+
+    /// <summary>
     ///     <para>首个确认呈现帧相对原点时间（滴答）。</para>
     ///     <para>First confirmed video frame time relative to origin in ticks.</para>
     /// </summary>
@@ -269,6 +306,12 @@ internal sealed class M9ReportData
     ///     <para>Software scheduling skew summary.</para>
     /// </summary>
     internal M9SyncSummary Sync { get; init; }
+
+    /// <summary>
+    ///     <para>环形诊断缓冲与分段耗时汇总。</para>
+    ///     <para>Diagnostic ring buffer and timing breakdown summary.</para>
+    /// </summary>
+    internal M9DiagnosticsSummary? Diagnostics { get; init; }
 
     /// <summary>
     ///     <para>视频调度队列峰值深度。</para>
@@ -417,6 +460,7 @@ internal static class M9ReportWriter
         WritePresentation(json, d);
         WriteOutputAndClock(json, d);
         WriteSync(json, d.Sync);
+        WriteDiagnostics(json, d.Diagnostics);
         WriteCleanupAndTerminal(json, d);
         json.WriteEndObject();
     }
@@ -571,6 +615,12 @@ internal static class M9ReportWriter
         json.WriteBoolean("originEstimated", d.OriginEstimated);
         json.WriteString("originDiagnostic", d.OriginDiagnostic);
         json.WriteNumber("earlierPtsAfterStartCount", d.EarlierPtsAfterStartCount);
+        json.WriteString("originCommitReason", d.OriginCommitReason.ToString());
+        json.WriteNumber("stagedVideoFramesAtCommit", d.StagedVideoFramesAtCommit);
+        json.WriteNumber("stagedAudioBlocksAtCommit", d.StagedAudioBlocksAtCommit);
+        json.WriteBoolean("videoPtsObservedAtCommit", d.VideoPtsObservedAtCommit);
+        json.WriteBoolean("audioPtsObservedAtCommit", d.AudioPtsObservedAtCommit);
+        json.WriteBoolean("originVerifiedAfterStartup", d.OriginVerifiedAfterStartup);
         WriteNullableLong(json, "firstFrameRelativeTicks", d.FirstFrameRelativeTicks);
         WriteNullableLong(json, "firstAudioRelativeTicks", d.FirstAudioRelativeTicks);
         WriteNullableLong(json, "firstPresentedAtMs", d.FirstPresentedAtMs);
@@ -665,6 +715,74 @@ internal static class M9ReportWriter
         json.WriteNumber("pausedSamples", s.PausedSamples);
         json.WriteNumber("invalidClockSamples", s.InvalidClockSamples);
         json.WriteNumber("monotonicHandoffSamples", s.MonotonicHandoffSamples);
+        json.WriteEndObject();
+    }
+
+    /// <summary>
+    ///     <para>写出环形诊断分段统计、最大偏差快照与末段事件序列。</para>
+    ///     <para>Writes diagnostic breakdown metrics, peak skew snapshot and trailing event ring.</para>
+    /// </summary>
+    private static void WriteDiagnostics(Utf8JsonWriter json, M9DiagnosticsSummary? diag)
+    {
+        json.WriteStartObject("diagnostics");
+        if (diag is { } d)
+        {
+            json.WriteNumber("ringCapacity", d.RingCapacity);
+            json.WriteNumber("totalEvents", d.TotalEvents);
+            WriteMetric(json, "dueToSubmit", d.DueToSubmit);
+            WriteMetric(json, "submitToDelivered", d.SubmitToDelivered);
+            WriteMetric(json, "tickGap", d.TickGap);
+            WriteMetric(json, "audioQuery", d.AudioQuery);
+            if (d.MaxSkew is { } peak)
+            {
+                json.WriteStartObject("maxSkewSnapshot");
+                json.WriteNumber("frameIndex", peak.FrameIndex);
+                json.WriteNumber("atMs", peak.AtMs);
+                WriteNullableDouble(json, "deliveredSkewMs", peak.DeliveredSkewMs);
+                WriteNullableDouble(json, "dueToSubmitMs", peak.DueToSubmitMs);
+                WriteNullableDouble(json, "submitToDeliveredMs", peak.SubmitToDeliveredMs);
+                WriteNullableDouble(json, "tickGapMs", peak.TickGapMs);
+                WriteNullableDouble(json, "audioQueryMs", peak.AudioQueryMs);
+                json.WriteNumber("lateSkippedTotal", peak.LateSkippedTotal);
+                json.WriteEndObject();
+            }
+            else json.WriteNull("maxSkewSnapshot");
+
+            json.WriteStartArray("tailEvents");
+            foreach (M9DiagEvent ev in d.TailEvents)
+            {
+                json.WriteStartObject();
+                json.WriteNumber("monotonicTicks", ev.MonotonicTicks);
+                json.WriteString("kind", ev.EventKind.ToString());
+                json.WriteNumber("frameIndex", ev.FrameIndex);
+                WriteNullableLong(json, "rawPts", ev.RawPts);
+                WriteNullableLong(json, "normalizedStartTicks", ev.NormalizedStartTicks);
+                WriteNullableLong(json, "audioMediaTicks", ev.AudioMediaTicks);
+                WriteNullableDouble(json, "tickGapMs", ev.TickGapMs);
+                WriteNullableDouble(json, "dueToSubmitMs", ev.DueToSubmitMs);
+                WriteNullableDouble(json, "submitToDeliveredMs", ev.SubmitToDeliveredMs);
+                WriteNullableDouble(json, "deliveredSkewMs", ev.DeliveredSkewMs);
+                WriteNullableDouble(json, "audioQueryMs", ev.AudioQueryMs);
+                json.WriteNumber("lateSkippedDelta", ev.LateSkippedDelta);
+                json.WriteString("presentationPath", ev.PresentationPath.ToString());
+                json.WriteEndObject();
+            }
+            json.WriteEndArray();
+        }
+        json.WriteEndObject();
+    }
+
+    /// <summary>
+    ///     <para>写出单个分段耗时汇总对象。</para>
+    ///     <para>Writes a single timing breakdown metric summary object.</para>
+    /// </summary>
+    private static void WriteMetric(Utf8JsonWriter json, string name, M9MetricSummary m)
+    {
+        json.WriteStartObject(name);
+        json.WriteNumber("count", m.Count);
+        WriteNullableDouble(json, "medianMs", m.MedianMs);
+        WriteNullableDouble(json, "p95Ms", m.P95Ms);
+        WriteNullableDouble(json, "maxMs", m.MaxMs);
         json.WriteEndObject();
     }
 

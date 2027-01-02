@@ -324,6 +324,13 @@ public sealed class M9ArgumentsTests
             FirstAudioBlockTicks = 210_000L,
             FirstAudioRelativeTicks = 210_000L,
             OriginTicks = 0,
+            OriginCommitReason = OriginCommitReason.BothTracksObserved,
+            StagedVideoFramesAtCommit = 1,
+            StagedAudioBlocksAtCommit = 1,
+            VideoPtsObservedAtCommit = true,
+            AudioPtsObservedAtCommit = true,
+            OriginVerifiedAfterStartup = false,
+            Diagnostics = new M9DiagnosticRing().Summarize(),
             EffectivePlayingMs = 8_520_000L,
             PresentationPath = "SharedTexture",
             SubmittedFrames = 204_480L,
@@ -392,6 +399,8 @@ public sealed class M9ArgumentsTests
         Assert.That(root.GetProperty("sync").GetProperty("measurementKind").GetString(), Is.EqualTo("software_scheduling_skew"));
         Assert.That(root.GetProperty("sync").GetProperty("driftDefinition").GetString(), Does.Contain("lastMinuteMedianMs - firstMinuteMedianMs"));
         Assert.That(root.GetProperty("sync").GetProperty("histogramQuantizationMs").GetDouble(), Is.EqualTo(1.0));
+        Assert.That(root.GetProperty("timeline").GetProperty("originCommitReason").GetString(), Is.EqualTo("BothTracksObserved"));
+        Assert.That(root.GetProperty("diagnostics").GetProperty("ringCapacity").GetInt32(), Is.EqualTo(256));
         Assert.That(root.GetProperty("terminal").GetProperty("exitCode").GetInt32(), Is.EqualTo(0));
     }
 
@@ -761,6 +770,181 @@ public sealed class M9ArgumentsTests
         Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.TimedOut), Is.True);
         Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.Failed), Is.True);
         Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.SkippedFailed), Is.True);
+    }
+
+    /// <summary>
+    ///     <para>验证 256 槽位环形诊断缓冲写入超过 400 条事件时不越界、无重复计数、忽略非有效同步样本（如单调钟交接）并准确保留最大确认偏差快照。</para>
+    ///     <para>Verifies the 256-slot diagnostic ring stays bounded past 400 events without double counting, ignores non-valid sync samples and accurately tracks peak skew and timing breakdowns.</para>
+    /// </summary>
+    [Test]
+    public void DiagnosticRing_Exceeding256Events_StaysBoundedAndTracksMaxSkewAndBreakdown()
+    {
+        var ring = new M9DiagnosticRing();
+        for (int i = 0; i < 400; i++)
+        {
+            bool isPeak = i == 120;
+            double due = isPeak ? 12.0 : 2.0;
+            double s2d = isPeak ? 31.0 : 6.0;
+            double delivered = isPeak ? 43.0 : 8.0;
+            double gap = isPeak ? 33.0 : 16.0;
+            double query = isPeak ? 4.0 : 1.0;
+            ring.RecordTick(gap, query);
+            ring.Record(
+                new M9DiagEvent(
+                    MonotonicTicks: i * 160_000L,
+                    EventKind: M9DiagEventKind.Submitted,
+                    FrameIndex: i,
+                    RawPts: i * 40,
+                    NormalizedStartTicks: i * 400_000L,
+                    AudioMediaTicks: i * 400_000L + (long)(due * 10_000),
+                    TickGapMs: gap,
+                    DueToSubmitMs: due,
+                    SubmitToDeliveredMs: double.NaN,
+                    DeliveredSkewMs: double.NaN,
+                    AudioQueryMs: query,
+                    LateSkippedDelta: 0,
+                    PresentationPath: M9DiagPath.None),
+                atMs: i * 16L,
+                lateSkippedTotal: i >= 120 ? 2 : 0);
+            ring.Record(
+                new M9DiagEvent(
+                    MonotonicTicks: i * 160_000L + 60_000L,
+                    EventKind: M9DiagEventKind.Delivered,
+                    FrameIndex: i,
+                    RawPts: i * 40,
+                    NormalizedStartTicks: i * 400_000L,
+                    AudioMediaTicks: i * 400_000L + (long)(delivered * 10_000),
+                    TickGapMs: gap,
+                    DueToSubmitMs: due,
+                    SubmitToDeliveredMs: s2d,
+                    DeliveredSkewMs: delivered,
+                    AudioQueryMs: query,
+                    LateSkippedDelta: isPeak ? 2 : 0,
+                    PresentationPath: M9DiagPath.GpuShared),
+                atMs: i * 16L,
+                lateSkippedTotal: i >= 120 ? 2 : 0,
+                isValidSyncSample: true);
+        }
+
+        // 注入一条非 Running 有效集的超大偏差（例如单调钟交接），不得污染 maxSkewSnapshot 与 submitToDelivered 有效统计
+        ring.Record(
+            new M9DiagEvent(
+                MonotonicTicks: 90_000_000L,
+                EventKind: M9DiagEventKind.Delivered,
+                FrameIndex: 400,
+                RawPts: 16000,
+                NormalizedStartTicks: 160_000_000L,
+                AudioMediaTicks: 162_000_000L,
+                TickGapMs: 16.0,
+                DueToSubmitMs: 1.0,
+                SubmitToDeliveredMs: 199.0,
+                DeliveredSkewMs: 200.0,
+                AudioQueryMs: 1.0,
+                LateSkippedDelta: 0,
+                PresentationPath: M9DiagPath.GpuShared),
+            atMs: 6500L,
+            lateSkippedTotal: 2,
+            isValidSyncSample: false);
+
+        M9DiagnosticsSummary summary = ring.Summarize(maxTailEvents: 32);
+        Assert.That(summary.RingCapacity, Is.EqualTo(256));
+        Assert.That(summary.TotalEvents, Is.EqualTo(801));
+        Assert.That(summary.TailEvents.Length, Is.EqualTo(32));
+        Assert.That(summary.TailEvents[^1].FrameIndex, Is.EqualTo(400));
+
+        Assert.That(summary.MaxSkew, Is.Not.Null);
+        Assert.That(summary.MaxSkew!.Value.FrameIndex, Is.EqualTo(120));
+        Assert.That(summary.MaxSkew.Value.DeliveredSkewMs, Is.EqualTo(43.0).Within(1e-6));
+        Assert.That(summary.MaxSkew.Value.DueToSubmitMs, Is.EqualTo(12.0).Within(1e-6));
+        Assert.That(summary.MaxSkew.Value.SubmitToDeliveredMs, Is.EqualTo(31.0).Within(1e-6));
+        Assert.That(summary.MaxSkew.Value.TickGapMs, Is.EqualTo(33.0).Within(1e-6));
+        Assert.That(summary.MaxSkew.Value.AudioQueryMs, Is.EqualTo(4.0).Within(1e-6));
+        Assert.That(summary.MaxSkew.Value.LateSkippedTotal, Is.EqualTo(2));
+
+        Assert.That(summary.DueToSubmit.Count, Is.EqualTo(400));
+        Assert.That(summary.DueToSubmit.MedianMs, Is.EqualTo(2.0).Within(1.0));
+        Assert.That(summary.DueToSubmit.MaxMs, Is.EqualTo(12.0).Within(1e-6));
+        Assert.That(summary.SubmitToDelivered.Count, Is.EqualTo(400));
+        Assert.That(summary.SubmitToDelivered.MedianMs, Is.EqualTo(6.0).Within(1.0));
+        Assert.That(summary.SubmitToDelivered.MaxMs, Is.EqualTo(31.0).Within(1e-6));
+        Assert.That(summary.TickGap.Count, Is.EqualTo(400));
+        Assert.That(summary.TickGap.MedianMs, Is.EqualTo(16.0).Within(1.0));
+        Assert.That(summary.AudioQuery.Count, Is.EqualTo(400));
+        Assert.That(summary.AudioQuery.MaxMs, Is.EqualTo(4.0).Within(1e-6));
+    }
+
+    /// <summary>
+    ///     <para>验证启动暂存触顶提交、双向空轨提前 EOF 提交原因与后验原点验证，且绝不重写已提交原点。</para>
+    ///     <para>Verifies staging-cap commit, bidirectional empty-track early EOF commit reasons and post-startup verification without rewriting OriginTicks.</para>
+    /// </summary>
+    [Test]
+    public void StartupBuffer_StagingCapCommit_RecordsReasonAndVerifiesLateOriginWithoutRewrite()
+    {
+        var fmt = new AudioFormat(48000, 2, AudioSampleFormat.Float32);
+        byte[] pcm = new byte[fmt.BytesPerFrame * 48];
+        var openInfo = new MediaAvOpenInfo(
+            new MediaTrackSnapshot("test.mkv", "matroska", 0, [], -1, []), 1, ContainerStartTicks: 1_000_000, VideoStartTicks: 1_000_000, AudioStartTicks: 1_000_000);
+
+        using var bridge1 = new AvVideoFrameSource(2);
+        var verified = new AvStartupBuffer(videoCapacity: 2, audioLimit: 2);
+        verified.SetOpenInfo(openInfo);
+        verified.StageAudio(new AudioBlock(1, TimeSpan.FromTicks(1_000_000), fmt, pcm), isEstimated: false);
+        verified.StageAudio(new AudioBlock(1, TimeSpan.FromTicks(1_100_000), fmt, pcm), isEstimated: false);
+        Assert.That(verified.CanCommit(), Is.True);
+        long origin1 = verified.Commit(bridge1, isStopping: false);
+        Assert.That(origin1, Is.EqualTo(1_000_000));
+        Assert.That(verified.CommitReason, Is.EqualTo(OriginCommitReason.AudioStagingCap));
+        Assert.That(verified.StagedAudioBlocksAtCommit, Is.EqualTo(2));
+        Assert.That(verified.StagedVideoFramesAtCommit, Is.EqualTo(0));
+        Assert.That(verified.VideoPtsObservedAtCommit, Is.False);
+        Assert.That(verified.AudioPtsObservedAtCommit, Is.True);
+        Assert.That(verified.OriginVerifiedAfterStartup, Is.False);
+
+        // 后到视频真实首帧 >= 原点：标记后验验证通过，且原点保持不变
+        verified.RecordLateEarlierPts(1_200_000, "video");
+        Assert.That(verified.OriginVerifiedAfterStartup, Is.True);
+        Assert.That(verified.OriginTicks, Is.EqualTo(1_000_000));
+        Assert.That(verified.EarlierPtsAfterStartCount, Is.EqualTo(0));
+        verified.DisposeAll();
+
+        // 后到视频早于原点：后验验证保持 false 且原点仍不重写
+        using var bridge2 = new AvVideoFrameSource(2);
+        var broken = new AvStartupBuffer(videoCapacity: 2, audioLimit: 2);
+        broken.SetOpenInfo(openInfo);
+        broken.StageAudio(new AudioBlock(1, TimeSpan.FromTicks(1_000_000), fmt, pcm), isEstimated: false);
+        broken.StageAudio(new AudioBlock(1, TimeSpan.FromTicks(1_100_000), fmt, pcm), isEstimated: false);
+        broken.Commit(bridge2, isStopping: false);
+        broken.RecordLateEarlierPts(500_000, "video");
+        Assert.That(broken.OriginVerifiedAfterStartup, Is.False);
+        Assert.That(broken.EarlierPtsAfterStartCount, Is.EqualTo(1));
+        Assert.That(broken.OriginTicks, Is.EqualTo(1_000_000));
+        broken.DisposeAll();
+
+        // 视频空轨先 EOF、随后音频首块到达：先断言 CanCommit()，再确认报告 VideoEofBeforeAudio
+        using var bridge3 = new AvVideoFrameSource(2);
+        var videoEof = new AvStartupBuffer(videoCapacity: 2, audioLimit: 2);
+        videoEof.SetOpenInfo(openInfo);
+        videoEof.MarkVideoEofBeforeStart();
+        videoEof.StageAudio(new AudioBlock(1, TimeSpan.FromTicks(1_000_000), fmt, pcm), isEstimated: false);
+        Assert.That(videoEof.CanCommit(), Is.True);
+        videoEof.Commit(bridge3, isStopping: false);
+        Assert.That(videoEof.CommitReason, Is.EqualTo(OriginCommitReason.VideoEofBeforeAudio));
+        videoEof.DisposeAll();
+
+        // 音频空轨先 EOF 且暂存真实视频首帧：先断言 CanCommit()，再确认报告 AudioEofBeforeVideo
+        using var reader = new FFmpeg.MediaVideoReader();
+        Assert.That(reader.Open(M8MediaSamples.S02Video(), CancellationToken.None).Succeeded, Is.True);
+        var read = reader.ReadNext(CancellationToken.None);
+        Assert.That(read.Status, Is.EqualTo(FFmpeg.MediaReadStatus.Frame));
+        using var bridge4 = new AvVideoFrameSource(2);
+        var audioEof = new AvStartupBuffer(videoCapacity: 2, audioLimit: 2);
+        audioEof.SetOpenInfo(openInfo);
+        audioEof.MarkAudioEofPending(beforeStart: true);
+        audioEof.StageVideo(read.Frame!, 1_000_000);
+        Assert.That(audioEof.CanCommit(), Is.True);
+        audioEof.Commit(bridge4, isStopping: false);
+        Assert.That(audioEof.CommitReason, Is.EqualTo(OriginCommitReason.AudioEofBeforeVideo));
+        audioEof.DisposeAll();
     }
 
     /// <summary>

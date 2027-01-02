@@ -126,30 +126,30 @@ internal sealed class M9SyncStatistics
     }
 
     /// <summary>
-    ///     <para>按时钟状态分类记录一帧软件调度偏差（音频媒体时间减视频目标媒体时间，正值表示视频迟到）及对应媒体时间（毫秒）。</para>
-    ///     <para>Records one frame's software scheduling skew (audio media time minus video target media time; positive means video late) and media time in milliseconds categorized by clock state.</para>
+    ///     <para>按时钟状态分类记录一帧软件调度偏差（音频媒体时间减视频目标媒体时间，正值表示视频迟到）及对应媒体时间（毫秒）；仅当样本计入有效 Running 同步集时返回真。</para>
+    ///     <para>Records one frame's software scheduling skew and media time in milliseconds, returning true only when accepted into the active Running sync sample set.</para>
     /// </summary>
-    internal void Record(double skewMs, double mediaTimeMs, AudioClockState clockState, bool clockValid, bool isPaused)
+    internal bool Record(double skewMs, double mediaTimeMs, AudioClockState clockState, bool clockValid, bool isPaused)
     {
         if (isPaused || clockState == AudioClockState.Paused)
         {
             _paused++;
-            return;
+            return false;
         }
         if (clockState == AudioClockState.Monotonic)
         {
             _monotonicHandoff++;
-            return;
+            return false;
         }
         if (clockState == AudioClockState.Waiting)
         {
             _prebufferOrWaiting++;
-            return;
+            return false;
         }
         if (!clockValid || clockState != AudioClockState.Running || !double.IsFinite(skewMs))
         {
             _invalidClock++;
-            return;
+            return false;
         }
 
         _validSamples++;
@@ -202,6 +202,7 @@ internal sealed class M9SyncStatistics
         if (rounded < -HalfRangeMs) slot.Underflow++;
         else if (rounded > HalfRangeMs) slot.Overflow++;
         else slot.Buckets[rounded + HalfRangeMs]++;
+        return true;
     }
 
     /// <summary>
@@ -375,6 +376,12 @@ internal sealed class M9PlaybackRun
     ///     <para>Bounded software scheduling skew tracker for this run.</para>
     /// </summary>
     internal M9SyncStatistics Sync { get; } = new();
+
+    /// <summary>
+    ///     <para>本次运行的 256 槽位环形诊断缓冲与分段耗时统计器。</para>
+    ///     <para>Fixed 256-slot diagnostic ring buffer and breakdown timing tracker for this run.</para>
+    /// </summary>
+    internal M9DiagnosticRing Diagnostics { get; } = new();
 
     /// <summary>
     ///     <para>最近一次由工厂创建的 WASAPI 输出实例（无音轨时为空）。</para>

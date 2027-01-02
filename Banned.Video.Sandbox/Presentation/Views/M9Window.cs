@@ -49,6 +49,14 @@ internal sealed class M9Window : Window, IVideoFrameTick
     private VideoFrameStamp? _pending;
     private bool _pendingHasTargetMediaTicks;
     private long _pendingTargetMediaTicks;
+    private long? _pendingRawPts;
+    private long? _lastSubmittedRawPts;
+    private long _pendingSubmitTimestamp;
+    private double _pendingDueToSubmitMs = double.NaN;
+    private double _pendingTickGapMs = double.NaN;
+    private double _pendingAudioQueryMs = double.NaN;
+    private long _lastTickTimestamp;
+    private long _lastLateSkippedTotal;
     private VideoPresentationPath _submittedPath;
     private VideoPresentationPath _lastPath;
     private long _nativeBaseline;
@@ -187,6 +195,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
     private void OnBeforeSubmitFrame(DecodedVideoFrame frame)
     {
         _engine.SetSampleAspectRatio(frame.SarNumerator, frame.SarDenominator, frame.Color.ChromaLocation);
+        _lastSubmittedRawPts = frame.RawPts != long.MinValue ? frame.RawPts : null;
         if (_firstVideo is null)
         {
             int bitDepth = frame.PixelFormat is MediaPixelFormat.Yuv420P10Le or MediaPixelFormat.P010 ? 10 : 8;
@@ -274,6 +283,8 @@ internal sealed class M9Window : Window, IVideoFrameTick
                 if (_effectivePlaybackStarted) _playingWatch.Start();
                 _progressWatch.Start();
                 if (_pending.HasValue) _pendingWatch.Start();
+                // 最小化恢复时重置节拍基准，避免把暂停时长计入 tickGapMs。
+                _lastTickTimestamp = 0;
                 if (!CheckScreen()) return;
                 _session?.SetPaused(false);
             }
@@ -364,15 +375,27 @@ internal sealed class M9Window : Window, IVideoFrameTick
         CheckHealthAndLimits();
         if (_stopping) return false;
 
-        PlaybackTickResult tick = _session.Tick();
+        long tickNow = Stopwatch.GetTimestamp();
+        double tickGapMs = _lastTickTimestamp != 0
+            ? (tickNow - _lastTickTimestamp) * 1000.0 / Stopwatch.Frequency
+            : double.NaN;
+        _lastTickTimestamp = tickNow;
+
+        PlaybackTickResult tick = _session.Tick(out double tickAudioQueryMs);
+        _run.Diagnostics.RecordTick(tickGapMs, tickAudioQueryMs);
         switch (tick.Kind)
         {
             case PlaybackTickKind.FrameSubmitted:
                 stamp = new VideoFrameStamp(_session.SessionId, tick.FrameIndex);
                 _pending = stamp;
                 _pendingHasTargetMediaTicks = _session.TryGetSubmittedTargetMediaTicks(tick.FrameIndex, out _pendingTargetMediaTicks);
+                _pendingRawPts = _lastSubmittedRawPts;
+                _pendingSubmitTimestamp = Stopwatch.GetTimestamp();
+                _pendingTickGapMs = tickGapMs;
+                _pendingAudioQueryMs = tickAudioQueryMs;
                 _pendingWatch.Restart();
                 _submittedPath = VideoPresentationPath.None;
+                RecordSubmittedDiagnostic(tick.FrameIndex, tickGapMs, tickAudioQueryMs);
                 return true;
             case PlaybackTickKind.Ended:
                 if (CheckScreen()) Stop(M9TerminalKind.NaturalEnd, null, null);
@@ -388,18 +411,116 @@ internal sealed class M9Window : Window, IVideoFrameTick
     }
 
     /// <summary>
-    ///     <para>仅在呈现确认成功后计算并记录软件调度偏差（音频媒体时间减视频目标媒体时间，正值表示视频迟到）。</para>
-    ///     <para>Computes and records software scheduling skew only after presentation confirmation (audio media time minus video target media time; positive means video late).</para>
+    ///     <para>记录帧提交瞬间的无副作用调度诊断（使用只读窥视媒体时间与实际采样耗时，绝不推进时钟）。</para>
+    ///     <para>Records side-effect-free frame-submit diagnostics using peeked media time and real device query latency without advancing the clock.</para>
     /// </summary>
-    private void RecordSchedulingSkew(long targetMediaTicks, bool hasTargetMediaTicks)
+    private void RecordSubmittedDiagnostic(long frameIndex, double tickGapMs, double audioQueryMs)
     {
-        if (_session?.AudioCoordinator is not { } coord || !hasTargetMediaTicks) return;
-        _firstFrameRelativeTicks ??= targetMediaTicks;
-        bool valid = coord.TryGetMediaTicks(out long audioMediaTicks);
-        double skewMs = valid ? (audioMediaTicks - targetMediaTicks) / (double)TimeSpan.TicksPerMillisecond : double.NaN;
-        double mediaTimeMs = targetMediaTicks / (double)TimeSpan.TicksPerMillisecond;
-        _run.Sync.Record(skewMs, mediaTimeMs, coord.ClockState, valid, _suspended);
+        long? audioTicks = null;
+        double dueToSubmitMs = double.NaN;
+        if (_session?.AudioCoordinator is { } coord && _pendingHasTargetMediaTicks &&
+            coord.TryPeekMediaTicks(out long mediaTicks, out AudioClockState state) &&
+            state == AudioClockState.Running)
+        {
+            audioTicks = mediaTicks;
+            dueToSubmitMs = (mediaTicks - _pendingTargetMediaTicks) / (double)TimeSpan.TicksPerMillisecond;
+        }
+        _pendingDueToSubmitMs = dueToSubmitMs;
+        long lateTotal = _session?.Statistics.LateSkippedFrames ?? _lastLateSkippedTotal;
+        long lateDelta = lateTotal - _lastLateSkippedTotal;
+        _lastLateSkippedTotal = lateTotal;
+        _run.Diagnostics.Record(
+            new M9DiagEvent(
+                _pendingSubmitTimestamp,
+                M9DiagEventKind.Submitted,
+                frameIndex,
+                _pendingRawPts,
+                _pendingHasTargetMediaTicks ? _pendingTargetMediaTicks : null,
+                audioTicks,
+                tickGapMs,
+                dueToSubmitMs,
+                double.NaN,
+                double.NaN,
+                audioQueryMs,
+                lateDelta,
+                M9DiagPath.None),
+            _runWatch.ElapsedMilliseconds,
+            lateTotal);
     }
+
+    /// <summary>
+    ///     <para>仅在呈现确认成功后使用无副作用时钟快照记录软件调度偏差与分段诊断，并与 sync 有效样本判定保持严格一致。</para>
+    ///     <para>Computes and records software scheduling skew and diagnostics after confirmation using side-effect-free clock peek, matching the exact sync valid-sample filter.</para>
+    /// </summary>
+    private void RecordSchedulingSkew(long frameIndex, long targetMediaTicks, bool hasTargetMediaTicks, VideoPresentationPath path)
+    {
+        long nowTs = Stopwatch.GetTimestamp();
+        double submitToDeliveredMs = _pendingSubmitTimestamp != 0
+            ? (nowTs - _pendingSubmitTimestamp) * 1000.0 / Stopwatch.Frequency
+            : double.NaN;
+        double audioQueryMs = _pendingAudioQueryMs;
+        long? audioTicks = null;
+        double skewMs = double.NaN;
+        bool isValidSyncSample = false;
+
+        if (_session?.AudioCoordinator is { } coord && hasTargetMediaTicks)
+        {
+            _firstFrameRelativeTicks ??= targetMediaTicks;
+            bool valid = coord.TryPeekMediaTicks(out long audioMediaTicks, out AudioClockState clockState);
+            if (valid)
+            {
+                audioTicks = audioMediaTicks;
+                skewMs = (audioMediaTicks - targetMediaTicks) / (double)TimeSpan.TicksPerMillisecond;
+            }
+            double mediaTimeMs = targetMediaTicks / (double)TimeSpan.TicksPerMillisecond;
+            isValidSyncSample = _run.Sync.Record(skewMs, mediaTimeMs, clockState, valid, _suspended);
+        }
+
+        long lateTotal = _session?.Statistics.LateSkippedFrames ?? _lastLateSkippedTotal;
+        long lateDelta = lateTotal - _lastLateSkippedTotal;
+        _lastLateSkippedTotal = lateTotal;
+        _run.Diagnostics.Record(
+            new M9DiagEvent(
+                nowTs,
+                M9DiagEventKind.Delivered,
+                frameIndex,
+                _pendingRawPts,
+                hasTargetMediaTicks ? targetMediaTicks : null,
+                audioTicks,
+                _pendingTickGapMs,
+                _pendingDueToSubmitMs,
+                submitToDeliveredMs,
+                skewMs,
+                audioQueryMs,
+                lateDelta,
+                MapDiagPath(path)),
+            _runWatch.ElapsedMilliseconds,
+            lateTotal,
+            isValidSyncSample);
+    }
+
+    /// <summary>
+    ///     <para>将呈现路径映射为无 UI 依赖的轻量诊断枚举。</para>
+    ///     <para>Maps presentation path to the UI-free lightweight diagnostic enum.</para>
+    /// </summary>
+    private static M9DiagPath MapDiagPath(VideoPresentationPath path) => path switch
+    {
+        VideoPresentationPath.GpuShared => M9DiagPath.GpuShared,
+        VideoPresentationPath.CpuReadback => M9DiagPath.CpuReadback,
+        _ => M9DiagPath.None
+    };
+
+    /// <summary>
+    ///     <para>向环形缓冲追加一条轻量生命周期事件（零堆分配）。</para>
+    ///     <para>Appends a lightweight lifecycle event to the diagnostic ring buffer without heap allocations.</para>
+    /// </summary>
+    private void RecordLifecycleEvent(M9DiagEventKind kind, long frameIndex = -1) =>
+        _run.Diagnostics.Record(
+            new M9DiagEvent(
+                Stopwatch.GetTimestamp(), kind, frameIndex, null, null, null,
+                double.NaN, double.NaN, double.NaN, double.NaN, double.NaN, 0, M9DiagPath.None),
+            _runWatch.ElapsedMilliseconds,
+            _lastLateSkippedTotal);
 
     /// <summary>
     ///     <para>记录实际 GPU 提交路径。</para>
@@ -440,7 +561,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
         _pending = null;
         _pendingHasTargetMediaTicks = false;
         _pendingWatch.Reset();
-        RecordSchedulingSkew(targetMediaTicks, hasTargetMediaTicks);
+        RecordSchedulingSkew(stamp.FrameIndex, targetMediaTicks, hasTargetMediaTicks, path);
         _progressWatch.Restart();
         if (!_firstPresentedAtMs.HasValue) _firstPresentedAtMs = _runWatch.ElapsedMilliseconds;
         MarkEffectivePlaybackStarted();
@@ -462,6 +583,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
             return;
         }
         _gpuRejected++;
+        RecordLifecycleEvent(M9DiagEventKind.Rejected, stamp.FrameIndex);
         _pending = null;
         _pendingHasTargetMediaTicks = false;
         _pendingWatch.Reset();
@@ -475,6 +597,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
     {
         if (_pending == stamp)
         {
+            RecordLifecycleEvent(M9DiagEventKind.Failed, stamp.FrameIndex);
             _pendingHasTargetMediaTicks = false;
             _pendingWatch.Reset();
             Stop(M9TerminalKind.Faulted, "Present", reason);
@@ -500,6 +623,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
     {
         if (_stopping) return;
         _stopping = true;
+        RecordLifecycleEvent(M9DiagEventKind.StopRequested);
         _terminal = terminal;
         _failureStage = stage;
         _failure = failure;
@@ -527,11 +651,13 @@ internal sealed class M9Window : Window, IVideoFrameTick
                     _failureStage ??= "AudioFadeOut";
                     _failure = CombineFailure(_failure, $"Graceful audio fade-out failed ({outcome}).");
                 }
+                RecordLifecycleEvent(M9DiagEventKind.GracefulStopDone);
             },
             disposeSessionAsync: async () =>
             {
                 if (_session is null) return;
                 _session.Cancel();
+                bool sessionDisposed = false;
                 const int maxCloseAttempts = 3;
                 for (int attempt = 1; attempt <= maxCloseAttempts; attempt++)
                 {
@@ -540,6 +666,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
                     {
                         await disposeTask.WaitAsync(limit);
                         workersExited = true;
+                        sessionDisposed = true;
                         break;
                     }
                     catch (TimeoutException error)
@@ -562,6 +689,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
                         break;
                     }
                 }
+                RecordLifecycleEvent(sessionDisposed ? M9DiagEventKind.SessionDisposed : M9DiagEventKind.SessionDisposeFailed);
             },
             drainAndDetachPresentationAsync: async () =>
             {
@@ -572,6 +700,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
                     if (_engine.IsSharedTargetAttached || _engine.IsReadbackTargetAttached)
                         throw new InvalidOperationException("Composition target still attached.");
                     CaptureValidation();
+                    RecordLifecycleEvent(M9DiagEventKind.VisualDetached);
                     return true;
                 }
                 catch (Exception error)
@@ -582,7 +711,11 @@ internal sealed class M9Window : Window, IVideoFrameTick
                     return false;
                 }
             },
-            clearFrameTick: () => _view.FrameTick = null,
+            clearFrameTick: () =>
+            {
+                _view.FrameTick = null;
+                RecordLifecycleEvent(M9DiagEventKind.FrameTickCleared);
+            },
             disposeEngineAsync: async () =>
             {
                 try
@@ -735,6 +868,12 @@ internal sealed class M9Window : Window, IVideoFrameTick
             OriginEstimated = _session?.IsOriginEstimated ?? false,
             OriginDiagnostic = _session?.OriginDiagnostic,
             EarlierPtsAfterStartCount = _session?.EarlierPtsAfterStartCount ?? 0,
+            OriginCommitReason = _session?.OriginCommitReason ?? OriginCommitReason.None,
+            StagedVideoFramesAtCommit = _session?.StagedVideoFramesAtCommit ?? 0,
+            StagedAudioBlocksAtCommit = _session?.StagedAudioBlocksAtCommit ?? 0,
+            VideoPtsObservedAtCommit = _session?.VideoPtsObservedAtCommit ?? false,
+            AudioPtsObservedAtCommit = _session?.AudioPtsObservedAtCommit ?? false,
+            OriginVerifiedAfterStartup = _session?.OriginVerifiedAfterStartup ?? false,
             FirstFrameRelativeTicks = _firstFrameRelativeTicks,
             FirstPresentedAtMs = _firstPresentedAtMs,
             EffectivePlayingMs = _playingWatch.ElapsedMilliseconds,
@@ -756,6 +895,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
             ConfirmedContentFrames = coord?.ConfirmedFrames ?? 0,
             ClockState = coord?.ClockState.ToString() ?? (_session?.HasAudio == true ? "NotStarted" : "MonotonicVideoOnly"),
             Sync = _run.Sync.Summarize(),
+            Diagnostics = _run.Diagnostics.Summarize(),
             PeakVideoQueueDepth = stats.PeakQueueDepth,
             FinalVideoQueueDepth = stats.QueueDepth,
             FinalVideoBridgeDepth = _session?.VideoBridgeQueuedCount ?? 0,
