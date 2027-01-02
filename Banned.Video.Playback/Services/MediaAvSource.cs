@@ -32,6 +32,30 @@ internal sealed class MediaAvSource : IDisposable
     internal MediaErrorKind AudioFailure => _reader.AudioFailure;
 
     /// <summary>
+    ///     <para>首个实际解码音频帧的源格式信息；尚未解码出帧时为空。</para>
+    ///     <para>Source format metadata of the first actually decoded audio frame, or null before any frame is decoded.</para>
+    /// </summary>
+    internal AudioSourceInfo? AudioDecodedSourceInfo => _reader.AudioDecodedSourceInfo;
+
+    /// <summary>
+    ///     <para>音频解码过程中观察到的动态源格式变化次数。</para>
+    ///     <para>Count of dynamic source audio format changes observed during decoding.</para>
+    /// </summary>
+    internal long AudioFormatChangeCount => _reader.AudioFormatChangeCount;
+
+    /// <summary>
+    ///     <para>解复用生产端当前是否阻塞在满包队列等待空间分支。</para>
+    ///     <para>Whether the demux producer is currently waiting for space in a full packet queue.</para>
+    /// </summary>
+    internal bool IsProducerWaitingForSpace => _reader.IsProducerWaitingForSpace;
+
+    /// <summary>
+    ///     <para>向底层双轨读取器透传主动暂停状态，避免暂停期间触发包队列停滞。</para>
+    ///     <para>Propagates explicit pause state to the underlying dual-track reader to prevent false packet-queue stalls while paused.</para>
+    /// </summary>
+    internal void SetPaused(bool paused) => _reader.SetPaused(paused);
+
+    /// <summary>
     ///     <para>并发交付两轨，正常返回的回调取得所有权，阻塞操作须响应取消。</para>
     ///     <para>Delivers both tracks concurrently, transferring ownership on callback success and requiring cancellable waits.</para>
     /// </summary>

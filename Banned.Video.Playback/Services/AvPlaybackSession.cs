@@ -37,6 +37,8 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     private readonly Task _demuxTask;
 
     private MediaTrackSnapshot? _tracks;
+    private MediaAvOpenInfo? _openInfo;
+    private long? _firstAudioBlockTicks;
     private IAudioOutput? _audioOutput;
     private AudioFormat? _negotiatedFormat;
     private AudioPlaybackCoordinator<DecodedVideoFrame>? _coordinator;
@@ -121,6 +123,54 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     internal bool HasAudio { get { lock (_gate) return _hasAudio; } }
 
     /// <summary>
+    ///     <para>实际选中的音频流索引；无音轨或尚未打开时为 -1。</para>
+    ///     <para>Actually selected audio stream index, or -1 when absent or not yet opened.</para>
+    /// </summary>
+    internal int SelectedAudioIndex { get { lock (_gate) return _openInfo?.SelectedAudioIndex ?? -1; } }
+
+    /// <summary>
+    ///     <para>选流阶段被拒绝的音频候选流列表。</para>
+    ///     <para>Audio candidate streams rejected during track selection.</para>
+    /// </summary>
+    internal IReadOnlyList<MediaTrackRejection> RejectedAudioCandidates
+    {
+        get { lock (_gate) return _openInfo?.RejectedAudioCandidates ?? []; }
+    }
+
+    /// <summary>
+    ///     <para>首个实际解码音频帧的源音频格式元数据；尚未解码出帧时为空。</para>
+    ///     <para>Source audio format metadata observed on the first decoded audio frame, or null before decoding any frame.</para>
+    /// </summary>
+    internal AudioSourceInfo? AudioSource => _source.AudioDecodedSourceInfo;
+
+    /// <summary>
+    ///     <para>音频解码过程中观察到的动态源格式变化次数。</para>
+    ///     <para>Count of dynamic source audio format changes observed during decoding.</para>
+    /// </summary>
+    internal long AudioFormatChangeCount => _source.AudioFormatChangeCount;
+
+    /// <summary>
+    ///     <para>首块解码音频的绝对起始媒体时间（百纳秒刻度）。</para>
+    ///     <para>Absolute start media time of the first decoded audio block in 100 ns ticks.</para>
+    /// </summary>
+    internal long? FirstAudioBlockTicks { get { lock (_gate) return _firstAudioBlockTicks; } }
+
+    /// <summary>
+    ///     <para>首块解码音频相对共同原点的起始时间（百纳秒刻度）。</para>
+    ///     <para>Start time of the first decoded audio block relative to the shared origin in 100 ns ticks.</para>
+    /// </summary>
+    internal long? FirstAudioRelativeTicks
+    {
+        get
+        {
+            lock (_gate)
+                return _started && _hasAudio && _firstAudioBlockTicks.HasValue
+                    ? _firstAudioBlockTicks.Value - _startup.OriginTicks
+                    : null;
+        }
+    }
+
+    /// <summary>
     ///     <para>音频输出协商后的实际格式；无音轨时为空。</para>
     ///     <para>Actual audio format negotiated with the output, or null when video-only.</para>
     /// </summary>
@@ -173,6 +223,12 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     ///     <para>Cumulative number of staged video frames transferred to the bridge on startup commit.</para>
     /// </summary>
     internal int CommittedStagedVideoFrames { get { lock (_gate) return _startup.CommittedVideoFrames; } }
+
+    /// <summary>
+    ///     <para>解复用生产端当前是否阻塞在满包队列等待空间分支。</para>
+    ///     <para>Whether the demux producer is currently blocked waiting for space in a full packet queue.</para>
+    /// </summary>
+    internal bool IsProducerWaitingForSpace => _source.IsProducerWaitingForSpace;
 
     /// <summary>
     ///     <para>当前滞留在视频桥接通道内的帧数。</para>
@@ -302,8 +358,20 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         sessionId == _sessionId && TryGetActiveCore() is { } core && core.NotifyRejected(core.SessionId, frameIndex, reason);
 
     /// <summary>
-    ///     <para>设置暂停意图，纯视频模式切换挂起状态，双轨模式转发协调器。</para>
-    ///     <para>Sets pause intent, suspending pure-video scheduling or forwarding to the audio coordinator.</para>
+    ///     <para>获取指定最近已提交帧经调度器归一化后的目标媒体时间（百纳秒刻度）。</para>
+    ///     <para>Gets the scheduler-normalized target media time in 100 ns ticks for the specified recently submitted frame.</para>
+    /// </summary>
+    internal bool TryGetSubmittedTargetMediaTicks(long frameIndex, out long targetMediaTicks)
+    {
+        if (TryGetActiveCore() is { } core)
+            return core.TryGetSubmittedTargetMediaTicks(frameIndex, out targetMediaTicks);
+        targetMediaTicks = 0;
+        return false;
+    }
+
+    /// <summary>
+    ///     <para>设置暂停意图，同步冻结解复用包队列停滞计时并转发调度核心或协调器。</para>
+    ///     <para>Sets pause intent, freezing packet-queue stall timers and forwarding to the scheduler or coordinator.</para>
     /// </summary>
     internal void SetPaused(bool paused)
     {
@@ -315,6 +383,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
             _paused = paused;
             (coordinator, videoCore) = (_coordinator, _videoCore);
         }
+        _source.SetPaused(paused);
         if (coordinator is not null) coordinator.SetPaused(paused);
         else if (videoCore is not null)
         {
@@ -457,6 +526,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         {
             if (_stopping) throw new OperationCanceledException(token);
             _tracks = info.Tracks;
+            _openInfo = info;
             _startup.SetOpenInfo(info);
             _videoSource.SetTrackSnapshot(info.Tracks);
             if (info.SelectedAudioIndex < 0)
@@ -515,6 +585,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
         lock (_gate)
         {
             if (_stopping) throw new OperationCanceledException(token);
+            _firstAudioBlockTicks ??= block.StartMediaTime.Ticks;
             if (!_started)
             {
                 _startup.StageAudio(block, isEstimated);

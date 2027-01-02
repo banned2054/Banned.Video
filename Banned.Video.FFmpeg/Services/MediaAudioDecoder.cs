@@ -13,9 +13,17 @@ namespace Banned.Video.FFmpeg.Services;
 /// </summary>
 internal sealed class MediaAudioDecoder : IDisposable
 {
+    private sealed class DecodedFormatState(AudioSourceInfo first, AudioSourceInfo latest, long changeCount)
+    {
+        public readonly AudioSourceInfo First = first;
+        public readonly AudioSourceInfo Latest = latest;
+        public readonly long ChangeCount = changeCount;
+    }
+
     private static readonly int Again = ffmpeg.AVERROR(ffmpeg.EAGAIN);
     private readonly MediaDemuxer _owner;
     private readonly AudioSegmentWriter _writer;
+    private volatile DecodedFormatState? _decodedFormat;
     private nint _context, _frame;
     private bool _draining, _finished;
 
@@ -78,6 +86,18 @@ internal sealed class MediaAudioDecoder : IDisposable
     ///     <para>Selected audio stream index.</para>
     /// </summary>
     internal int StreamIndex { get; }
+
+    /// <summary>
+    ///     <para>首个实际解码音频帧记录的源音频格式；尚未解码出帧时为空。</para>
+    ///     <para>Source audio format observed on the first actually decoded audio frame, or null before any frame is decoded.</para>
+    /// </summary>
+    internal AudioSourceInfo? FirstDecodedSourceInfo => _decodedFormat?.First;
+
+    /// <summary>
+    ///     <para>解码过程中观察到的音频源格式动态变化次数。</para>
+    ///     <para>Count of dynamic source audio format changes observed during decoding.</para>
+    /// </summary>
+    internal long FormatChangeCount => _decodedFormat?.ChangeCount ?? 0;
 
     /// <summary>
     ///     <para>因损坏标志或送包失败而跳过的包数。</para>
@@ -210,6 +230,7 @@ internal sealed class MediaAudioDecoder : IDisposable
             _ => throw new NotSupportedException($"Unsupported decoded audio format {sample}.")
         };
         var format = new PcmFormat(rate, layout, encoding, planar);
+        RecordDecodedFormat(rate, layout, sample, encoding, planar);
         int bytes = checked(count * format.Stride);
         if (count < 0 || rate <= 0 || Marshal.ReadInt32(_frame, OffsetOf<AVFrame>(nameof(AVFrame.linesize))) < bytes)
             throw new InvalidDataException("Invalid audio frame extent.");
@@ -245,6 +266,36 @@ internal sealed class MediaAudioDecoder : IDisposable
             (6, 0x3f) => PcmLayout.Surround51Back,
             _ => throw new NotSupportedException($"Unsupported channel mask {mask:X}.")
         };
+    }
+
+    /// <summary>
+    ///     <para>记录首个实际解码音频帧的源格式并统计后续动态格式变更次数。</para>
+    ///     <para>Records the actual source format on the first decoded audio frame and counts subsequent dynamic format changes.</para>
+    /// </summary>
+    private void RecordDecodedFormat(int rate, PcmLayout layout, AVSampleFormat sample, PcmEncoding encoding, bool planar)
+    {
+        int channels = layout switch
+        {
+            PcmLayout.Mono => 1,
+            PcmLayout.Stereo => 2,
+            PcmLayout.Surround51Side or PcmLayout.Surround51Back => 6,
+            _ => 0
+        };
+        var current = new AudioSourceInfo(
+            rate > 0 ? rate : null,
+            channels > 0 ? channels : null,
+            layout.ToString(),
+            sample.ToString(),
+            encoding.ToString(),
+            planar);
+        DecodedFormatState? existing = _decodedFormat;
+        if (existing is null)
+        {
+            _decodedFormat = new DecodedFormatState(current, current, 0);
+            return;
+        }
+        if (existing.Latest != current)
+            _decodedFormat = new DecodedFormatState(existing.First, current, existing.ChangeCount + 1);
     }
 
     /// <summary>

@@ -1,4 +1,5 @@
 using Banned.Video.FFmpeg;
+using Banned.Video.FFmpeg.Services;
 using Banned.Video.FFmpeg.Utils;
 using Banned.Video.Playback;
 using Banned.Video.Playback.Services;
@@ -405,6 +406,90 @@ internal sealed class AvPlaybackSessionFaultTests
 
         await session.DisposeAsync();
         Assert.That(output.CloseAttempts, Is.EqualTo(2));
+        Assert.That(MediaNativeObjectTracker.LiveCount, Is.EqualTo(baseline));
+    }
+
+    /// <summary>
+    ///     <para>满包队列背压等待期间主动暂停超过停滞阈值（100 ms 超时、暂停 300 ms）后再恢复，不误报解复用停滞并正常完成。</para>
+    ///     <para>Pausing longer than the stall timeout (100 ms timeout, 300 ms pause) while the packet queue is full under backpressure does not false-fault and completes normally on resume.</para>
+    /// </summary>
+    [Test]
+    public async Task PausedWhilePacketQueueFull_BeyondStallTimeout_DoesNotFaultAndCompletesNormally()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        var clock = new ManualPlaybackClock();
+        var output = new TestAudioOutput(clock) { ZeroWritesRemaining = int.MaxValue };
+        var limits = new PacketLimits(Packets: 1, Bytes: 256 * 1024, Milliseconds: 2000, TimeoutMs: 150);
+        await using var session = AvPlaybackSession.Create(
+            M8MediaSamples.S02AudioVideo(),
+            new RecordingEngine(60),
+            () => output,
+            clock,
+            requestedAudioFormat: Mono8kS16,
+            packetLimits: limits,
+            videoBridgeCapacity: 1);
+        await session.OpeningAsync().WaitAsync(Guard);
+        Until(() => session.AudioCoordinator is not null, "coord", () => "waiting coordinator");
+
+        // 等待生产者确定进入满包队列 Put() 等待空间分支后再暂停超过 2 倍停滞阈值
+        Until(() => session.IsProducerWaitingForSpace, "packet-queue-full", () => "waiting producer blocked in full packet queue");
+        session.SetPaused(true);
+        await Task.Delay(350);
+        Assert.That(session.State, Is.Not.EqualTo(PlaybackState.Faulted));
+
+        Volatile.Write(ref output.ZeroWritesRemaining, 0);
+        session.SetPaused(false);
+        await DriveToEndAsync(session, output, clock, 5000);
+        Assert.That(session.State, Is.EqualTo(PlaybackState.Ended));
+        Assert.That(session.Statistics.Fault, Is.Null);
+        await session.DisposeAsync();
+        Assert.That(MediaNativeObjectTracker.LiveCount, Is.EqualTo(baseline));
+    }
+
+    /// <summary>
+    ///     <para>EOF 排空等待期间通过确定性屏障暂停超过停滞阈值（100 ms 超时、暂停 300 ms）后再恢复，不误报排空停滞并正常完成。</para>
+    ///     <para>Pausing longer than the stall timeout (100 ms timeout, 300 ms pause) during EOF worker drain via a deterministic barrier does not false-fault and completes normally on resume.</para>
+    /// </summary>
+    [Test]
+    public async Task PausedDuringEofDrain_BeyondStallTimeout_DoesNotFaultAndCompletesNormally()
+    {
+        int baseline = MediaNativeObjectTracker.LiveCount;
+        var clock = new ManualPlaybackClock();
+        var output = new TestAudioOutput(clock);
+        using var enteredEof = new ManualResetEventSlim();
+        using var releaseEof = new ManualResetEventSlim();
+        var limits = new PacketLimits(Packets: 256, Bytes: 16 * 1024 * 1024, Milliseconds: 2000, TimeoutMs: 100);
+        await using var session = AvPlaybackSession.Create(
+            M8MediaSamples.S02AudioVideo(),
+            new RecordingEngine(60),
+            () => output,
+            clock,
+            requestedAudioFormat: Mono8kS16,
+            packetLimits: limits,
+            stageHook: (stage, token) =>
+            {
+                if (stage == AvSessionStage.BeforeAudioEof)
+                {
+                    enteredEof.Set();
+                    releaseEof.Wait(token);
+                }
+            });
+        await session.OpeningAsync().WaitAsync(Guard);
+        Until(() => session.AudioCoordinator is not null, "coord", () => "waiting coordinator");
+        Assert.That(enteredEof.Wait(Guard), Is.True, "Audio worker did not reach EOF drain barrier.");
+
+        // 在 EOF 排空等待期间暂停超过 3 倍停滞阈值，验证 IdleMs 冻结且恢复后不误报停滞
+        session.SetPaused(true);
+        await Task.Delay(300);
+        Assert.That(session.State, Is.Not.EqualTo(PlaybackState.Faulted));
+        session.SetPaused(false);
+        releaseEof.Set();
+
+        await DriveToEndAsync(session, output, clock, 5000);
+        Assert.That(session.State, Is.EqualTo(PlaybackState.Ended));
+        Assert.That(session.Statistics.Fault, Is.Null);
+        Assert.That(session.AudioSource, Is.Not.Null);
+        await session.DisposeAsync();
         Assert.That(MediaNativeObjectTracker.LiveCount, Is.EqualTo(baseline));
     }
 

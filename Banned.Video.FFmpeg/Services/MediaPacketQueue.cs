@@ -107,14 +107,52 @@ internal sealed class MediaPacketQueue(PacketLimits limits, CancellationToken to
     private readonly Queue<MediaPacket> _items = new();
     private long _bytes;
     private bool _complete;
+    private volatile bool _paused;
+    private int _waitingPut;
     private long _lastRead;
     private long _progressAt;
 
     /// <summary>
-    ///     <para>排空期间距最近取包或成功交付的毫秒数。</para>
-    ///     <para>Milliseconds since the latest dequeue or successful delivery during drain.</para>
+    ///     <para>生产者当前是否阻塞在满队列等待空间分支。</para>
+    ///     <para>Whether the producer is currently waiting for space in a full packet queue.</para>
     /// </summary>
-    internal long IdleMs => Environment.TickCount64 - Volatile.Read(ref _progressAt);
+    internal bool IsWaitingToPut => Volatile.Read(ref _waitingPut) > 0;
+
+    /// <summary>
+    ///     <para>排空期间距最近取包或成功交付的毫秒数；主动暂停期间冻结为零。</para>
+    ///     <para>Milliseconds since the latest dequeue or successful delivery during drain; frozen at zero while paused.</para>
+    /// </summary>
+    internal long IdleMs
+    {
+        get
+        {
+            if (_paused) return 0;
+            long elapsed = Environment.TickCount64 - Volatile.Read(ref _progressAt);
+            return _paused ? 0 : Math.Max(0, elapsed);
+        }
+    }
+
+    /// <summary>
+    ///     <para>切换主动暂停态：恢复时先刷新进度基线再发布未暂停状态，避免并发监测误报停滞。</para>
+    ///     <para>Toggles explicit pause state, refreshing the progress baseline before publishing resumed state to prevent false stall detection.</para>
+    /// </summary>
+    internal void SetPaused(bool paused)
+    {
+        lock (_items)
+        {
+            if (_paused == paused) return;
+            if (!paused)
+            {
+                Volatile.Write(ref _progressAt, Environment.TickCount64);
+                _paused = false;
+                Monitor.PulseAll(_items);
+            }
+            else
+            {
+                _paused = true;
+            }
+        }
+    }
 
     /// <summary>
     ///     <para>封口时启动计时，消费有进展时续期。</para>
@@ -134,34 +172,56 @@ internal sealed class MediaPacketQueue(PacketLimits limits, CancellationToken to
         {
             long start = Environment.TickCount64;
             long progress = _lastRead;
-            while (true)
+            bool waiting = false;
+            try
             {
-                if (_complete) throw new InvalidOperationException("Packet queue is closed.");
-                token.ThrowIfCancellationRequested();
-                if (progress != _lastRead)
+                while (true)
                 {
-                    progress = _lastRead;
-                    start = Environment.TickCount64;
-                }
-                var span = SpanWith(packet);
-                Int128 duration = span * track.TimeBaseNumerator * 1000;
-                Int128 maximum = (Int128)limits.Milliseconds * track.TimeBaseDenominator;
-                if (_items.Count < limits.Packets && packet.Bytes <= limits.Bytes - _bytes && duration <= maximum)
-                {
-                    _items.Enqueue(packet);
-                    _bytes += packet.Bytes;
-                    Monitor.PulseAll(_items);
-                    return;
-                }
+                    if (_complete) throw new InvalidOperationException("Packet queue is closed.");
+                    token.ThrowIfCancellationRequested();
+                    if (progress != _lastRead)
+                    {
+                        progress = _lastRead;
+                        start = Environment.TickCount64;
+                    }
+                    var span = SpanWith(packet);
+                    Int128 duration = span * track.TimeBaseNumerator * 1000;
+                    Int128 maximum = (Int128)limits.Milliseconds * track.TimeBaseDenominator;
+                    if (_items.Count < limits.Packets && packet.Bytes <= limits.Bytes - _bytes && duration <= maximum)
+                    {
+                        _items.Enqueue(packet);
+                        _bytes += packet.Bytes;
+                        Monitor.PulseAll(_items);
+                        return;
+                    }
 
-                long elapsed = Environment.TickCount64 - start;
-                if (packet.Bytes > limits.Bytes ||
-                    (Int128)packet.Duration * track.TimeBaseNumerator * 1000 > maximum ||
-                    elapsed >= limits.TimeoutMs)
-                    throw new InvalidDataException($"Demux stall stream={track.Index} packets={_items.Count}/{limits.Packets} " +
-                        $"bytes={_bytes}+{packet.Bytes}/{limits.Bytes} spanMs={duration / track.TimeBaseDenominator}/{limits.Milliseconds} " +
-                        $"consumed={progress} idleMs={elapsed}.");
-                Monitor.Wait(_items, (int)Math.Min(20, limits.TimeoutMs - elapsed));
+                    if (!waiting)
+                    {
+                        Interlocked.Increment(ref _waitingPut);
+                        waiting = true;
+                    }
+                    if (_paused)
+                    {
+                        // 主动暂停期间冻结解复用停滞计时，但仍每 20 ms 响应取消与封口。
+                        start = Environment.TickCount64;
+                        progress = _lastRead;
+                        Monitor.Wait(_items, 20);
+                        continue;
+                    }
+
+                    long elapsed = Environment.TickCount64 - start;
+                    if (packet.Bytes > limits.Bytes ||
+                        (Int128)packet.Duration * track.TimeBaseNumerator * 1000 > maximum ||
+                        elapsed >= limits.TimeoutMs)
+                        throw new InvalidDataException($"Demux stall stream={track.Index} packets={_items.Count}/{limits.Packets} " +
+                            $"bytes={_bytes}+{packet.Bytes}/{limits.Bytes} spanMs={duration / track.TimeBaseDenominator}/{limits.Milliseconds} " +
+                            $"consumed={progress} idleMs={elapsed}.");
+                    Monitor.Wait(_items, (int)Math.Min(20, limits.TimeoutMs - elapsed));
+                }
+            }
+            finally
+            {
+                if (waiting) Interlocked.Decrement(ref _waitingPut);
             }
         }
     }

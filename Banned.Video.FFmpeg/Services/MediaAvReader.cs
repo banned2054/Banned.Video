@@ -5,15 +5,28 @@ using System.Runtime.ExceptionServices;
 namespace Banned.Video.FFmpeg.Services;
 
 /// <summary>
-///     <para>双流打开并完成选轨后的轨道与有效起始时间快照。</para>
-///     <para>Snapshot of tracks and valid start times after dual-stream open and track selection.</para>
+///     <para>首个实际解码音频帧的源音频格式信息（未知字段保留为空）。</para>
+///     <para>Source audio format metadata observed on the first decoded audio frame, leaving unknown fields null.</para>
+/// </summary>
+internal readonly record struct AudioSourceInfo(
+    int? SampleRate,
+    int? Channels,
+    string? ChannelLayout,
+    string? SampleFormat,
+    string? NormalizedEncoding,
+    bool? IsPlanar);
+
+/// <summary>
+///     <para>双流打开并完成选轨后的轨道、有效起始时间与音轨拒绝原因快照。</para>
+///     <para>Snapshot of tracks, valid start times and rejected audio candidates after dual-stream open.</para>
 /// </summary>
 internal readonly record struct MediaAvOpenInfo(
     MediaTrackSnapshot Tracks,
     int SelectedAudioIndex,
     long? ContainerStartTicks,
     long? VideoStartTicks,
-    long? AudioStartTicks);
+    long? AudioStartTicks,
+    IReadOnlyList<MediaTrackRejection>? RejectedAudioCandidates = null);
 
 /// <summary>
 ///     <para>一次性双轨生产会话，调用线程独占解复用器，每个解码器由一个独立消费者驱动。</para>
@@ -24,8 +37,12 @@ internal sealed class MediaAvReader : IDisposable
     private readonly PacketLimits _limits;
     private readonly CancellationTokenSource _stop = new();
     private readonly object _gate = new();
-    private bool _disposed, _started;
+    private bool _disposed, _started, _paused;
     private int _producer, _videoWorker, _audioWorker;
+    private MediaPacketQueue? _pictures, _sounds;
+    private volatile MediaAudioDecoder? _activeAudioDecoder;
+    private AudioSourceInfo? _finalAudioSource;
+    private long _finalAudioFormatChangeCount;
     private ExceptionDispatchInfo? _fault;
     private long _audioPackets;
 
@@ -74,6 +91,60 @@ internal sealed class MediaAvReader : IDisposable
     internal MediaError OpenError { get; private set; }
 
     /// <summary>
+    ///     <para>首个实际解码音频帧的源格式信息；尚无解码帧时为空。</para>
+    ///     <para>Source format metadata of the first actually decoded audio frame, or null if none decoded.</para>
+    /// </summary>
+    internal AudioSourceInfo? AudioDecodedSourceInfo
+    {
+        get
+        {
+            MediaAudioDecoder? active = _activeAudioDecoder;
+            if (active is not null) return active.FirstDecodedSourceInfo;
+            lock (_gate) return _finalAudioSource;
+        }
+    }
+
+    /// <summary>
+    ///     <para>音频解码过程中观察到的动态源格式变化次数。</para>
+    ///     <para>Count of dynamic source audio format changes observed during decoding.</para>
+    /// </summary>
+    internal long AudioFormatChangeCount
+    {
+        get
+        {
+            MediaAudioDecoder? active = _activeAudioDecoder;
+            if (active is not null) return active.FormatChangeCount;
+            lock (_gate) return _finalAudioFormatChangeCount;
+        }
+    }
+
+    /// <summary>
+    ///     <para>解复用生产端当前是否阻塞在任意满包队列的等待空间分支。</para>
+    ///     <para>Whether the demux producer is currently blocked waiting for space in either packet queue.</para>
+    /// </summary>
+    internal bool IsProducerWaitingForSpace
+    {
+        get
+        {
+            lock (_gate) return (_pictures?.IsWaitingToPut ?? false) || (_sounds?.IsWaitingToPut ?? false);
+        }
+    }
+
+    /// <summary>
+    ///     <para>在会话锁内串行向双轨包队列透传主动暂停状态，确保初始化与恢复顺序一致。</para>
+    ///     <para>Serializes explicit pause state propagation to both packet queues under the session lock to keep initialization and resume ordered.</para>
+    /// </summary>
+    internal void SetPaused(bool paused)
+    {
+        lock (_gate)
+        {
+            _paused = paused;
+            _pictures?.SetPaused(paused);
+            _sounds?.SetPaused(paused);
+        }
+    }
+
+    /// <summary>
     ///     <para>成功返回的视频回调接管帧，两个回调并行且阻塞时必须响应令牌。仅测试允许跳过不可解码音轨。</para>
     ///     <para>Successful video callbacks take ownership. Concurrent callbacks must honor cancellation when blocking. Only tests may ignore undecodable audio.</para>
     /// </summary>
@@ -117,6 +188,17 @@ internal sealed class MediaAvReader : IDisposable
             using var demux = new MediaDemuxer();
             using var pictures = new MediaPacketQueue(_limits, token);
             using var sounds = new MediaPacketQueue(_limits, token);
+            lock (_gate)
+            {
+                _pictures = pictures;
+                _sounds = sounds;
+                // 在锁内同步应用初始暂停状态，防止解锁后覆盖并发恢复调用。
+                if (_paused)
+                {
+                    pictures.SetPaused(true);
+                    sounds.SetPaused(true);
+                }
+            }
             using var reader = new MediaVideoReader();
             var opened = reader.OpenCore(path, token, demux, pictures.Take);
             token.ThrowIfCancellationRequested();
@@ -136,6 +218,7 @@ internal sealed class MediaAvReader : IDisposable
                 decoder = demux.OpenAudio(target, out selection);
             }
             using var ownedDecoder = decoder;
+            _activeAudioDecoder = decoder;
             AudioFailure = selection.Failure;
             if (decoder != null) AudioDecoderCount++;
             else if (AudioFailure != MediaErrorKind.None && !allowSilentFallback)
@@ -144,7 +227,8 @@ internal sealed class MediaAvReader : IDisposable
             onPrepared?.Invoke(new MediaAvOpenInfo(
                 tracks, decoder != null ? selection.SelectedIndex : -1,
                 demux.TryReadContainerStartTicks(), demux.TryReadStreamStartTicks(tracks.SelectedVideoIndex),
-                decoder != null ? demux.TryReadStreamStartTicks(selection.SelectedIndex) : null), token);
+                decoder != null ? demux.TryReadStreamStartTicks(selection.SelectedIndex) : null,
+                selection.Rejected), token);
             token.ThrowIfCancellationRequested();
 
             Task? videoTask = null, audioTask = null;
@@ -204,7 +288,16 @@ internal sealed class MediaAvReader : IDisposable
                 }
                 // 取消只打断协作等待，两个工作线程均退出后才能释放原生资源。
                 workers.GetAwaiter().GetResult();
-                if (decoder != null) AudioCorruptionCount = decoder.CorruptPackets + decoder.CorruptFrames;
+                if (decoder != null)
+                {
+                    AudioCorruptionCount = decoder.CorruptPackets + decoder.CorruptFrames;
+                    lock (_gate)
+                    {
+                        _finalAudioSource = decoder.FirstDecodedSourceInfo;
+                        _finalAudioFormatChangeCount = decoder.FormatChangeCount;
+                    }
+                }
+                _activeAudioDecoder = null;
             }
             _fault?.Throw();
             token.ThrowIfCancellationRequested();
@@ -213,6 +306,8 @@ internal sealed class MediaAvReader : IDisposable
         {
             lock (_gate)
             {
+                _pictures = null;
+                _sounds = null;
                 _producer = 0;
                 if (_disposed) _stop.Dispose();
                 Monitor.PulseAll(_gate);

@@ -4,16 +4,36 @@ using Banned.Video.Playback.Utils;
 
 namespace Banned.Video.Sandbox.Services.M9.Windows;
 
+/// <summary>
+///     <para>WASAPI 共享输出的只读诊断快照，关闭后仍保留末次累计与位置读数。</para>
+///     <para>Read-only diagnostic snapshot of a WASAPI shared output, retaining final counters and position readings after close.</para>
+/// </summary>
+internal readonly record struct WasapiOutputDiagnostics(
+    int OpenCount,
+    int CloseCount,
+    long Generation,
+    AudioFormat? NegotiatedFormat,
+    long AcceptedFrames,
+    long ConsumedFrames,
+    long NativeSubmittedFrames,
+    long UnderrunFrames,
+    bool Started,
+    AudioPositionSnapshot LastSnapshot,
+    WasapiFailureKind FailureKind,
+    string? LastError);
+
 /// <summary><para>控制端串行提交命令，专用线程独占 COM 与环形缓冲读端。</para>
 /// <para>Serializes control commands while a dedicated thread owns COM and the ring reader.</para></summary>
 internal sealed class WasapiAudioOutput : IAudioOutput
 {
     private const int TimeoutMs = 2000;
+    private sealed class FormatBox(AudioFormat value) { public readonly AudioFormat Value = value; }
     private readonly Lock _gate = new();
     private readonly Func<ISharedEndpoint> _create;
     private readonly bool _muted;
     private readonly Action _sample;
     private AudioPositionSnapshot _snapshot;
+    private AudioPositionSnapshot _lastSnapshot;
     private long _generation;
     private Thread? _thread;
     private ISharedEndpoint _endpoint = null!;
@@ -25,7 +45,12 @@ internal sealed class WasapiAudioOutput : IAudioOutput
     private volatile bool _closing;
     private TaskCompletionSource? _drain;
     private bool _running;
-    private long _accepted, _consumed, _submitted, _tail;
+    private volatile bool _hasStarted;
+    private int _openCount, _closeCount;
+    private volatile FormatBox? _negotiatedFormat;
+    private int _statsSeq;
+    private long _accepted, _consumed, _submitted, _tail, _underruns;
+    private long _lastConsumed, _lastSubmitted, _lastUnderruns;
     private int _capacity;
 
     /// <summary><para>仅由专用参数显式触发，预静音提交约百毫秒测试帧并核对设备位置。</para>
@@ -81,7 +106,17 @@ internal sealed class WasapiAudioOutput : IAudioOutput
             _closing = _running = false;
             _command = null;
             _drain = null;
-            _accepted = _consumed = _submitted = _tail = 0;
+            Volatile.Write(ref _statsSeq, 0);
+            Volatile.Write(ref _accepted, 0);
+            Volatile.Write(ref _consumed, 0);
+            Volatile.Write(ref _submitted, 0);
+            Volatile.Write(ref _underruns, 0);
+            _lastConsumed = _lastSubmitted = _lastUnderruns = 0;
+            _tail = 0;
+            _hasStarted = false;
+            _negotiatedFormat = null;
+            _snapshot = default;
+            _lastSnapshot = default;
             var ready = new TaskCompletionSource<AudioFormat>(TaskCreationOptions.RunContinuationsAsynchronously);
             var thread = new Thread(() => Run(ready)) { IsBackground = true, Name = "WASAPI Shared" };
             thread.Start();
@@ -93,6 +128,80 @@ internal sealed class WasapiAudioOutput : IAudioOutput
     /// <summary><para>当前代次的设备失效分类，健康时为 None。</para>
     /// <para>Classified device failure of the current generation, or None when healthy.</para></summary>
     internal WasapiFailureKind FailureKind => WasapiErrors.Classify(_failure);
+
+    /// <summary>
+    ///     <para>读取当前或最近一次关闭前的只读诊断快照，不触发原生调用，且绝不阻塞实时音频线程。</para>
+    ///     <para>Reads the current or last pre-close read-only diagnostic snapshot without invoking native calls or locking the real-time audio thread.</para>
+    /// </summary>
+    internal WasapiOutputDiagnostics GetDiagnostics()
+    {
+        lock (_gate)
+        {
+            ReadWorkerCounters(out long consumed, out long submitted, out long underruns);
+            return new WasapiOutputDiagnostics(
+                Volatile.Read(ref _openCount),
+                _closeCount,
+                _generation,
+                _negotiatedFormat?.Value,
+                Volatile.Read(ref _accepted),
+                consumed,
+                submitted,
+                underruns,
+                _hasStarted,
+                _lastSnapshot,
+                WasapiErrors.Classify(_failure),
+                _failure?.Message);
+        }
+    }
+
+    /// <summary>
+    ///     <para>由实时音频线程以无锁 seqlock 序列号发布消费、提交与欠载计数，零锁零分配。</para>
+    ///     <para>Publishes consumed, submitted and underrun counters from the real-time audio thread via a lock-free seqlock without allocations.</para>
+    /// </summary>
+    private void PublishWorkerCounters(long consumed, long submitted, long underruns)
+    {
+        int seq = Volatile.Read(ref _statsSeq);
+        Volatile.Write(ref _statsSeq, seq + 1);
+        Interlocked.MemoryBarrier();
+        Volatile.Write(ref _consumed, consumed);
+        Volatile.Write(ref _submitted, submitted);
+        Volatile.Write(ref _underruns, underruns);
+        Volatile.Write(ref _statsSeq, seq + 2);
+    }
+
+    /// <summary>
+    ///     <para>在控制端按 seqlock 有界重试读取一致的实时计数；16 次重试均遇写入时回退至上一次已验证的一致快照。</para>
+    ///     <para>Reads a consistent counter tuple on the control side using bounded seqlock retries, falling back to the last verified tuple if all 16 attempts observe concurrent writes.</para>
+    /// </summary>
+    private void ReadWorkerCounters(out long consumed, out long submitted, out long underruns)
+    {
+        if (_thread == null)
+        {
+            consumed = _lastConsumed = Volatile.Read(ref _consumed);
+            submitted = _lastSubmitted = Volatile.Read(ref _submitted);
+            underruns = _lastUnderruns = Volatile.Read(ref _underruns);
+            return;
+        }
+        for (int attempt = 0; attempt < 16; attempt++)
+        {
+            int seq1 = Volatile.Read(ref _statsSeq);
+            if ((seq1 & 1) != 0) continue;
+            long c = Volatile.Read(ref _consumed);
+            long s = Volatile.Read(ref _submitted);
+            long u = Volatile.Read(ref _underruns);
+            Interlocked.MemoryBarrier();
+            if (seq1 == Volatile.Read(ref _statsSeq))
+            {
+                consumed = _lastConsumed = c;
+                submitted = _lastSubmitted = s;
+                underruns = _lastUnderruns = u;
+                return;
+            }
+        }
+        consumed = _lastConsumed;
+        submitted = _lastSubmitted;
+        underruns = _lastUnderruns;
+    }
 
     /// <summary><para>取消打开时也须等待所有者线程退出。</para>
     /// <para>Waits for owner exit even on open cancellation.</para></summary>
@@ -154,7 +263,7 @@ internal sealed class WasapiAudioOutput : IAudioOutput
             var frames = block.GetFrames(frameOffset);
             if (_drain is { Task.IsCompleted: false }) return default;
             int written = _ring.Write(frames);
-            _accepted += written;
+            Volatile.Write(ref _accepted, _accepted + written);
             return new AudioWriteResult(written);
         }
     }
@@ -184,6 +293,7 @@ internal sealed class WasapiAudioOutput : IAudioOutput
                 Pump();
                 _endpoint.Start();
                 _running = true;
+                _hasStarted = true;
             });
         }
     }
@@ -227,7 +337,9 @@ internal sealed class WasapiAudioOutput : IAudioOutput
                 Stop();
                 _endpoint.Reset();
                 _ring.Discard();
-                _accepted = _consumed = _submitted = _tail = 0;
+                Volatile.Write(ref _accepted, 0);
+                _tail = 0;
+                PublishWorkerCounters(0, 0, _ring.UnderrunFrames);
                 _drain?.TrySetCanceled();
                 _drain = null;
             });
@@ -263,7 +375,8 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         {
             Require(generation);
             Invoke(_sample);
-            return _snapshot;
+            _lastSnapshot = _snapshot;
+            return _lastSnapshot;
         }
     }
 
@@ -285,6 +398,8 @@ internal sealed class WasapiAudioOutput : IAudioOutput
                 throw error;
             }
             _endpoint.CloseEvent();
+            if (_ring != null) Volatile.Write(ref _underruns, _ring.UnderrunFrames);
+            _closeCount++;
             _thread = null;
             _ring = null!;
             _gain = null!;
@@ -306,6 +421,8 @@ internal sealed class WasapiAudioOutput : IAudioOutput
             _scratch = new byte[checked(frames * format.BytesPerFrame)];
             _gain = new AudioGain(format, initiallyMuted: _muted);
             _ring = new PcmRingBuffer(format, Math.Max(1, format.SampleRate / 5));
+            _negotiatedFormat = new FormatBox(format);
+            Interlocked.Increment(ref _openCount);
             if (_closing) ready.TrySetCanceled();
             else ready.SetResult(format);
             while (!_closing)
@@ -379,8 +496,9 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         var result = _ring.Read(bytes);
         _gain.Apply(bytes);
         _endpoint.Submit(_scratch, frames);
-        _consumed += result.ContentFrames;
+        long nextConsumed = _consumed + result.ContentFrames;
         if (result.ContentFrames > 0) _tail = _submitted + result.ContentFrames;
-        _submitted += frames;
+        long nextSubmitted = _submitted + frames;
+        PublishWorkerCounters(nextConsumed, nextSubmitted, _ring.UnderrunFrames);
     }
 }

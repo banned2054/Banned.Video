@@ -122,6 +122,7 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
     private ulong _replacedBits;
     private bool _hasSubmitted;
     private long _lastSubmittedIndex;
+    private long _lastSubmittedStartTicks;
     private long _lastSubmittedActiveTicks;
     private long _lastConfirmedMediaTicks;
 
@@ -307,6 +308,24 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
     internal bool VideoCompleted
     {
         get { lock (_gate) return _videoCompleted; }
+    }
+
+    /// <summary>
+    ///     <para>读取指定最近已提交帧经调度器归一化后的目标媒体时间（百纳秒刻度）。</para>
+    ///     <para>Reads the scheduler-normalized target media time in 100 ns ticks for the specified recently submitted frame.</para>
+    /// </summary>
+    internal bool TryGetSubmittedTargetMediaTicks(long frameIndex, out long targetMediaTicks)
+    {
+        lock (_gate)
+        {
+            if (_hasSubmitted && _lastSubmittedIndex == frameIndex)
+            {
+                targetMediaTicks = _lastSubmittedStartTicks;
+                return true;
+            }
+            targetMediaTicks = 0;
+            return false;
+        }
     }
 
     /// <summary>
@@ -1002,6 +1021,7 @@ internal sealed class PlaybackCore<TFrame> : IAsyncDisposable, IPlaybackStatisti
                     }
                     _hasSubmitted = true;
                     _lastSubmittedIndex = frameIndex;
+                    _lastSubmittedStartTicks = entry.Timing.StartTicks;
                     _confirmationNeedsSample = false;
                     _lastSubmittedActiveTicks = ActiveTicks(acceptedAt);
                     TrackSubmitted(frameIndex);
