@@ -104,6 +104,27 @@ internal sealed class PcmRingBuffer
     }
 
     /// <summary>
+    ///     <para>仅消费者调用，按序取出当前可用帧（不超过目标容量），不补零也不计入欠载，供优雅淡出连续衰减使用。</para>
+    ///     <para>Consumer only, reading currently available frames up to destination capacity without zero-filling or counting underruns, for continuous graceful fade-out.</para>
+    /// </summary>
+    public int ReadAvailable(Span<byte> destination)
+    {
+        int requested = CountFrames(destination.Length);
+        int read = _read;
+        int frames = Math.Min(requested, Distance(Volatile.Read(ref _write), read));
+        if (frames == 0) return 0;
+
+        int offset = read % CapacityFrames * Format.BytesPerFrame;
+        int bytes = frames * Format.BytesPerFrame;
+        int first = Math.Min(bytes, _buffer.Length - offset);
+        _buffer.AsSpan(offset, first).CopyTo(destination);
+        _buffer.AsSpan(0, bytes - first).CopyTo(destination[first..]);
+
+        Volatile.Write(ref _read, Advance(read, frames));
+        return frames;
+    }
+
+    /// <summary>
     ///     <para>仅控制线程在读写双方停止后清空有效帧，保留欠载统计。</para>
     ///     <para>Control thread only after both sides stop, discarding content while retaining underrun statistics.</para>
     /// </summary>

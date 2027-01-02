@@ -393,6 +393,24 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     }
 
     /// <summary>
+    ///     <para>若当前音频输出支持优雅淡出停止，则在取消与销毁会话前执行有界淡出停流；否则返回未尝试。</para>
+    ///     <para>Performs a bounded graceful audio fade-out stop before canceling and disposing the session when supported by the output; otherwise returns NotAttempted.</para>
+    /// </summary>
+    internal ValueTask<AudioGracefulStopOutcome> GracefulStopAudioAsync(
+        int timeoutMs = 400, CancellationToken cancellationToken = default)
+    {
+        IAudioOutput? output;
+        lock (_gate)
+        {
+            if (!_hasAudio || _audioOutputClosed) return ValueTask.FromResult(AudioGracefulStopOutcome.SkippedNotRunning);
+            output = _audioOutput;
+        }
+        return output is IGracefulAudioStop graceful
+            ? graceful.FadeOutAndStopAsync(AudioGeneration, timeoutMs, cancellationToken)
+            : ValueTask.FromResult(AudioGracefulStopOutcome.NotAttempted);
+    }
+
+    /// <summary>
     ///     <para>非阻塞进入停止状态，取消令牌并中止桥接队列与视频调度。</para>
     ///     <para>Non-blockingly enters stopping state, cancels the shared token and aborts the bridge and video scheduler.</para>
     /// </summary>

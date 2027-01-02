@@ -408,6 +408,57 @@ internal sealed class M9PlaybackRun
         Arguments.MaxFrames is { } limit && confirmedFrames >= limit;
 
     /// <summary>
+    ///     <para>判断当前终态是否应在取消会话前执行优雅音频淡出（仅限未静音、无故障的达限或正常关窗）。</para>
+    ///     <para>Checks whether graceful audio fade-out should run before session cancel (only unmuted, fault-free DurationLimit, FrameLimit or WindowClosed).</para>
+    /// </summary>
+    internal static bool ShouldGracefullyFadeOut(M9TerminalKind terminal, bool muted, string? failure) =>
+        !muted &&
+        failure is null &&
+        terminal is M9TerminalKind.DurationLimit or M9TerminalKind.FrameLimit or M9TerminalKind.WindowClosed;
+
+    /// <summary>
+    ///     <para>判断优雅音频淡出结果是否构成故障（仅 Failed / SkippedFailed / TimedOut 需计入失败并阻断 0/3 退出码）。</para>
+    ///     <para>Checks whether a graceful fade-out outcome constitutes a failure (only Failed, SkippedFailed or TimedOut fail the run).</para>
+    /// </summary>
+    internal static bool IsGracefulFadeOutFailure(AudioGracefulStopOutcome outcome) =>
+        outcome is AudioGracefulStopOutcome.Failed or AudioGracefulStopOutcome.SkippedFailed or AudioGracefulStopOutcome.TimedOut;
+
+    /// <summary>
+    ///     <para>按防爆音与防闪固定顺序执行关闭：条件音频淡出 → 会话取消与回收 → 呈现目标排空分离；仅在确认分离后才清空 FrameTick 并释放渲染引擎。</para>
+    ///     <para>Executes shutdown in anti-pop and anti-flash order: conditional audio fade-out, session cancel/dispose, presentation drain/detach; clears FrameTick and disposes engine only if detach succeeds.</para>
+    /// </summary>
+    internal static async Task RunShutdownSequenceAsync(
+        M9TerminalKind terminal,
+        bool muted,
+        string? failure,
+        Func<Task> gracefulFadeOutAsync,
+        Func<Task> disposeSessionAsync,
+        Func<Task<bool>> drainAndDetachPresentationAsync,
+        Action clearFrameTick,
+        Func<Task> disposeEngineAsync)
+    {
+        if (ShouldGracefullyFadeOut(terminal, muted, failure))
+            await gracefulFadeOutAsync();
+
+        await disposeSessionAsync();
+
+        bool detached;
+        try
+        {
+            detached = await drainAndDetachPresentationAsync();
+        }
+        catch
+        {
+            detached = false;
+        }
+
+        // 仅在共享/回读呈现目标确认分离后才清空 FrameTick 并释放渲染引擎；分离失败时保留状态交由进程退出回收。
+        if (!detached) return;
+        clearFrameTick();
+        await disposeEngineAsync();
+    }
+
+    /// <summary>
     ///     <para>根据终态类别、故障与清理/验证结果确定最终进程退出码。</para>
     ///     <para>Resolves the final process exit code from terminal kind, failure state and teardown/validation results.</para>
     /// </summary>

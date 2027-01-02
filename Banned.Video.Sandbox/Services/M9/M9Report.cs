@@ -621,6 +621,7 @@ internal static class M9ReportWriter
         json.WriteNumber("confirmedContentFrames", d.ConfirmedContentFrames);
         json.WriteNumber("underrunFrames", o.UnderrunFrames);
         json.WriteBoolean("started", o.Started);
+        json.WriteString("gracefulStopOutcome", o.GracefulStopOutcome.ToString());
         json.WriteString("failureKind", o.FailureKind.ToString());
         json.WriteString("lastError", o.LastError);
         json.WriteEndObject();

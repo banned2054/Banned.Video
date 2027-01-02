@@ -5,6 +5,8 @@ using Banned.Video.Playback.Services;
 using Banned.Video.Sandbox.Services.M9;
 using Banned.Video.Sandbox.Services.M9.Windows;
 using Banned.Video.Sandbox.Utils;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace Banned.Video.Tests;
@@ -448,13 +450,330 @@ public sealed class M9ArgumentsTests
     }
 
     /// <summary>
-    ///     <para>用于离线诊断测试的托管共享端点替身。</para>
-    ///     <para>Managed shared endpoint substitute for offline diagnostic tests.</para>
+    ///     <para>验证非零 PCM 跨多周期淡出时，拒绝新写入、逐帧线性衰减归零无突跳，且播放头在 fadeEnd - 1 时不停流、越过 fadeEnd 后才停流。</para>
+    ///     <para>Verifies multi-period non-zero PCM fade-out rejects new writes, ramps linearly frame-by-frame without jumps, does not stop at fadeEnd - 1 and stops once playback head reaches fadeEnd.</para>
+    /// </summary>
+    [Test]
+    public async Task WasapiFadeOut_ActiveNonZeroPcm_RampsToZeroRejectsNewWritesAndStopsAfterPlaybackHeadPasses()
+    {
+        var clock = new SystemPlaybackClock();
+        // FrameCapacity = 60 使 48 kHz 下 240 帧（5 ms）淡出严格跨越 4 个设备提交周期
+        var endpoint = new FakeSharedEndpoint { AutoAdvanceHead = false, FrameCapacity = 60, MaxSubmittedFramesBeforePause = 60 };
+        var output = new WasapiAudioOutput(clock, initiallyMuted: false, create: () => endpoint);
+        AudioFormat format = await output.OpenAsync(1, new AudioFormat(48000, 2, AudioSampleFormat.Float32));
+
+        byte[] pcm = new byte[format.BytesPerFrame * 4800];
+        MemoryMarshal.Cast<byte, float>(pcm.AsSpan()).Fill(1.0f);
+        using (var block = new AudioBlock(1, TimeSpan.Zero, format, pcm))
+            Assert.That(output.TryWrite(block).AcceptedFrames, Is.EqualTo(4800));
+        output.Start(1);
+
+        // 等待初始 60 帧提交完毕并保持暂停，先发起淡出（及同代并发复用），再放行 240 帧提交空间
+        while (endpoint.SubmittedFrames < 60) await Task.Delay(5);
+        long fadeStartFrame = endpoint.SubmittedFrames;
+
+        Task<AudioGracefulStopOutcome> fadeTask = output.FadeOutAndStopAsync(1, timeoutMs: 1000).AsTask();
+        Task<AudioGracefulStopOutcome> duplicateFadeTask = output.FadeOutAndStopAsync(1, timeoutMs: 1000).AsTask();
+        using (var extra = new AudioBlock(1, TimeSpan.Zero, format, pcm.AsSpan(0, format.BytesPerFrame * 16)))
+            Assert.That(output.TryWrite(extra).AcceptedFrames, Is.EqualTo(0));
+
+        // 放行 240 帧（4 个 60 帧周期）提交空间，等待全部淡出帧提交完毕
+        long fadeEndFrame = fadeStartFrame + 240;
+        Volatile.Write(ref endpoint.MaxSubmittedFramesBeforePause, fadeEndFrame);
+        for (int i = 0; i < 100 && endpoint.SubmittedFrames < fadeEndFrame; i++)
+        {
+            endpoint.Wake();
+            await Task.Delay(5);
+        }
+        Assert.That(endpoint.SubmittedFrames, Is.GreaterThanOrEqualTo(fadeEndFrame));
+
+        // 播放头边界验证：停在 fadeEnd - 1 时绝不能停流
+        Volatile.Write(ref endpoint.ManualHeadPosition, fadeEndFrame - 1);
+        endpoint.Wake();
+        await Task.Delay(30);
+        Assert.That(fadeTask.IsCompleted, Is.False);
+        Assert.That(endpoint.StopCalls, Is.EqualTo(0));
+
+        // 推进播放头至 fadeEnd，确认停流且两次同代调用均返回 Applied
+        Volatile.Write(ref endpoint.ManualHeadPosition, fadeEndFrame);
+        endpoint.Wake();
+        AudioGracefulStopOutcome outcome = await fadeTask;
+        AudioGracefulStopOutcome duplicateOutcome = await duplicateFadeTask;
+        Assert.That(outcome, Is.EqualTo(AudioGracefulStopOutcome.Applied));
+        Assert.That(duplicateOutcome, Is.EqualTo(AudioGracefulStopOutcome.Applied));
+        Assert.That(endpoint.StopCalls, Is.GreaterThanOrEqualTo(1));
+        Assert.That(output.GetDiagnostics().GracefulStopOutcome, Is.EqualTo(AudioGracefulStopOutcome.Applied));
+
+        // 逐帧验证 240 帧从 1.0 线性衰减到 0.0，中间无突降到 0
+        float[] allSamples = endpoint.CopySubmittedSamples();
+        int startIdx = (int)(fadeStartFrame * 2);
+        for (int f = 0; f < 240; f++)
+        {
+            float expected = (239 - f) / 240.0f;
+            float actualL = allSamples[startIdx + f * 2];
+            float actualR = allSamples[startIdx + f * 2 + 1];
+            Assert.That(actualL, Is.EqualTo(expected).Within(1e-4f), $"Frame {f} L mismatch");
+            Assert.That(actualR, Is.EqualTo(expected).Within(1e-4f), $"Frame {f} R mismatch");
+        }
+
+        await output.CloseAsync(1);
+    }
+
+    /// <summary>
+    ///     <para>验证短环缓冲（仅 24 帧非零 PCM、需要 240 帧淡出）由末有效样本连续线性衰减至 0、无突跳且不计入欠载。</para>
+    ///     <para>Verifies a short ring buffer (24 non-zero frames for a 240-frame ramp) decays continuously from the last valid sample to 0 without jumps or underrun counts.</para>
+    /// </summary>
+    [Test]
+    public async Task WasapiFadeOut_ShortRingBuffer_DecaysContinuouslyWithoutJumpOrUnderrun()
+    {
+        var clock = new SystemPlaybackClock();
+        var endpoint = new FakeSharedEndpoint { AutoAdvanceHead = false, FrameCapacity = 240, MaxSubmittedFramesBeforePause = 0 };
+        var output = new WasapiAudioOutput(clock, initiallyMuted: false, create: () => endpoint);
+        AudioFormat format = await output.OpenAsync(1, new AudioFormat(48000, 2, AudioSampleFormat.Float32));
+
+        // 仅写入 24 帧非零 1.0f PCM（远小于 240 帧 5 ms 淡出窗口）
+        byte[] shortPcm = new byte[format.BytesPerFrame * 24];
+        MemoryMarshal.Cast<byte, float>(shortPcm.AsSpan()).Fill(1.0f);
+        using (var block = new AudioBlock(1, TimeSpan.Zero, format, shortPcm))
+            Assert.That(output.TryWrite(block).AcceptedFrames, Is.EqualTo(24));
+
+        output.Start(1);
+        // 先发布淡出请求再放行写入空间，避免普通 Pump() 抢先消费 24 帧
+        Task<AudioGracefulStopOutcome> fadeTask = output.FadeOutAndStopAsync(1, timeoutMs: 1000).AsTask();
+        Volatile.Write(ref endpoint.MaxSubmittedFramesBeforePause, 240);
+        endpoint.AutoAdvanceHead = true;
+        endpoint.Wake();
+
+        AudioGracefulStopOutcome outcome = await fadeTask;
+        Assert.That(outcome, Is.EqualTo(AudioGracefulStopOutcome.Applied));
+        Assert.That(output.GetDiagnostics().UnderrunFrames, Is.EqualTo(0));
+
+        // 验证第 0..239 帧（跨越第 24 帧环缓冲耗尽点）连续线性衰减至 0，无任何突跳
+        float[] samples = endpoint.CopySubmittedSamples();
+        Assert.That(samples.Length, Is.GreaterThanOrEqualTo(240 * 2));
+        for (int f = 0; f < 240; f++)
+        {
+            float expected = (239 - f) / 240.0f;
+            Assert.That(samples[f * 2], Is.EqualTo(expected).Within(1e-4f), $"Short-ring frame {f} mismatch");
+        }
+
+        await output.CloseAsync(1);
+    }
+
+    /// <summary>
+    ///     <para>验证正常播放发生部分欠载（末帧已补零）后，空环缓冲淡出全段保持为 0，绝不复活旧的非零样本。</para>
+    ///     <para>Verifies fade-out after a partial underrun stays strictly zero and never revives stale non-zero samples.</para>
+    /// </summary>
+    [Test]
+    public async Task WasapiFadeOut_AfterPartialUnderrun_StaysZeroWithoutRevivingStaleSample()
+    {
+        var clock = new SystemPlaybackClock();
+        var endpoint = new FakeSharedEndpoint { AutoAdvanceHead = false, FrameCapacity = 60, MaxSubmittedFramesBeforePause = 60 };
+        var output = new WasapiAudioOutput(clock, initiallyMuted: false, create: () => endpoint);
+        AudioFormat format = await output.OpenAsync(1, new AudioFormat(48000, 2, AudioSampleFormat.Float32));
+
+        // 写入 24 帧非零 PCM；60 帧首周期产生 24 帧内容 + 36 帧补零部分欠载
+        byte[] pcm = new byte[format.BytesPerFrame * 24];
+        MemoryMarshal.Cast<byte, float>(pcm.AsSpan()).Fill(1.0f);
+        using (var block = new AudioBlock(1, TimeSpan.Zero, format, pcm))
+            Assert.That(output.TryWrite(block).AcceptedFrames, Is.EqualTo(24));
+
+        output.Start(1);
+        while (endpoint.SubmittedFrames < 60) await Task.Delay(5);
+        long fadeStartFrame = endpoint.SubmittedFrames;
+
+        // 此时环缓冲已空且末帧为补零静音；发起淡出后放行空间
+        Task<AudioGracefulStopOutcome> fadeTask = output.FadeOutAndStopAsync(1, timeoutMs: 1000).AsTask();
+        Volatile.Write(ref endpoint.MaxSubmittedFramesBeforePause, fadeStartFrame + 240);
+        endpoint.AutoAdvanceHead = true;
+        endpoint.Wake();
+
+        Assert.That(await fadeTask, Is.EqualTo(AudioGracefulStopOutcome.Applied));
+        float[] samples = endpoint.CopySubmittedSamples();
+        int fadeStartIdx = (int)(fadeStartFrame * 2);
+        Assert.That(samples.Length, Is.GreaterThanOrEqualTo(fadeStartIdx + 240 * 2));
+        for (int i = fadeStartIdx; i < fadeStartIdx + 240 * 2; i++)
+            Assert.That(samples[i], Is.EqualTo(0.0f).Within(1e-6f), $"Revived non-zero sample at index {i}");
+
+        await output.CloseAsync(1);
+    }
+
+    /// <summary>
+    ///     <para>验证音频线程确定进入阻塞点后，优雅淡出在单一预算内异步返回 TimedOut（绝不阻塞调用线程 2 秒）。</para>
+    ///     <para>Verifies fade-out returns TimedOut asynchronously within the single timeout budget once the worker is deterministically blocked, never stalling callers for 2 s.</para>
+    /// </summary>
+    [Test]
+    public async Task WasapiFadeOut_BlockedWorker_TimesOutWithinUnifiedBudget()
+    {
+        var clock = new SystemPlaybackClock();
+        var endpoint = new FakeSharedEndpoint { AutoAdvanceHead = false };
+        var output = new WasapiAudioOutput(clock, initiallyMuted: false, create: () => endpoint);
+        await output.OpenAsync(1, new AudioFormat(48000, 2, AudioSampleFormat.Float32));
+        output.Start(1);
+
+        // 等待工作线程确定进入 Wait() 阻塞屏障后再发起 150 ms 预算的淡出
+        endpoint.BlockWait.Reset();
+        endpoint.WaitBlocked.Reset();
+        endpoint.Wake();
+        Assert.That(endpoint.WaitBlocked.Wait(2000), Is.True, "Worker did not reach Wait barrier.");
+
+        var sw = Stopwatch.StartNew();
+        AudioGracefulStopOutcome outcome = await output.FadeOutAndStopAsync(1, timeoutMs: 150);
+        sw.Stop();
+        Assert.That(outcome, Is.EqualTo(AudioGracefulStopOutcome.TimedOut));
+        Assert.That(sw.ElapsedMilliseconds, Is.LessThan(600));
+
+        endpoint.BlockWait.Set();
+        await output.CloseAsync(1);
+        Assert.That(output.GetDiagnostics().CloseCount, Is.EqualTo(1));
+    }
+
+    /// <summary>
+    ///     <para>验证已静音、未启动、自然 EOF 与已故障输出不重复执行淡出并返回对应跳过状态。</para>
+    ///     <para>Verifies muted, not-running, natural-EOF and faulted outputs skip fade-out with the expected outcome.</para>
+    /// </summary>
+    [Test]
+    public async Task WasapiFadeOut_MutedNotRunningNaturalEofAndFaulted_SkipsWithoutReFading()
+    {
+        var clock = new SystemPlaybackClock();
+        var fmt = new AudioFormat(48000, 2, AudioSampleFormat.Float32);
+
+        // 1. 已静音
+        var mutedOut = new WasapiAudioOutput(clock, initiallyMuted: true, create: () => new FakeSharedEndpoint());
+        await mutedOut.OpenAsync(1, fmt);
+        mutedOut.Start(1);
+        Assert.That(await mutedOut.FadeOutAndStopAsync(1, 200), Is.EqualTo(AudioGracefulStopOutcome.SkippedMuted));
+        await mutedOut.CloseAsync(1);
+
+        // 2. 已打开但尚未启动
+        var notStarted = new WasapiAudioOutput(clock, initiallyMuted: false, create: () => new FakeSharedEndpoint());
+        await notStarted.OpenAsync(1, fmt);
+        Assert.That(await notStarted.FadeOutAndStopAsync(1, 200), Is.EqualTo(AudioGracefulStopOutcome.SkippedNotRunning));
+        await notStarted.CloseAsync(1);
+
+        // 3. 自然 EOF 排空后已停流
+        var eofEp = new FakeSharedEndpoint { AutoAdvanceHead = true };
+        var eofOut = new WasapiAudioOutput(clock, initiallyMuted: false, create: () => eofEp);
+        AudioFormat neg = await eofOut.OpenAsync(1, fmt);
+        byte[] shortPcm = new byte[neg.BytesPerFrame * 240];
+        using (var block = new AudioBlock(1, TimeSpan.Zero, neg, shortPcm))
+            eofOut.TryWrite(block);
+        eofOut.Start(1);
+        await eofOut.DrainAsync(1);
+        Assert.That(await eofOut.FadeOutAndStopAsync(1, 200), Is.EqualTo(AudioGracefulStopOutcome.SkippedNotRunning));
+        await eofOut.CloseAsync(1);
+
+        // 4. 设备已故障
+        var faultEp = new FakeSharedEndpoint { ThrowOnSubmit = true };
+        var faultOut = new WasapiAudioOutput(clock, initiallyMuted: false, create: () => faultEp);
+        await faultOut.OpenAsync(1, fmt);
+        Assert.Throws<InvalidOperationException>(() => faultOut.Start(1));
+        Assert.That(await faultOut.FadeOutAndStopAsync(1, 200), Is.EqualTo(AudioGracefulStopOutcome.SkippedFailed));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await faultOut.CloseAsync(1));
+    }
+
+    /// <summary>
+    ///     <para>验证播放头停滞时优雅淡出有界超时返回 TimedOut，且后续常规关闭仍可安全回收。</para>
+    ///     <para>Verifies fade-out returns TimedOut within the bound when the playback head stalls and subsequent close still succeeds cleanly.</para>
+    /// </summary>
+    [Test]
+    public async Task WasapiFadeOut_PlaybackHeadStalled_TimesOutAndCloseStillSucceeds()
+    {
+        var clock = new SystemPlaybackClock();
+        var endpoint = new FakeSharedEndpoint { AutoAdvanceHead = false };
+        var output = new WasapiAudioOutput(clock, initiallyMuted: false, create: () => endpoint);
+        AudioFormat format = await output.OpenAsync(1, new AudioFormat(48000, 2, AudioSampleFormat.Float32));
+        byte[] pcm = new byte[format.BytesPerFrame * 960];
+        MemoryMarshal.Cast<byte, float>(pcm.AsSpan()).Fill(0.5f);
+        using (var block = new AudioBlock(1, TimeSpan.Zero, format, pcm))
+            output.TryWrite(block);
+        output.Start(1);
+
+        AudioGracefulStopOutcome outcome = await output.FadeOutAndStopAsync(1, timeoutMs: 80);
+        Assert.That(outcome, Is.EqualTo(AudioGracefulStopOutcome.TimedOut));
+        Assert.That(output.GetDiagnostics().GracefulStopOutcome, Is.EqualTo(AudioGracefulStopOutcome.TimedOut));
+
+        await output.CloseAsync(1);
+        Assert.That(output.GetDiagnostics().CloseCount, Is.EqualTo(1));
+    }
+
+    /// <summary>
+    ///     <para>验证关闭顺序始终在呈现分离完成后才清空 FrameTick，且仅在未静音无故障的达限或关窗终态执行优雅淡出。</para>
+    ///     <para>Verifies shutdown clears FrameTick only after presentation detach and runs graceful fade-out only for unmuted fault-free DurationLimit, FrameLimit or WindowClosed.</para>
+    /// </summary>
+    [TestCase("DurationLimit", false, null, true)]
+    [TestCase("FrameLimit", false, null, true)]
+    [TestCase("WindowClosed", false, null, true)]
+    [TestCase("DurationLimit", true, null, false)]
+    [TestCase("NaturalEnd", false, null, false)]
+    [TestCase("Faulted", false, "decode error", false)]
+    [TestCase("Canceled", false, null, false)]
+    public async Task ShutdownSequence_PreservesFrameTickUntilAfterDetach_AndFadesOnlyOnCleanStop(
+        string terminalName, bool muted, string? failure, bool expectFade)
+    {
+        M9TerminalKind terminal = Enum.Parse<M9TerminalKind>(terminalName);
+        var events = new List<string>();
+        await M9PlaybackRun.RunShutdownSequenceAsync(
+            terminal,
+            muted,
+            failure,
+            gracefulFadeOutAsync: () => { events.Add("FadeOut"); return Task.CompletedTask; },
+            disposeSessionAsync: () => { events.Add("DisposeSession"); return Task.CompletedTask; },
+            drainAndDetachPresentationAsync: () => { events.Add("DrainDetach"); return Task.FromResult(true); },
+            clearFrameTick: () => events.Add("ClearFrameTick"),
+            disposeEngineAsync: () => { events.Add("DisposeEngine"); return Task.CompletedTask; });
+
+        string[] expected = expectFade
+            ? ["FadeOut", "DisposeSession", "DrainDetach", "ClearFrameTick", "DisposeEngine"]
+            : ["DisposeSession", "DrainDetach", "ClearFrameTick", "DisposeEngine"];
+        Assert.That(events, Is.EqualTo(expected));
+    }
+
+    /// <summary>
+    ///     <para>验证呈现分离失败或抛异常时绝不清空 FrameTick 也不销毁 Vulkan 引擎，并验证淡出失败判定映射。</para>
+    ///     <para>Verifies detach failure or exception never clears FrameTick or disposes the Vulkan engine, and verifies fade-out failure classification.</para>
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ShutdownSequence_DetachFailure_PreservesFrameTickAndSkipsEngineDispose(bool throwOnDetach)
+    {
+        var events = new List<string>();
+        await M9PlaybackRun.RunShutdownSequenceAsync(
+            M9TerminalKind.DurationLimit,
+            muted: false,
+            failure: null,
+            gracefulFadeOutAsync: () => { events.Add("FadeOut"); return Task.CompletedTask; },
+            disposeSessionAsync: () => { events.Add("DisposeSession"); return Task.CompletedTask; },
+            drainAndDetachPresentationAsync: () =>
+            {
+                events.Add("DrainDetach");
+                if (throwOnDetach) throw new TimeoutException("Simulated drain timeout.");
+                return Task.FromResult(false);
+            },
+            clearFrameTick: () => events.Add("ClearFrameTick"),
+            disposeEngineAsync: () => { events.Add("DisposeEngine"); return Task.CompletedTask; });
+
+        Assert.That(events, Is.EqualTo(new[] { "FadeOut", "DisposeSession", "DrainDetach" }));
+        Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.Applied), Is.False);
+        Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.SkippedMuted), Is.False);
+        Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.SkippedNotRunning), Is.False);
+        Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.NotAttempted), Is.False);
+        Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.TimedOut), Is.True);
+        Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.Failed), Is.True);
+        Assert.That(M9PlaybackRun.IsGracefulFadeOutFailure(AudioGracefulStopOutcome.SkippedFailed), Is.True);
+    }
+
+    /// <summary>
+    ///     <para>用于离线诊断与淡出测试的托管共享端点替身。</para>
+    ///     <para>Managed shared endpoint substitute for offline diagnostic and fade-out tests.</para>
     /// </summary>
     private sealed class FakeSharedEndpoint : ISharedEndpoint
     {
         private readonly AutoResetEvent _wake = new(false);
+        private readonly object _sampleLock = new();
+        private readonly List<float> _submittedSamples = [];
         private long _submitted;
+        private int _stopCalls;
 
         /// <summary>
         ///     <para>控制释放阶段阻塞以模拟关闭超时。</para>
@@ -462,24 +781,108 @@ public sealed class M9ArgumentsTests
         /// </summary>
         internal ManualResetEventSlim BlockRelease { get; } = new(true);
 
-        public (AudioFormat Format, int Frames) Open() => (new AudioFormat(48000, 2, AudioSampleFormat.Float32), 960);
+        /// <summary>
+        ///     <para>控制 Wait 阶段阻塞以模拟卡顿音频线程。</para>
+        ///     <para>Controls Wait blocking to simulate a stalled audio worker.</para>
+        /// </summary>
+        internal ManualResetEventSlim BlockWait { get; } = new(true);
 
-        public void Wait() => _wake.WaitOne(20);
+        /// <summary>
+        ///     <para>工作线程已进入 Wait 阻塞点时置位的确定性屏障。</para>
+        ///     <para>Deterministic barrier signaled when the worker thread enters the Wait blocking point.</para>
+        /// </summary>
+        internal ManualResetEventSlim WaitBlocked { get; } = new(false);
+
+        /// <summary>
+        ///     <para>是否自动推进播放头到已提交位置。</para>
+        ///     <para>Whether the simulated playback head automatically advances to submitted frames.</para>
+        /// </summary>
+        internal volatile bool AutoAdvanceHead = true;
+
+        /// <summary>
+        ///     <para>手动模式下的播放头位置（帧）。</para>
+        ///     <para>Manual playback head position in frames when AutoAdvanceHead is false.</para>
+        /// </summary>
+        internal long ManualHeadPosition;
+
+        /// <summary>
+        ///     <para>提交帧数上限（达到后 Padding 报告满，用于精确控制周期推进）。</para>
+        ///     <para>Maximum submitted frames before Padding reports full, enabling deterministic period control.</para>
+        /// </summary>
+        internal long MaxSubmittedFramesBeforePause = long.MaxValue;
+
+        /// <summary>
+        ///     <para>是否在提交时抛出设备异常。</para>
+        ///     <para>Whether Submit throws a simulated device error.</para>
+        /// </summary>
+        internal volatile bool ThrowOnSubmit;
+
+        /// <summary>
+        ///     <para>模拟设备缓冲区容量（帧）。</para>
+        ///     <para>Simulated endpoint buffer capacity in frames.</para>
+        /// </summary>
+        internal int FrameCapacity { get; init; } = 960;
+
+        /// <summary>
+        ///     <para>已调用停流的次数。</para>
+        ///     <para>Number of Stop calls observed.</para>
+        /// </summary>
+        internal int StopCalls => Volatile.Read(ref _stopCalls);
+
+        /// <summary>
+        ///     <para>累计提交给端点的总帧数。</para>
+        ///     <para>Cumulative frames submitted to the endpoint.</para>
+        /// </summary>
+        internal long SubmittedFrames => Interlocked.Read(ref _submitted);
+
+        /// <summary>
+        ///     <para>复制截至目前已提交的全部浮点样本快照。</para>
+        ///     <para>Copies a snapshot of all float samples submitted so far.</para>
+        /// </summary>
+        internal float[] CopySubmittedSamples()
+        {
+            lock (_sampleLock) return [.. _submittedSamples];
+        }
+
+        public (AudioFormat Format, int Frames) Open() => (new AudioFormat(48000, 2, AudioSampleFormat.Float32), FrameCapacity);
+
+        public void Wait()
+        {
+            if (!BlockWait.IsSet)
+            {
+                WaitBlocked.Set();
+                BlockWait.Wait(5000);
+            }
+            _wake.WaitOne(10);
+        }
 
         public void Wake() => _wake.Set();
 
         public void Start() { }
 
-        public void Stop() { }
+        public void Stop() => Interlocked.Increment(ref _stopCalls);
 
-        public void Reset() => _submitted = 0;
+        public void Reset() => Interlocked.Exchange(ref _submitted, 0);
 
-        public int Padding() => 0;
+        public int Padding() =>
+            Interlocked.Read(ref _submitted) >= Volatile.Read(ref MaxSubmittedFramesBeforePause) ? FrameCapacity : 0;
 
-        public void Submit(byte[] bytes, int frames) => _submitted += frames;
+        public void Submit(byte[] bytes, int frames)
+        {
+            if (ThrowOnSubmit) throw new IOException("Simulated WASAPI submit failure.");
+            ReadOnlySpan<float> floats = MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, frames * 8));
+            lock (_sampleLock)
+            {
+                for (int i = 0; i < floats.Length; i++) _submittedSamples.Add(floats[i]);
+            }
+            Interlocked.Add(ref _submitted, frames);
+        }
 
-        public AudioPositionSnapshot Position(long generation, long underruns) =>
-            new(generation, Math.Max(1, _submitted), 48000, 1000, true, AudioClockReliability.DeviceTimestamp, "Fake", TimeSpan.FromMilliseconds(10), false, underruns);
+        public AudioPositionSnapshot Position(long generation, long underruns)
+        {
+            long pos = AutoAdvanceHead ? Math.Max(1, Interlocked.Read(ref _submitted)) : Volatile.Read(ref ManualHeadPosition);
+            return new AudioPositionSnapshot(generation, pos, 48000, 1000, true, AudioClockReliability.DeviceTimestamp, "Fake", TimeSpan.FromMilliseconds(10), false, underruns);
+        }
 
         public void Release() => BlockRelease.Wait(5000);
 
@@ -487,6 +890,8 @@ public sealed class M9ArgumentsTests
         {
             _wake.Dispose();
             BlockRelease.Dispose();
+            BlockWait.Dispose();
+            WaitBlocked.Dispose();
         }
     }
 }

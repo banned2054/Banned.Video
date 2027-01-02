@@ -71,6 +71,69 @@ internal interface IAudioGainControl
 }
 
 /// <summary>
+///     <para>音频输出优雅淡出停止的执行结果分类。</para>
+///     <para>Outcome classification of a graceful audio fade-out stop.</para>
+/// </summary>
+internal enum AudioGracefulStopOutcome
+{
+    /// <summary>
+    ///     <para>未尝试优雅淡出停止。</para>
+    ///     <para>Graceful fade-out stop was not attempted.</para>
+    /// </summary>
+    NotAttempted,
+
+    /// <summary>
+    ///     <para>已完成线性淡出并确认播放头越过淡出尾帧后停流。</para>
+    ///     <para>Linear fade-out completed and stream stopped after playback head passed the faded tail.</para>
+    /// </summary>
+    Applied,
+
+    /// <summary>
+    ///     <para>因已处于静音或零音量状态而跳过淡出。</para>
+    ///     <para>Skipped because the output is already muted or at zero volume.</para>
+    /// </summary>
+    SkippedMuted,
+
+    /// <summary>
+    ///     <para>因流未运行、已自然结束或已关闭而跳过淡出。</para>
+    ///     <para>Skipped because the stream is not running, already ended naturally or already closed.</para>
+    /// </summary>
+    SkippedNotRunning,
+
+    /// <summary>
+    ///     <para>因设备已处于故障态而跳过淡出。</para>
+    ///     <para>Skipped because the output is already faulted.</para>
+    /// </summary>
+    SkippedFailed,
+
+    /// <summary>
+    ///     <para>淡出等待超时，已安全回退至常规关闭流程。</para>
+    ///     <para>Fade-out wait timed out and safely fell back to standard close.</para>
+    /// </summary>
+    TimedOut,
+
+    /// <summary>
+    ///     <para>淡出期间设备发生故障，已安全回退至常规关闭流程。</para>
+    ///     <para>Output failed during fade-out and safely fell back to standard close.</para>
+    /// </summary>
+    Failed
+}
+
+/// <summary>
+///     <para>可选扩展契约：支持在常规关闭前执行短时线性淡出停流以消除非零 PCM 硬截断爆音。</para>
+///     <para>Optional extension contract supporting a short linear fade-out before close to avoid non-zero PCM cutoff pops.</para>
+/// </summary>
+internal interface IGracefulAudioStop
+{
+    /// <summary>
+    ///     <para>在有界超时内禁止新写入、按协商采样率执行约 5 ms 线性淡出归零并等待播放头越过淡出尾帧后停流。</para>
+    ///     <para>Stops new writes, applies a ~5 ms linear fade-out at the negotiated sample rate and stops the stream after the playback head passes the faded tail within a bounded timeout.</para>
+    /// </summary>
+    ValueTask<AudioGracefulStopOutcome> FadeOutAndStopAsync(
+        long generation, int timeoutMs = 400, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
 ///     <para>设备关闭与恢复的通用失败分类，不依赖具体平台类型。</para>
 ///     <para>Platform-neutral failure classification for device closing and recovery.</para>
 /// </summary>

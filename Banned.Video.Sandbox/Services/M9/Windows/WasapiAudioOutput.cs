@@ -20,14 +20,20 @@ internal readonly record struct WasapiOutputDiagnostics(
     bool Started,
     AudioPositionSnapshot LastSnapshot,
     WasapiFailureKind FailureKind,
-    string? LastError);
+    string? LastError,
+    AudioGracefulStopOutcome GracefulStopOutcome = AudioGracefulStopOutcome.NotAttempted);
 
 /// <summary><para>控制端串行提交命令，专用线程独占 COM 与环形缓冲读端。</para>
 /// <para>Serializes control commands while a dedicated thread owns COM and the ring reader.</para></summary>
-internal sealed class WasapiAudioOutput : IAudioOutput
+internal sealed class WasapiAudioOutput : IAudioOutput, IGracefulAudioStop
 {
     private const int TimeoutMs = 2000;
     private sealed class FormatBox(AudioFormat value) { public readonly AudioFormat Value = value; }
+    private sealed class FadeOutcomeBox(long generation, AudioGracefulStopOutcome outcome)
+    {
+        public readonly long Generation = generation;
+        public readonly AudioGracefulStopOutcome Outcome = outcome;
+    }
     private readonly Lock _gate = new();
     private readonly Func<ISharedEndpoint> _create;
     private readonly bool _muted;
@@ -40,10 +46,18 @@ internal sealed class WasapiAudioOutput : IAudioOutput
     private volatile PcmRingBuffer _ring = null!;
     private AudioGain _gain = null!;
     private byte[] _scratch = null!;
+    private byte[] _lastFrameBytes = null!;
     private volatile Action? _command;
+    private volatile TaskCompletionSource<AudioGracefulStopOutcome>? _pendingFade;
     private volatile Exception? _failure;
     private volatile bool _closing;
+    private volatile bool _fadingOut;
     private TaskCompletionSource? _drain;
+    private TaskCompletionSource<AudioGracefulStopOutcome>? _activeFade;
+    private TaskCompletionSource<AudioGracefulStopOutcome>? _fadeDone;
+    private int _fadeRemainingFrames;
+    private long _fadeTargetSubmitted;
+    private FadeOutcomeBox? _gracefulStopOutcome;
     private bool _running;
     private volatile bool _hasStarted;
     private int _openCount, _closeCount;
@@ -101,11 +115,17 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         {
             if (_thread != null || generation <= _generation) throw new InvalidOperationException();
             _endpoint = _create();
-            _generation = generation;
+            Volatile.Write(ref _generation, generation);
             _failure = null;
-            _closing = _running = false;
+            _closing = _fadingOut = _running = false;
             _command = null;
+            _pendingFade = null;
             _drain = null;
+            _activeFade = null;
+            _fadeDone = null;
+            _fadeRemainingFrames = 0;
+            _fadeTargetSubmitted = 0;
+            Volatile.Write(ref _gracefulStopOutcome, new FadeOutcomeBox(generation, AudioGracefulStopOutcome.NotAttempted));
             Volatile.Write(ref _statsSeq, 0);
             Volatile.Write(ref _accepted, 0);
             Volatile.Write(ref _consumed, 0);
@@ -138,6 +158,10 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         lock (_gate)
         {
             ReadWorkerCounters(out long consumed, out long submitted, out long underruns);
+            FadeOutcomeBox? outcomeBox = Volatile.Read(ref _gracefulStopOutcome);
+            AudioGracefulStopOutcome outcome = outcomeBox is not null && outcomeBox.Generation == _generation
+                ? outcomeBox.Outcome
+                : AudioGracefulStopOutcome.NotAttempted;
             return new WasapiOutputDiagnostics(
                 Volatile.Read(ref _openCount),
                 _closeCount,
@@ -150,7 +174,8 @@ internal sealed class WasapiAudioOutput : IAudioOutput
                 _hasStarted,
                 _lastSnapshot,
                 WasapiErrors.Classify(_failure),
-                _failure?.Message);
+                _failure?.Message,
+                outcome);
         }
     }
 
@@ -261,7 +286,7 @@ internal sealed class WasapiAudioOutput : IAudioOutput
             Require(block.Generation);
             if (block.Format != _ring.Format) throw new ArgumentException("Format mismatch.", nameof(block));
             var frames = block.GetFrames(frameOffset);
-            if (_drain is { Task.IsCompleted: false }) return default;
+            if (_fadingOut || _drain is { Task.IsCompleted: false }) return default;
             int written = _ring.Write(frames);
             Volatile.Write(ref _accepted, _accepted + written);
             return new AudioWriteResult(written);
@@ -337,6 +362,7 @@ internal sealed class WasapiAudioOutput : IAudioOutput
                 Stop();
                 _endpoint.Reset();
                 _ring.Discard();
+                _lastFrameBytes.AsSpan().Clear();
                 Volatile.Write(ref _accepted, 0);
                 _tail = 0;
                 PublishWorkerCounters(0, 0, _ring.UnderrunFrames);
@@ -380,6 +406,97 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         }
     }
 
+    /// <summary>
+    ///     <para>在单一统一超时预算内异步投递淡出命令（绝不阻塞 UI 线程）、按协商采样率连续线性淡出归零并等待播放头越过淡出末帧后停流；已静音、未运行或已故障时直接跳过。</para>
+    ///     <para>Asynchronously posts fade-out under a single unified timeout budget without blocking UI threads, continuously ramps to zero at the negotiated sample rate and stops after the playback head passes the faded tail.</para>
+    /// </summary>
+    public async ValueTask<AudioGracefulStopOutcome> FadeOutAndStopAsync(
+        long generation, int timeoutMs = 400, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutMs);
+        TaskCompletionSource<AudioGracefulStopOutcome> fadeDone;
+        lock (_gate)
+        {
+            if (_thread == null || generation != _generation || _closing)
+                return RecordGracefulStopOutcome(generation, AudioGracefulStopOutcome.SkippedNotRunning);
+            if (_failure != null)
+                return RecordGracefulStopOutcome(generation, AudioGracefulStopOutcome.SkippedFailed);
+            if (_activeFade is { } existing)
+            {
+                // 同代重复调用复用已有在途淡出任务，禁止覆盖导致前一个等待者超时。
+                fadeDone = existing;
+            }
+            else
+            {
+                if (_ring == null || _gain == null || !_running)
+                    return RecordGracefulStopOutcome(generation, AudioGracefulStopOutcome.SkippedNotRunning);
+                if (_muted || _gain.IsMuted || _gain.Volume <= 0f)
+                    return RecordGracefulStopOutcome(generation, AudioGracefulStopOutcome.SkippedMuted);
+
+                _fadingOut = true;
+                fadeDone = new TaskCompletionSource<AudioGracefulStopOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _activeFade = fadeDone;
+                _pendingFade = fadeDone;
+                _endpoint.Wake();
+            }
+        }
+
+        // 等待者超时/取消仅退出自身等待，不清除共享 _pendingFade（由工作线程或 CloseAsync 统一结算）。
+        try
+        {
+            AudioGracefulStopOutcome result = await fadeDone.Task
+                .WaitAsync(TimeSpan.FromMilliseconds(timeoutMs), cancellationToken)
+                .ConfigureAwait(false);
+            return RecordGracefulStopOutcome(generation, result);
+        }
+        catch (TimeoutException)
+        {
+            return RecordGracefulStopOutcome(generation, AudioGracefulStopOutcome.TimedOut);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return RecordGracefulStopOutcome(generation, AudioGracefulStopOutcome.TimedOut);
+        }
+        catch
+        {
+            return RecordGracefulStopOutcome(generation, AudioGracefulStopOutcome.Failed);
+        }
+    }
+
+    /// <summary>
+    ///     <para>在实时音频线程上启动线性淡出状态机（零锁零分配）。</para>
+    ///     <para>Starts the linear fade-out state machine on the real-time audio thread with zero locks and zero allocations.</para>
+    /// </summary>
+    private void BeginFadeOut(TaskCompletionSource<AudioGracefulStopOutcome> fadeDone)
+    {
+        if (!_running)
+        {
+            fadeDone.TrySetResult(AudioGracefulStopOutcome.SkippedNotRunning);
+            return;
+        }
+        // 复用 AudioGain 默认约 5 ms 线性渐变长度（按协商采样率计算），先提交淡出帧再等播放头越过尾帧。
+        _gain.Volume = 0f;
+        _fadeRemainingFrames = Math.Max(1, _ring.Format.SampleRate / 200);
+        _fadeTargetSubmitted = 0;
+        _fadeDone = fadeDone;
+    }
+
+    /// <summary>
+    ///     <para>无锁 CAS 按代次原子发布优雅淡出停止结果，保证旧代延迟写入绝不覆盖新代诊断。</para>
+    ///     <para>Atomically publishes the graceful stop outcome via lock-free CAS per generation so stale completions can never overwrite a newer generation.</para>
+    /// </summary>
+    private AudioGracefulStopOutcome RecordGracefulStopOutcome(long generation, AudioGracefulStopOutcome outcome)
+    {
+        while (true)
+        {
+            FadeOutcomeBox? current = Volatile.Read(ref _gracefulStopOutcome);
+            if (current is null || current.Generation != generation) return outcome;
+            var next = new FadeOutcomeBox(generation, outcome);
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _gracefulStopOutcome, next, current), current))
+                return outcome;
+        }
+    }
+
     /// <summary><para>只关闭匹配代次，等待所有者退出后释放事件和托管引用。</para>
     /// <para>Closes only a matching generation and releases event and managed references after owner exit.</para></summary>
     public ValueTask CloseAsync(long generation) => new(Task.Run(() =>
@@ -395,6 +512,8 @@ internal sealed class WasapiAudioOutput : IAudioOutput
                 var error = new TimeoutException("WASAPI worker still active.");
                 _failure ??= error;
                 _drain?.TrySetException(error);
+                _fadeDone?.TrySetResult(AudioGracefulStopOutcome.TimedOut);
+                Interlocked.Exchange(ref _pendingFade, null)?.TrySetResult(AudioGracefulStopOutcome.TimedOut);
                 throw error;
             }
             _endpoint.CloseEvent();
@@ -404,8 +523,11 @@ internal sealed class WasapiAudioOutput : IAudioOutput
             _ring = null!;
             _gain = null!;
             _scratch = null!;
+            _lastFrameBytes = null!;
             _endpoint = null!;
             _command = null;
+            _activeFade = null;
+            _pendingFade = null;
             if (_failure != null) throw new InvalidOperationException("Output terminated with an error.", _failure);
         }
     }));
@@ -419,6 +541,7 @@ internal sealed class WasapiAudioOutput : IAudioOutput
             var (format, frames) = _endpoint.Open();
             _capacity = frames;
             _scratch = new byte[checked(frames * format.BytesPerFrame)];
+            _lastFrameBytes = new byte[format.BytesPerFrame];
             _gain = new AudioGain(format, initiallyMuted: _muted);
             _ring = new PcmRingBuffer(format, Math.Max(1, format.SampleRate / 5));
             _negotiatedFormat = new FormatBox(format);
@@ -434,6 +557,8 @@ internal sealed class WasapiAudioOutput : IAudioOutput
                     action();
                     _command = null;
                 }
+                if (Interlocked.Exchange(ref _pendingFade, null) is { } pendingFade)
+                    BeginFadeOut(pendingFade);
                 if (_running && !_closing) Pump();
             }
         }
@@ -443,6 +568,8 @@ internal sealed class WasapiAudioOutput : IAudioOutput
             _failure = error;
             ready.TrySetException(error);
             _drain?.TrySetException(error);
+            _fadeDone?.TrySetResult(AudioGracefulStopOutcome.Failed);
+            Interlocked.Exchange(ref _pendingFade, null)?.TrySetResult(AudioGracefulStopOutcome.Failed);
         }
         finally
         {
@@ -455,6 +582,8 @@ internal sealed class WasapiAudioOutput : IAudioOutput
                 _failure ??= error;
             }
             _drain?.TrySetCanceled();
+            _fadeDone?.TrySetResult(AudioGracefulStopOutcome.SkippedNotRunning);
+            Interlocked.Exchange(ref _pendingFade, null)?.TrySetResult(AudioGracefulStopOutcome.SkippedNotRunning);
             try
             {
                 _endpoint.Release();
@@ -479,10 +608,31 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         _drain.TrySetResult();
     }
 
-    /// <summary><para>根据设备空位填充预分配缓冲，记录最后有效帧的设备坐标。</para>
-    /// <para>Fills preallocated storage up to available space and tracks the device coordinate of the last content frame.</para></summary>
+    /// <summary>
+    ///     <para>检查设备播放头是否已越过淡出尾帧，确认后停流并唤醒优雅淡出等待者。</para>
+    ///     <para>Checks whether the playback head has passed the faded tail, stopping the stream and completing the fade waiter once confirmed.</para>
+    /// </summary>
+    private void CheckFadeComplete()
+    {
+        if (_fadeDone is not { Task.IsCompleted: false } || _fadeRemainingFrames > 0) return;
+        AudioPositionSnapshot sample = _endpoint.Position(_generation, _ring.UnderrunFrames);
+        if (!sample.IsValid ||
+            AudioPositionMath.Scale(sample.Position, sample.Frequency, _ring.Format.SampleRate) < _fadeTargetSubmitted)
+            return;
+        Stop();
+        _fadeDone.TrySetResult(AudioGracefulStopOutcome.Applied);
+        _fadeDone = null;
+    }
+
+    /// <summary><para>根据设备空位填充预分配缓冲，记录最后有效帧的设备坐标与末帧样本值。</para>
+    /// <para>Fills preallocated storage up to available space and tracks the device coordinate and last valid sample frame.</para></summary>
     private void Pump()
     {
+        if (_fadeDone is { Task.IsCompleted: false })
+        {
+            PumpFadeOut();
+            return;
+        }
         if (_drain is { Task.IsCompleted: false } && _accepted == _consumed)
         {
             CheckTail();
@@ -492,13 +642,57 @@ internal sealed class WasapiAudioOutput : IAudioOutput
         if (frames <= 0) return;
         if (_drain is { Task.IsCompleted: false }) frames = (int)Math.Min(frames, _accepted - _consumed);
         if (frames == 0) return;
-        var bytes = _scratch.AsSpan(0, frames * _ring.Format.BytesPerFrame);
+        int bytesPerFrame = _ring.Format.BytesPerFrame;
+        var bytes = _scratch.AsSpan(0, frames * bytesPerFrame);
         var result = _ring.Read(bytes);
+        // 缓存实际提交缓冲（含补零欠载）的最后一帧，防止部分欠载后再淡出时复活旧的非零样本。
+        bytes.Slice((frames - 1) * bytesPerFrame, bytesPerFrame).CopyTo(_lastFrameBytes);
         _gain.Apply(bytes);
         _endpoint.Submit(_scratch, frames);
         long nextConsumed = _consumed + result.ContentFrames;
         if (result.ContentFrames > 0) _tail = _submitted + result.ContentFrames;
         long nextSubmitted = _submitted + frames;
         PublishWorkerCounters(nextConsumed, nextSubmitted, _ring.UnderrunFrames);
+    }
+
+    /// <summary>
+    ///     <para>在实时音频线程上推进连续线性淡出提交：环缓冲不足时用末有效样本延拓后经 AudioGain 衰减至 0（不计入欠载），送完后持续补静音直至播放头确认越过尾帧再停流。</para>
+    ///     <para>Advances continuous linear fade-out on the real-time thread: extends ring shortfall with the last valid frame before AudioGain attenuation without counting underruns, then feeds silence until playback head passes the faded tail.</para>
+    /// </summary>
+    private void PumpFadeOut()
+    {
+        if (_fadeRemainingFrames > 0)
+        {
+            int frames = _capacity - _endpoint.Padding();
+            if (frames <= 0) return;
+            int bytesPerFrame = _ring.Format.BytesPerFrame;
+            var bytes = _scratch.AsSpan(0, frames * bytesPerFrame);
+            int readFrames = _ring.ReadAvailable(bytes);
+            if (readFrames > 0)
+                bytes.Slice((readFrames - 1) * bytesPerFrame, bytesPerFrame).CopyTo(_lastFrameBytes);
+            for (int f = readFrames; f < frames; f++)
+                _lastFrameBytes.AsSpan().CopyTo(bytes.Slice(f * bytesPerFrame, bytesPerFrame));
+            _gain.Apply(bytes);
+            _endpoint.Submit(_scratch, frames);
+            long nextConsumed = _consumed + readFrames;
+            long nextSubmitted = _submitted + frames;
+            PublishWorkerCounters(nextConsumed, nextSubmitted, _ring.UnderrunFrames);
+            _fadeRemainingFrames = Math.Max(0, _fadeRemainingFrames - frames);
+            if (_fadeRemainingFrames == 0)
+            {
+                _fadeTargetSubmitted = nextSubmitted;
+                CheckFadeComplete();
+            }
+            return;
+        }
+
+        CheckFadeComplete();
+        if (_fadeDone is not { Task.IsCompleted: false }) return;
+        int silenceFrames = _capacity - _endpoint.Padding();
+        if (silenceFrames <= 0) return;
+        var silence = _scratch.AsSpan(0, silenceFrames * _ring.Format.BytesPerFrame);
+        silence.Clear();
+        _endpoint.Submit(_scratch, silenceFrames);
+        PublishWorkerCounters(_consumed, _submitted + silenceFrames, _ring.UnderrunFrames);
     }
 }

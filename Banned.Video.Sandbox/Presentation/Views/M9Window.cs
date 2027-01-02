@@ -512,61 +512,91 @@ internal sealed class M9Window : Window, IVideoFrameTick
         _view.SetRenderPaused(true);
         await Dispatcher.Yield();
 
-        _view.FrameTick = null;
         TimeSpan limit = TimeSpan.FromSeconds(15);
         bool workersExited = true;
-        if (_session is not null)
-        {
-            _session.Cancel();
-            const int maxCloseAttempts = 3;
-            for (int attempt = 1; attempt <= maxCloseAttempts; attempt++)
+        await M9PlaybackRun.RunShutdownSequenceAsync(
+            _terminal,
+            _arguments.Muted,
+            _failure,
+            gracefulFadeOutAsync: async () =>
             {
-                Task disposeTask = _session.DisposeAsync().AsTask();
-                try
+                if (_session is null) return;
+                AudioGracefulStopOutcome outcome = await _session.GracefulStopAudioAsync(timeoutMs: 400);
+                if (M9PlaybackRun.IsGracefulFadeOutFailure(outcome))
                 {
-                    await disposeTask.WaitAsync(limit);
-                    workersExited = true;
-                    break;
+                    _failureStage ??= "AudioFadeOut";
+                    _failure = CombineFailure(_failure, $"Graceful audio fade-out failed ({outcome}).");
                 }
-                catch (TimeoutException error)
+            },
+            disposeSessionAsync: async () =>
+            {
+                if (_session is null) return;
+                _session.Cancel();
+                const int maxCloseAttempts = 3;
+                for (int attempt = 1; attempt <= maxCloseAttempts; attempt++)
                 {
-                    // 仅当 disposeTask 自身因设备关闭超时而 Faulted 时才可重试；外层 WaitAsync 超时保留原在途任务，禁止重叠关闭。
-                    workersExited = false;
-                    bool isInternalCloseTimeout = disposeTask.IsFaulted && IsCloseTimeout(disposeTask.Exception);
-                    if (!isInternalCloseTimeout || attempt == maxCloseAttempts)
+                    Task disposeTask = _session.DisposeAsync().AsTask();
+                    try
                     {
+                        await disposeTask.WaitAsync(limit);
+                        workersExited = true;
+                        break;
+                    }
+                    catch (TimeoutException error)
+                    {
+                        // 仅当 disposeTask 自身因设备关闭超时而 Faulted 时才可重试；外层 WaitAsync 超时保留原在途任务，禁止重叠关闭。
+                        workersExited = false;
+                        bool isInternalCloseTimeout = disposeTask.IsFaulted && IsCloseTimeout(disposeTask.Exception);
+                        if (!isInternalCloseTimeout || attempt == maxCloseAttempts)
+                        {
+                            _failureStage ??= "SessionCleanup";
+                            _failure = CombineFailure(_failure, $"Session cleanup timeout (attempt {attempt}/{maxCloseAttempts}): {error.Message}");
+                            break;
+                        }
+                    }
+                    catch (Exception error)
+                    {
+                        workersExited = false;
                         _failureStage ??= "SessionCleanup";
-                        _failure = CombineFailure(_failure, $"Session cleanup timeout (attempt {attempt}/{maxCloseAttempts}): {error.Message}");
+                        _failure = CombineFailure(_failure, $"Session cleanup: {error.Message}");
                         break;
                     }
                 }
+            },
+            drainAndDetachPresentationAsync: async () =>
+            {
+                CaptureValidation();
+                try
+                {
+                    await _view.BeginShutdownDrain().WaitAsync(limit);
+                    if (_engine.IsSharedTargetAttached || _engine.IsReadbackTargetAttached)
+                        throw new InvalidOperationException("Composition target still attached.");
+                    CaptureValidation();
+                    return true;
+                }
                 catch (Exception error)
                 {
-                    workersExited = false;
-                    _failureStage ??= "SessionCleanup";
-                    _failure = CombineFailure(_failure, $"Session cleanup: {error.Message}");
-                    break;
+                    _failureStage ??= "EngineCleanup";
+                    _failure = CombineFailure(_failure, $"Presentation drain: {error.Message}");
+                    _view.AbandonForProcessExit();
+                    return false;
                 }
-            }
-        }
-
-        CaptureValidation();
-        try
-        {
-            await _view.BeginShutdownDrain().WaitAsync(limit);
-            if (_engine.IsSharedTargetAttached || _engine.IsReadbackTargetAttached)
-                throw new InvalidOperationException("Composition target still attached.");
-            CaptureValidation();
-            await Task.Run(_engine.Dispose).WaitAsync(limit);
-            CaptureValidation();
-            if (_engine.IsInitialized) _failure ??= "Engine disposal incomplete.";
-        }
-        catch (Exception error)
-        {
-            _failureStage ??= "EngineCleanup";
-            _failure = $"{_failure} Engine cleanup: {error.Message}".Trim();
-            _view.AbandonForProcessExit();
-        }
+            },
+            clearFrameTick: () => _view.FrameTick = null,
+            disposeEngineAsync: async () =>
+            {
+                try
+                {
+                    await Task.Run(_engine.Dispose).WaitAsync(limit);
+                    CaptureValidation();
+                    if (_engine.IsInitialized) _failure = CombineFailure(_failure, "Engine disposal incomplete.");
+                }
+                catch (Exception error)
+                {
+                    _failureStage ??= "EngineCleanup";
+                    _failure = CombineFailure(_failure, $"Engine cleanup: {error.Message}");
+                }
+            });
 
         VerifyInvariants(workersExited);
         int exitCode = M9PlaybackRun.ResolveExitCode(_terminal, _failure);
