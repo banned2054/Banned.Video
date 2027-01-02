@@ -207,6 +207,45 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     internal string? OriginDiagnostic { get { lock (_gate) return _startup.OriginDiagnostic; } }
 
     /// <summary>
+    ///     <para>共同原点提交原因。</para>
+    ///     <para>Reason why the shared origin was committed.</para>
+    /// </summary>
+    internal OriginCommitReason OriginCommitReason
+    {
+        get { lock (_gate) return !_started ? OriginCommitReason.None : _hasAudio ? _startup.CommitReason : OriginCommitReason.SingleTrackVideoOnly; }
+    }
+
+    /// <summary>
+    ///     <para>提交瞬间暂存的视频帧数。</para>
+    ///     <para>Number of staged video frames at startup commit.</para>
+    /// </summary>
+    internal int StagedVideoFramesAtCommit { get { lock (_gate) return _startup.StagedVideoFramesAtCommit; } }
+
+    /// <summary>
+    ///     <para>提交瞬间暂存的音频块数。</para>
+    ///     <para>Number of staged audio blocks at startup commit.</para>
+    /// </summary>
+    internal int StagedAudioBlocksAtCommit { get { lock (_gate) return _startup.StagedAudioBlocksAtCommit; } }
+
+    /// <summary>
+    ///     <para>提交瞬间是否已观察到真实视频有效时间戳。</para>
+    ///     <para>Whether an actual valid video PTS was observed at startup commit.</para>
+    /// </summary>
+    internal bool VideoPtsObservedAtCommit { get { lock (_gate) return _startup.VideoPtsObservedAtCommit; } }
+
+    /// <summary>
+    ///     <para>提交瞬间是否已观察到真实音频有效时间戳。</para>
+    ///     <para>Whether an actual valid audio PTS was observed at startup commit.</para>
+    /// </summary>
+    internal bool AudioPtsObservedAtCommit { get { lock (_gate) return _startup.AudioPtsObservedAtCommit; } }
+
+    /// <summary>
+    ///     <para>启动后迟到轨首个真实有效时间到达且未打破原点时为真。</para>
+    ///     <para>True when a late-arriving track verified the committed origin after startup without breaking it.</para>
+    /// </summary>
+    internal bool OriginVerifiedAfterStartup { get { lock (_gate) return _startup.OriginVerifiedAfterStartup; } }
+
+    /// <summary>
     ///     <para>当前音频协调器；纯视频或尚未启动时为空。</para>
     ///     <para>Active audio coordinator, or null when video-only or before startup.</para>
     /// </summary>
@@ -292,8 +331,15 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     ///     <para>由呈现线程按节拍推进音频协调与视频调度；受在途计数保护，停止或故障后拒绝新请求。</para>
     ///     <para>Advances audio coordination and video scheduling on the presenter tick under an in-flight barrier, refusing new work once stopping or faulted.</para>
     /// </summary>
-    internal PlaybackTickResult Tick()
+    internal PlaybackTickResult Tick() => Tick(out _);
+
+    /// <summary>
+    ///     <para>由呈现线程按节拍推进音频协调与视频调度，并输出本次节拍专属的设备位置查询耗时（未查询时为 NaN）。</para>
+    ///     <para>Advances audio coordination and video scheduling on the presenter tick and outputs this tick's exclusive device position query duration (NaN when unsampled).</para>
+    /// </summary>
+    internal PlaybackTickResult Tick(out double audioQueryMs)
     {
+        audioQueryMs = double.NaN;
         AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator;
         PlaybackCore<DecodedVideoFrame>? videoCore;
         lock (_gate)
@@ -309,7 +355,7 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
             {
                 if (_startup.HasPendingAudioFast)
                     _startup.TryPumpAudio(coordinator, AudioGeneration, _audioWriteGate, _gate, IsStoppingLocked);
-                return coordinator.Tick();
+                return coordinator.Tick(out audioQueryMs);
             }
             return videoCore is not null
                 ? videoCore.Tick()

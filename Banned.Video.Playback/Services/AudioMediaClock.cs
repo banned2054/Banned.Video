@@ -111,6 +111,45 @@ internal sealed class AudioMediaClock : IMediaClockSource
     }
 
     /// <summary>
+    ///     <para>无副作用只读快照：返回当前媒体时间与时钟状态，绝不推进内部媒体时间或触发状态迁移。</para>
+    ///     <para>Side-effect-free read-only snapshot returning current media time and state without advancing internal state or triggering transitions.</para>
+    /// </summary>
+    internal bool TryPeekMediaTicks(out long ticks, out AudioClockState state)
+    {
+        state = State;
+        if (_segments.Count == 0 && state != AudioClockState.Monotonic)
+        {
+            ticks = 0;
+            return false;
+        }
+        if (state == AudioClockState.Monotonic)
+        {
+            long age = _clock.Now - _sampleTime;
+            ticks = _handoffPaused ? _media : checked(_media + age);
+            return true;
+        }
+        if (state == AudioClockState.Paused)
+        {
+            ticks = _media;
+            return true;
+        }
+        if (state != AudioClockState.Running)
+        {
+            ticks = _media;
+            return false;
+        }
+        Int128 runningAge = (Int128)_clock.Now - _sampleTime;
+        if (runningAge < 0 || runningAge > _timeout)
+        {
+            ticks = _media;
+            return false;
+        }
+        long frame = (long)Int128.Min(_sampleLimit, _sampleFrame + runningAge * _tail.SampleRate / Second);
+        ticks = Math.Max(_media, Map(frame));
+        return true;
+    }
+
+    /// <summary>
     ///     <para>不连续后须显式建立新映射。</para>
     ///     <para>A discontinuity requires an explicit new mapping.</para>
     /// </summary>

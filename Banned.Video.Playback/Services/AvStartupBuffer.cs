@@ -5,6 +5,55 @@ using Banned.Video.Playback.Models;
 namespace Banned.Video.Playback.Services;
 
 /// <summary>
+///     <para>双轨共同原点提交原因分类，用于诊断是否因暂存触顶或单轨提前结束而提交。</para>
+///     <para>Reason why the shared origin was committed, diagnosing staging-cap or single-track EOF commits.</para>
+/// </summary>
+internal enum OriginCommitReason
+{
+    /// <summary>
+    ///     <para>尚未提交。</para>
+    ///     <para>Not yet committed.</para>
+    /// </summary>
+    None,
+
+    /// <summary>
+    ///     <para>音视频双轨均已观察到首帧/首块。</para>
+    ///     <para>Both video and audio tracks observed their first frame/block.</para>
+    /// </summary>
+    BothTracksObserved,
+
+    /// <summary>
+    ///     <para>视频启动暂存触及容量上限提前提交。</para>
+    ///     <para>Committed early because video startup staging reached capacity.</para>
+    /// </summary>
+    VideoStagingCap,
+
+    /// <summary>
+    ///     <para>音频启动暂存触及容量上限提前提交。</para>
+    ///     <para>Committed early because audio startup staging reached capacity.</para>
+    /// </summary>
+    AudioStagingCap,
+
+    /// <summary>
+    ///     <para>视频在首块音频到达前即正常 EOF。</para>
+    ///     <para>Video reached normal EOF before audio arrived.</para>
+    /// </summary>
+    VideoEofBeforeAudio,
+
+    /// <summary>
+    ///     <para>音频在首帧视频到达前即正常 EOF。</para>
+    ///     <para>Audio reached normal EOF before video arrived.</para>
+    /// </summary>
+    AudioEofBeforeVideo,
+
+    /// <summary>
+    ///     <para>无音轨纯视频单轨启动。</para>
+    ///     <para>Single-track video-only startup without audio.</para>
+    /// </summary>
+    SingleTrackVideoOnly
+}
+
+/// <summary>
 ///     <para>双轨会话内部的阶段观察点，仅供离线测试同步并发交错场景。</para>
 ///     <para>Internal stage observation points of a dual-track session for deterministic offline concurrency tests.</para>
 /// </summary>
@@ -146,6 +195,42 @@ internal sealed class AvStartupBuffer
     internal string? OriginDiagnostic => _originDiagnostic;
 
     /// <summary>
+    ///     <para>共同原点提交原因。</para>
+    ///     <para>Reason why the shared origin was committed.</para>
+    /// </summary>
+    internal OriginCommitReason CommitReason { get; private set; }
+
+    /// <summary>
+    ///     <para>提交瞬间暂存的视频帧数。</para>
+    ///     <para>Number of staged video frames at commit time.</para>
+    /// </summary>
+    internal int StagedVideoFramesAtCommit { get; private set; }
+
+    /// <summary>
+    ///     <para>提交瞬间暂存的音频块数。</para>
+    ///     <para>Number of staged audio blocks at commit time.</para>
+    /// </summary>
+    internal int StagedAudioBlocksAtCommit { get; private set; }
+
+    /// <summary>
+    ///     <para>提交瞬间是否已观察到真实视频有效时间戳。</para>
+    ///     <para>Whether an actual valid video PTS was observed at commit time.</para>
+    /// </summary>
+    internal bool VideoPtsObservedAtCommit { get; private set; }
+
+    /// <summary>
+    ///     <para>提交瞬间是否已观察到真实音频有效时间戳。</para>
+    ///     <para>Whether an actual valid audio PTS was observed at commit time.</para>
+    /// </summary>
+    internal bool AudioPtsObservedAtCommit { get; private set; }
+
+    /// <summary>
+    ///     <para>启动后迟到轨首个真实有效时间到达且不早于已提交原点时为真（不重写原点）。</para>
+    ///     <para>True once a late-arriving track delivers its first valid PTS at or after the committed origin without rewriting the origin.</para>
+    /// </summary>
+    internal bool OriginVerifiedAfterStartup { get; private set; }
+
+    /// <summary>
     ///     <para>记录解复用打开后提取的容器与双轨元数据候选起点。</para>
     ///     <para>Records container and per-track metadata start candidates extracted on demux open.</para>
     /// </summary>
@@ -206,6 +291,11 @@ internal sealed class AvStartupBuffer
     /// </summary>
     internal long Commit(AvVideoFrameSource videoSource, bool isStopping)
     {
+        StagedVideoFramesAtCommit = _stagedVideo.Count;
+        StagedAudioBlocksAtCommit = _stagedAudio.Count;
+        VideoPtsObservedAtCommit = _actualVideoPtsTicks.HasValue;
+        AudioPtsObservedAtCommit = _actualAudioPtsTicks.HasValue;
+        CommitReason = ResolveCommitReason();
         _originTicks = ComputeOriginTicks();
         while (_stagedVideo.TryDequeue(out DecodedVideoFrame? staged))
         {
@@ -304,16 +394,45 @@ internal sealed class AvStartupBuffer
     }
 
     /// <summary>
-    ///     <para>记录启动后出现的早于共同原点的有效时间戳，保留可诊断信息而非静默截断。</para>
-    ///     <para>Records valid timestamps arriving after startup that precede the origin for diagnostics rather than silent truncation.</para>
+    ///     <para>记录启动后出现的有效时间戳：若早于共同原点则计入迟到诊断；若补齐提交时缺失轨且不早于原点则标记后验验证通过（不重写原点）。</para>
+    ///     <para>Records valid timestamps after startup: flags late earlier timestamps or marks post-startup origin verification when a missing track arrives at or after origin without rewriting it.</para>
     /// </summary>
     internal void RecordLateEarlierPts(long ptsTicks, string track)
     {
-        if (!_committed || ptsTicks >= _originTicks) return;
-        _earlierPtsAfterStartCount++;
-        if (_earliestLatePtsTicks is null || ptsTicks < _earliestLatePtsTicks.Value)
-            _earliestLatePtsTicks = ptsTicks;
-        _originDiagnostic = $"Observed earlier {track} PTS ({ptsTicks}) after origin ({_originTicks}) was committed.";
+        if (!_committed) return;
+        if (track == "video" && _actualVideoPtsTicks is null) _actualVideoPtsTicks = ptsTicks;
+        else if (track == "audio" && _actualAudioPtsTicks is null) _actualAudioPtsTicks = ptsTicks;
+
+        if (ptsTicks < _originTicks)
+        {
+            _earlierPtsAfterStartCount++;
+            if (_earliestLatePtsTicks is null || ptsTicks < _earliestLatePtsTicks.Value)
+                _earliestLatePtsTicks = ptsTicks;
+            _originDiagnostic = $"Observed earlier {track} PTS ({ptsTicks}) after origin ({_originTicks}) was committed.";
+            OriginVerifiedAfterStartup = false;
+            return;
+        }
+        if ((!VideoPtsObservedAtCommit || !AudioPtsObservedAtCommit) &&
+            _earlierPtsAfterStartCount == 0 &&
+            _actualVideoPtsTicks.HasValue &&
+            _actualAudioPtsTicks.HasValue)
+            OriginVerifiedAfterStartup = true;
+    }
+
+    /// <summary>
+    ///     <para>根据启动提交瞬间的双轨观察与暂存计数判定提交原因。</para>
+    ///     <para>Determines the origin commit reason from track observations and staging counts at commit time.</para>
+    /// </summary>
+    private OriginCommitReason ResolveCommitReason()
+    {
+        if (_videoEofBeforeStart && !_sawVideoFrame) return OriginCommitReason.VideoEofBeforeAudio;
+        if (_audioEofBeforeStart && !_sawAudioBlock) return OriginCommitReason.AudioEofBeforeVideo;
+        if (_sawVideoFrame && _sawAudioBlock) return OriginCommitReason.BothTracksObserved;
+        if (_videoEofBeforeStart && !_sawAudioBlock) return OriginCommitReason.VideoEofBeforeAudio;
+        if (_audioEofBeforeStart && !_sawVideoFrame) return OriginCommitReason.AudioEofBeforeVideo;
+        if (_stagedVideo.Count >= _videoCapacity) return OriginCommitReason.VideoStagingCap;
+        if (_stagedAudio.Count >= _audioLimit) return OriginCommitReason.AudioStagingCap;
+        return OriginCommitReason.BothTracksObserved;
     }
 
     /// <summary>

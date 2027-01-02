@@ -1,4 +1,5 @@
 using Banned.Video.Playback.Models;
+using System.Diagnostics;
 
 namespace Banned.Video.Playback.Services;
 
@@ -184,13 +185,15 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     }
 
     /// <summary>
-    ///     <para>仅采信本代实测位置，欠载补零不计入内容。</para>
-    ///     <para>Trusts measured positions of this generation only and excludes underrun silence.</para>
+    ///     <para>仅采信本代实测位置，欠载补零不计入内容，并返回本次设备快照查询耗时（Stopwatch 刻度）。</para>
+    ///     <para>Trusts measured positions of this generation only, excludes underrun silence and returns this snapshot query duration in Stopwatch ticks.</para>
     /// </summary>
-    private void Sample()
+    private long Sample()
     {
+        long queryStart = Stopwatch.GetTimestamp();
         var sample = _output.GetPositionSnapshot(_generation);
-        if (sample.DeviceGeneration != _generation) return;
+        long queryElapsed = Stopwatch.GetTimestamp() - queryStart;
+        if (sample.DeviceGeneration != _generation) return queryElapsed;
         if (sample.UnderrunFrames > _zeros)
         {
             _clock.Append(new(_generation, _format.SampleRate, _sent - _deviceBase + _zeros,
@@ -206,7 +209,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
         if (!_clock.Update(sample, _running))
         {
             if (_clock.NeedsReanchor) throw new InvalidOperationException($"Audio clock: {_clock.State}");
-            return;
+            return queryElapsed;
         }
 
         _confirmed = _deviceBase + _clock.MeasuredContentFrames;
@@ -218,32 +221,46 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
             _clock.PauseHandoff(_paused || _blocked);
             Video.AllowEnd();
         }
+        return queryElapsed;
     }
 
     /// <summary>
     ///     <para>推进重放、预缓冲、自然排空和视频调度。</para>
     ///     <para>Advances replay, prebuffering, natural drain and video scheduling.</para>
     /// </summary>
-    internal PlaybackTickResult Tick()
+    internal PlaybackTickResult Tick() => Tick(out _);
+
+    /// <summary>
+    ///     <para>推进重放、预缓冲、自然排空和视频调度，并输出本次节拍专属的设备位置查询耗时（未查询时为 NaN）。</para>
+    ///     <para>Advances replay, prebuffering, natural drain and video scheduling while reporting this tick's exclusive device position query duration (NaN if none).</para>
+    /// </summary>
+    internal PlaybackTickResult Tick(out double audioQueryMs)
     {
+        long queryTicks = -1;
         lock (_gate)
         {
             _stop.Token.ThrowIfCancellationRequested();
             if (!_lost && !_done && !_paused && !_blocked)
             {
-                if (_running) Sample();
-                if (!_done) Pump();
+                if (_running) queryTicks = Sample();
+                if (!_done)
+                {
+                    long pumpQuery = Pump();
+                    if (pumpQuery >= 0) queryTicks = queryTicks >= 0 ? queryTicks + pumpQuery : pumpQuery;
+                }
             }
+            audioQueryMs = queryTicks >= 0 ? queryTicks * 1000.0 / Stopwatch.Frequency : double.NaN;
             return Video.Tick();
         }
     }
 
     /// <summary>
-    ///     <para>首帧就绪且已缓存八十毫秒或到达短尾时启动。</para>
-    ///     <para>Starts with video ready and eighty milliseconds buffered or a short tail.</para>
+    ///     <para>首帧就绪且已缓存八十毫秒或到达短尾时启动，返回本次触发的设备位置查询耗时（未查询时为 -1）。</para>
+    ///     <para>Starts with video ready and eighty milliseconds buffered or a short tail, returning device query ticks or -1 when unsampled.</para>
     /// </summary>
-    private void Pump()
+    private long Pump()
     {
+        long queryTicks = -1;
         if (_replay != null)
         {
             int accepted = _output.TryWrite(_replay, _offset).AcceptedFrames;
@@ -258,8 +275,8 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
         bool tail = _eof && _replay == null;
         if (!_running)
         {
-            if (Video.Statistics.FramesEnqueued == 0 && !Video.ProducerDone) return;
-            if (_buffering && !tail && (_sent - _confirmed) * 1000 < 80L * _format.SampleRate) return;
+            if (Video.Statistics.FramesEnqueued == 0 && !Video.ProducerDone) return -1;
+            if (_buffering && !tail && (_sent - _confirmed) * 1000 < 80L * _format.SampleRate) return -1;
             if (!_mapped)
             {
                 long count = _sent - _deviceBase;
@@ -268,7 +285,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
                     _clock.StartMonotonic(_written == 0 ? 0 : Pts(_confirmed) - _clock.OriginTicks);
                     _done = true;
                     Video.AllowEnd();
-                    return;
+                    return -1;
                 }
                 _clock.Reanchor(new(_generation, _format.SampleRate, 0, count, Pts(_deviceBase),
                                     Pts(_sent) - Pts(_deviceBase)));
@@ -277,7 +294,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
             _output.Start(_generation);
             _buffering = false;
             _running = true;
-            Sample();
+            queryTicks = Sample();
         }
         if (tail && !_done)
         {
@@ -286,9 +303,11 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
             if (_drain.IsCompleted)
             {
                 _drain.GetAwaiter().GetResult();
-                Sample();
+                long tailQuery = Sample();
+                queryTicks = queryTicks >= 0 ? queryTicks + tailQuery : tailQuery;
             }
         }
+        return queryTicks;
     }
 
     /// <summary>
@@ -373,6 +392,15 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     internal bool AudioDrained
     {
         get { lock (_gate) return _done; }
+    }
+
+    /// <summary>
+    ///     <para>无副作用只读窥视相对共同原点的当前媒体时间与时钟状态，绝不推进时钟或触发超时迁移。</para>
+    ///     <para>Peeks current media time relative to the shared origin and clock state without side effects or state transitions.</para>
+    /// </summary>
+    internal bool TryPeekMediaTicks(out long ticks, out AudioClockState state)
+    {
+        lock (_gate) return _clock.TryPeekMediaTicks(out ticks, out state);
     }
 
     /// <summary>
