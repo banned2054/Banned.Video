@@ -12,6 +12,12 @@ namespace Banned.Video.Sandbox;
 internal static class Program
 {
     /// <summary>
+    ///     <para>已通过校验的 M9 桌面播放参数。</para>
+    ///     <para>Validated M9 desktop playback arguments.</para>
+    /// </summary>
+    internal static M9PlayArguments? M9WindowArguments { get; private set; }
+
+    /// <summary>
     ///     <para>已通过校验的窗口播放参数。</para>
     ///     <para>Validated window playback arguments.</para>
     /// </summary>
@@ -76,6 +82,31 @@ internal static class Program
     {
         if (args is ["--m9-wasapi-silent"] && OperatingSystem.IsWindows())
             return Services.M9.Windows.WasapiAudioOutput.ProbeAsync().GetAwaiter().GetResult();
+
+        if (M9Arguments.IsRequested(args))
+        {
+            M9ArgumentResult parsed = M9Arguments.Parse(args);
+            if (!parsed.Succeeded)
+            {
+                Console.Error.WriteLine(parsed.Error.Message);
+                return Services.M9.M9PlaybackRun.ArgumentsRejectedExitCode;
+            }
+            if (!OperatingSystem.IsWindows())
+            {
+                Console.Error.WriteLine("--m9-play 目前仅支持 Windows WASAPI 桌面播放。 / --m9-play is currently supported on Windows WASAPI only.");
+                return Services.M9.M9PlaybackRun.ArgumentsRejectedExitCode;
+            }
+            M9ArgumentResult validated = M9Arguments.Validate(parsed.Arguments!);
+            if (!validated.Succeeded)
+            {
+                Console.Error.WriteLine(validated.Error.Message);
+                return Services.M9.M9PlaybackRun.ArgumentsRejectedExitCode;
+            }
+            M9WindowArguments = validated.Arguments;
+            SelfTestExitCode = Services.M9.M9PlaybackRun.RunFailedExitCode;
+            int exitCode = BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+            return exitCode == 0 ? SelfTestExitCode : exitCode;
+        }
 
         if (M8Arguments.IsRequested(args))
         {
