@@ -190,3 +190,10 @@ dotnet test Banned.Video.Tests/Banned.Video.Tests.csproj -c Debug --no-build --f
 - `VideoView` 保留默认 `16 ms` 定时器间隔不变；新增实例级 `internal SetRenderInterval(TimeSpan)`（校验 UI 线程及正值，直接更新内部 `_renderTimer.Interval`，不新建定时器、不改优先级、不修改系统计时器 `timeBeginPeriod`）与零分配 `TryConsumeRenderTimerGapMs(out double)`（仅记录自动定时器原始回调间隔，手动 `RenderSingleFrame()` 不计入，暂停/恢复/脱离/重挂接重置采样基准）。
 - `M9Window` 仅在自身实例加入可视树前配置 `8 ms` 渲染节拍，并将 `requestedRenderIntervalMs` 与 `diagnostics.renderTimerGap`（与 `tickGap` 分开统计）写入终态报告，供 `--muted` A/B 实测评估 `dueToSubmit` / `submitToDelivered` 长尾改善；不改变音频时钟、不提前提交帧。
 
+### 9.14b 实时双流接入 `WasapiRouteController` 契约与锁序
+
+- `Playback` 层保持零 WASAPI 依赖：通过 `IAudioRouteHandler`（`Attach` / `TryHandleOutputError` / `StopAsync`）与 `AudioFormatUnavailableException` 解耦；Windows 侧由 `WasapiRouteSessionHost` 封装 `WasapiRouteController`、故障回调派发、在途续体排空与只读诊断 `WasapiRouteDiagnostics`。
+- 严格遵守 7 级无环锁序：`WasapiRouteController._recovery` (`L1`) < `WasapiRouteController._gate` / `WasapiRouteSessionHost._gate` (`L2`) < `AvPlaybackSession._audioWriteGate` (`L3`) < `AvPlaybackSession._gate` (`L4`) < `AudioPlaybackCoordinator._gate` (`L5`) < `PlaybackCore._gate` / `MediaAvReader._gate` (`L6`) < `WasapiAudioOutput._gate` (`L7`)。
+- `AvPlaybackSession` 在 `L4` 外构造协调器并绑定路由宿主，在 `L4` 外先 `StopRouteRecoveryAsync()` 再销毁；写入路径按 `(Generation, Format, ReadyForWrite)` 适配音频块（同代同格式零拷贝、同采样率格式变化经缓存 `AudioResampler` 转换、跨采样率立即按 `FormatUnavailable` 终止）；音频 EOF 仅在 `TryFinishAudio` 返回 `true` 后才清除待发标志。
+- 延后边界：系统默认设备热切换的主动 COM `IMMNotificationClient` 监听留待后续批次，本批通过 `WasapiAudioOutput.SetFaultHandler`（`AUDCLNT_E_DEVICE_INVALIDATED`）与 `WasapiRouteSessionHost.NotifyRouteChanged` 覆盖路由切换与离线验证。
+
