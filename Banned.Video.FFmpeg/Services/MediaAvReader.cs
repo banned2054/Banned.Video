@@ -43,6 +43,8 @@ internal sealed class MediaAvReader : IDisposable
     private volatile MediaAudioDecoder? _activeAudioDecoder;
     private AudioSourceInfo? _finalAudioSource;
     private long _finalAudioFormatChangeCount;
+    private long _finalAudioTimestampReanchorCount;
+    private long _finalAudioMaxTimestampResidualTicks;
     private ExceptionDispatchInfo? _fault;
     private long _audioPackets;
 
@@ -115,6 +117,34 @@ internal sealed class MediaAvReader : IDisposable
             MediaAudioDecoder? active = _activeAudioDecoder;
             if (active is not null) return active.FormatChangeCount;
             lock (_gate) return _finalAudioFormatChangeCount;
+        }
+    }
+
+    /// <summary>
+    ///     <para>排除首次建锚与格式变化后的纯时间戳重锚次数。</para>
+    ///     <para>Count of pure timestamp discontinuity reanchors excluding initial anchoring and format changes.</para>
+    /// </summary>
+    internal long AudioTimestampReanchorCount
+    {
+        get
+        {
+            MediaAudioDecoder? active = _activeAudioDecoder;
+            if (active is not null) return active.TimestampReanchorCount;
+            lock (_gate) return _finalAudioTimestampReanchorCount;
+        }
+    }
+
+    /// <summary>
+    ///     <para>有效输入时间戳相对累计样本期望时间的最大绝对残差（百纳秒刻度）。</para>
+    ///     <para>Maximum absolute residual in 100 ns ticks between valid input timestamps and expected sample time.</para>
+    /// </summary>
+    internal long AudioMaxTimestampResidualTicks
+    {
+        get
+        {
+            MediaAudioDecoder? active = _activeAudioDecoder;
+            if (active is not null) return active.MaxTimestampResidualTicks;
+            lock (_gate) return _finalAudioMaxTimestampResidualTicks;
         }
     }
 
@@ -295,6 +325,8 @@ internal sealed class MediaAvReader : IDisposable
                     {
                         _finalAudioSource = decoder.FirstDecodedSourceInfo;
                         _finalAudioFormatChangeCount = decoder.FormatChangeCount;
+                        _finalAudioTimestampReanchorCount = decoder.TimestampReanchorCount;
+                        _finalAudioMaxTimestampResidualTicks = decoder.MaxTimestampResidualTicks;
                     }
                 }
                 _activeAudioDecoder = null;

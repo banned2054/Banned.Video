@@ -18,6 +18,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     private readonly CancellationTokenSource _stop = new();
     private readonly AudioMediaClock _clock;
     private long _generation, _written, _confirmed, _deviceBase, _sent, _zeros;
+    private long _insertedSilenceFrames, _skippedOverlapFrames;
     private bool _paused, _blocked, _lost, _running, _mapped, _eof, _done, _disposed, _videoDisposed;
     private bool _buffering = true;
     private Task? _drain, _cleanup;
@@ -81,10 +82,13 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
                 int frames = (int)Int128.Min(gap, Math.Max(1, _format.SampleRate * 80L / 1000));
                 using var silence = new AudioBlock(_generation, TimeSpan.FromTicks(Pts(_written)), _format,
                                                    new byte[checked(frames * _format.BytesPerFrame)]);
-                if (Submit(silence, 0) < gap) return 0;
+                int acceptedSilence = Submit(silence, 0);
+                _insertedSilenceFrames += acceptedSilence;
+                if (acceptedSilence < gap) return 0;
                 gap = 0;
             }
             int skip = (int)Int128.Min(-gap, block.FrameCount - offset);
+            if (skip > 0) _skippedOverlapFrames += skip;
             return offset + skip == block.FrameCount ? skip : skip + Submit(block, offset + skip);
         }
     }
@@ -374,6 +378,24 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     internal long UnderrunFrames
     {
         get { lock (_gate) return _zeros; }
+    }
+
+    /// <summary>
+    ///     <para>因音频时间线正向间断实际补入的静音帧数（不含设备欠载补零）。</para>
+    ///     <para>Total silence frames inserted for forward audio timeline gaps, excluding device underrun zero-fill.</para>
+    /// </summary>
+    internal long InsertedSilenceFrames
+    {
+        get { lock (_gate) return _insertedSilenceFrames; }
+    }
+
+    /// <summary>
+    ///     <para>因音频时间线重叠实际裁剪跳过的输入帧数。</para>
+    ///     <para>Total input frames trimmed for overlapping audio timestamps.</para>
+    /// </summary>
+    internal long SkippedOverlapFrames
+    {
+        get { lock (_gate) return _skippedOverlapFrames; }
     }
 
     /// <summary>

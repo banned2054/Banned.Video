@@ -44,6 +44,18 @@ internal sealed class MediaAvSource : IDisposable
     internal long AudioFormatChangeCount => _reader.AudioFormatChangeCount;
 
     /// <summary>
+    ///     <para>排除首次建锚与格式变化后的纯时间戳重锚次数。</para>
+    ///     <para>Count of pure timestamp discontinuity reanchors excluding initial anchoring and format changes.</para>
+    /// </summary>
+    internal long AudioTimestampReanchorCount => _reader.AudioTimestampReanchorCount;
+
+    /// <summary>
+    ///     <para>有效输入时间戳相对累计样本期望时间的最大绝对残差（百纳秒刻度）。</para>
+    ///     <para>Maximum absolute residual in 100 ns ticks between valid input timestamps and expected sample time.</para>
+    /// </summary>
+    internal long AudioMaxTimestampResidualTicks => _reader.AudioMaxTimestampResidualTicks;
+
+    /// <summary>
     ///     <para>解复用生产端当前是否阻塞在满包队列等待空间分支。</para>
     ///     <para>Whether the demux producer is currently waiting for space in a full packet queue.</para>
     /// </summary>

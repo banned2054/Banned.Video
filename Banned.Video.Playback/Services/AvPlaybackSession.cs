@@ -150,6 +150,18 @@ internal sealed class AvPlaybackSession : IAsyncDisposable
     internal long AudioFormatChangeCount => _source.AudioFormatChangeCount;
 
     /// <summary>
+    ///     <para>排除首次建锚与格式变化后的纯时间戳重锚次数。</para>
+    ///     <para>Count of pure timestamp discontinuity reanchors excluding initial anchoring and format changes.</para>
+    /// </summary>
+    internal long AudioTimestampReanchorCount => _source.AudioTimestampReanchorCount;
+
+    /// <summary>
+    ///     <para>有效输入时间戳相对累计样本期望时间的最大绝对残差（毫秒）。</para>
+    ///     <para>Maximum absolute residual in milliseconds between valid input timestamps and expected sample time.</para>
+    /// </summary>
+    internal double AudioMaxTimestampResidualMs => _source.AudioMaxTimestampResidualTicks / (double)TimeSpan.TicksPerMillisecond;
+
+    /// <summary>
     ///     <para>首块解码音频的绝对起始媒体时间（百纳秒刻度）。</para>
     ///     <para>Absolute start media time of the first decoded audio block in 100 ns ticks.</para>
     /// </summary>

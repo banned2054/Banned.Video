@@ -110,6 +110,30 @@ internal sealed class M9ReportData
     internal long AudioFormatChangeCount { get; init; }
 
     /// <summary>
+    ///     <para>排除首次建锚与格式变化后的纯时间戳重锚次数。</para>
+    ///     <para>Count of pure timestamp discontinuity reanchors excluding initial anchoring and format changes.</para>
+    /// </summary>
+    internal long AudioTimestampReanchorCount { get; init; }
+
+    /// <summary>
+    ///     <para>有效音频输入时间戳相对累计样本期望时间的最大绝对残差（毫秒）。</para>
+    ///     <para>Maximum absolute residual in milliseconds between valid audio timestamps and expected sample time.</para>
+    /// </summary>
+    internal double AudioMaxTimestampResidualMs { get; init; }
+
+    /// <summary>
+    ///     <para>协调器因正向间断补入的静音帧数（不含欠载补零）。</para>
+    ///     <para>Silence frames inserted by the coordinator for forward timeline gaps, excluding underruns.</para>
+    /// </summary>
+    internal long AudioInsertedSilenceFrames { get; init; }
+
+    /// <summary>
+    ///     <para>协调器因时间戳重叠裁剪跳过的音频帧数。</para>
+    ///     <para>Audio frames trimmed by the coordinator for overlapping timestamps.</para>
+    /// </summary>
+    internal long AudioSkippedOverlapFrames { get; init; }
+
+    /// <summary>
     ///     <para>首块解码音频的绝对媒体时间（百纳秒刻度）。</para>
     ///     <para>Absolute media time of the first decoded audio block in 100 ns ticks.</para>
     /// </summary>
@@ -599,6 +623,10 @@ internal static class M9ReportWriter
         WriteNullableBool(json, "sampleFormatConverted", d.SampleFormatConverted);
         WriteNullableBool(json, "planarToInterleavedConverted", d.PlanarToInterleavedConverted);
         json.WriteNumber("audioFormatChangeCount", d.AudioFormatChangeCount);
+        json.WriteNumber("audioTimestampReanchorCount", d.AudioTimestampReanchorCount);
+        WriteNullableDouble(json, "audioMaxTimestampResidualMs", d.AudioMaxTimestampResidualMs);
+        json.WriteNumber("audioInsertedSilenceFrames", d.AudioInsertedSilenceFrames);
+        json.WriteNumber("audioSkippedOverlapFrames", d.AudioSkippedOverlapFrames);
         WriteNullableLong(json, "firstAudioBlockTicks", d.FirstAudioBlockTicks);
         WriteRejections(json, "rejectedAudioReasons", d.RejectedAudioCandidates);
         json.WriteEndObject();

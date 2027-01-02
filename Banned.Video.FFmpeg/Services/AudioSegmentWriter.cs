@@ -15,12 +15,13 @@ internal sealed class AudioSegmentWriter : IDisposable
     private PcmFormat _source;
     private AudioResampler? _converter;
     private long _anchor, _inputFrames, _outputFrames;
+    private long _timestampReanchorCount, _maxTimestampResidualTicks;
     private int _generation;
     private bool _estimated = true;
 
     /// <summary>
-    ///     <para>缺失首个时间戳时暂用流起点或零。</para>
-    ///     <para>Uses the stream start or zero until the first valid timestamp.</para>
+    ///     <para>缺失首个时间戳时暂用流起点或零，并将时间戳不连续重锚容差下限设为 5 ms 以容纳容器整数毫秒量化抖动。</para>
+    ///     <para>Uses the stream start or zero until the first valid timestamp, with a minimum 5 ms reanchor tolerance to absorb container millisecond quantization jitter.</para>
     /// </summary>
     internal AudioSegmentWriter(PcmFormat target, int numerator, int denominator, long start)
     {
@@ -33,28 +34,47 @@ internal sealed class AudioSegmentWriter : IDisposable
         _numerator = numerator;
         _denominator = denominator;
         _anchor = start == ffmpeg.AV_NOPTS_VALUE ? 0 : Ticks(start);
-        _tolerance = Ticks(1) + 1;
+        _tolerance = Math.Max(Ticks(1) + 1, TimeSpan.TicksPerMillisecond * 5);
     }
 
     /// <summary>
-    ///     <para>在格式变化、首个有效时间或时间断点前结清旧段。</para>
-    ///     <para>Settles the old segment before format changes, the first valid timestamp or a discontinuity.</para>
+    ///     <para>排除首次建锚与格式变化后，仅因时间戳超出容差触发的重锚次数。</para>
+    ///     <para>Count of pure timestamp discontinuity reanchors excluding initial anchoring and format changes.</para>
+    /// </summary>
+    internal long TimestampReanchorCount => Volatile.Read(ref _timestampReanchorCount);
+
+    /// <summary>
+    ///     <para>有效输入时间戳相对累计样本期望时间的最大绝对残差（百纳秒刻度）。</para>
+    ///     <para>Maximum absolute residual in 100 ns ticks between valid input timestamps and cumulative sample-based expected time.</para>
+    /// </summary>
+    internal long MaxTimestampResidualTicks => Volatile.Read(ref _maxTimestampResidualTicks);
+
+    /// <summary>
+    ///     <para>在格式变化、首个有效时间或时间断点前结清旧段；容差内严格按累计样本推进而不冲洗或改写锚点。</para>
+    ///     <para>Settles the old segment before format changes, the first valid timestamp or a discontinuity; advances strictly by cumulative samples within tolerance without flushing or rewriting the anchor.</para>
     /// </summary>
     internal void Write(PcmFormat source, byte[][] planes, int count, long pts, Action<DecodedAudioBlock> emit)
     {
         bool valid = pts != ffmpeg.AV_NOPTS_VALUE;
         long timestamp = valid ? Ticks(pts) : 0;
         bool changed = _source != source;
-        bool reanchor = valid && (_estimated || _converter == null);
-        if (valid && !reanchor)
+        bool initialAnchor = valid && (_estimated || _converter == null);
+        bool timestampDiscontinuity = false;
+        if (valid && !initialAnchor && !changed)
         {
             long expected = checked(_anchor + Samples(_inputFrames, _source.Rate));
-            // 容器时间基可能粗于采样周期，量化误差不应触发重复冲洗。
-            reanchor = Int128.Abs((Int128)timestamp - expected) > _tolerance;
+            Int128 residual = Int128.Abs((Int128)timestamp - expected);
+            long residualTicks = residual > long.MaxValue ? long.MaxValue : (long)residual;
+            if (residualTicks > _maxTimestampResidualTicks)
+                Volatile.Write(ref _maxTimestampResidualTicks, residualTicks);
+            // 容器时间基可能粗于采样周期，容差内按累计样本推进，不冲洗、不重建重采样器、不漂移锚点。
+            timestampDiscontinuity = residual > _tolerance;
         }
 
-        if (_converter == null || changed || reanchor)
+        if (_converter == null || changed || initialAnchor || timestampDiscontinuity)
         {
+            if (timestampDiscontinuity)
+                Volatile.Write(ref _timestampReanchorCount, _timestampReanchorCount + 1);
             Flush(emit);
             if (changed) _generation++;
             _source = source;

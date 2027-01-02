@@ -100,6 +100,18 @@ internal sealed class MediaAudioDecoder : IDisposable
     internal long FormatChangeCount => _decodedFormat?.ChangeCount ?? 0;
 
     /// <summary>
+    ///     <para>排除首次建锚与格式变化后的纯时间戳重锚次数。</para>
+    ///     <para>Count of pure timestamp discontinuity reanchors excluding initial anchoring and format changes.</para>
+    /// </summary>
+    internal long TimestampReanchorCount => _writer.TimestampReanchorCount;
+
+    /// <summary>
+    ///     <para>有效输入时间戳相对累计样本期望时间的最大绝对残差（百纳秒刻度）。</para>
+    ///     <para>Maximum absolute residual in 100 ns ticks between valid input timestamps and cumulative sample-based expected time.</para>
+    /// </summary>
+    internal long MaxTimestampResidualTicks => _writer.MaxTimestampResidualTicks;
+
+    /// <summary>
     ///     <para>因损坏标志或送包失败而跳过的包数。</para>
     ///     <para>Packets skipped due to corruption flags or invalid input on send.</para>
     /// </summary>
