@@ -377,12 +377,19 @@ internal sealed partial class PlaybackPage
         double avgTickMs = _audioTickCount > 0 ? _audioTickTotalTicks * ticksToMs / _audioTickCount : 0;
         double maxTickMs = _audioTickMaxTicks * ticksToMs;
         double avgQueryMs = _audioQueryCount > 0 ? _audioQueryTotalMs / _audioQueryCount : 0;
+        AudioCoordinatorTimingDiagnostics timing = session.AudioCoordinator?.GetTimingDiagnostics() ?? default;
+        double lockWaitMs = timing.TickCalls > 0 ? timing.TickLockWaitTicks * ticksToMs / timing.TickCalls : 0;
+        double sampleMs = timing.TickCalls > 0 ? timing.TickSampleTicks * ticksToMs / timing.TickCalls : 0;
+        double pumpMs = timing.TickCalls > 0 ? timing.TickPumpTicks * ticksToMs / timing.TickCalls : 0;
+        double videoMs = timing.TickCalls > 0 ? timing.TickVideoTicks * ticksToMs / timing.TickCalls : 0;
         Log.Info(LogTag,
             $"AudioSummary session={session.SessionId} audioUnder={output.UnderrunFrames} " +
             $"audioPauses={output.PauseCount} audioConsumed={output.ConsumedFrames} audioSubmitted={output.SubmittedFrames} " +
             $"audioCap={output.StreamCapacityFrames} audioBurst={output.BurstFrames} audioChunk={output.PumpChunkFrames} " +
             $"audioMaxBuffered={output.MaxBufferedInDeviceFrames} " +
-            $"avgTickMs={avgTickMs:F2} maxTickMs={maxTickMs:F2} avgQueryMs={avgQueryMs:F2} maxQueryMs={_audioQueryMaxMs:F2} queries={_audioQueryCount}");
+            $"avgTickMs={avgTickMs:F2} maxTickMs={maxTickMs:F2} avgQueryMs={avgQueryMs:F2} maxQueryMs={_audioQueryMaxMs:F2} queries={_audioQueryCount} " +
+            $"lockWaitMs={lockWaitMs:F2} sampleMs={sampleMs:F2} pumpMs={pumpMs:F2} videoMs={videoMs:F2} " +
+            $"tryWrites={timing.TryWriteCalls} twSamples={timing.TryWriteSamples} twZero={timing.TryWriteZeroCalls}");
     }
 
     /// <summary>

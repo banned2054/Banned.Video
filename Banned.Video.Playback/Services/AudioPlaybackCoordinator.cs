@@ -4,11 +4,34 @@ using System.Diagnostics;
 namespace Banned.Video.Playback.Services;
 
 /// <summary>
+///     <para>音频播放协调器节拍与写入路径的累计分段计时诊断快照。</para>
+///     <para>Cumulative segmented timing diagnostics snapshot for audio coordinator tick and write paths.</para>
+/// </summary>
+/// <param name="TickCalls"><para>协调器节拍调用总次数。</para><para>Total coordinator tick invocations.</para></param>
+/// <param name="TickLockWaitTicks"><para>节拍等待协调器锁累计耗时（Stopwatch 刻度）。</para><para>Cumulative time waiting for the coordinator lock in Stopwatch ticks.</para></param>
+/// <param name="TickSampleTicks"><para>节拍内位置采样累计耗时（Stopwatch 刻度）。</para><para>Cumulative time spent in Sample() during ticks in Stopwatch ticks.</para></param>
+/// <param name="TickPumpTicks"><para>节拍内音频泵送累计耗时（Stopwatch 刻度）。</para><para>Cumulative time spent in Pump() during ticks in Stopwatch ticks.</para></param>
+/// <param name="TickVideoTicks"><para>节拍内视频调度累计耗时（Stopwatch 刻度）。</para><para>Cumulative time spent in Video.Tick() during ticks in Stopwatch ticks.</para></param>
+/// <param name="TryWriteCalls"><para>音频块写入尝试总次数。</para><para>Total TryWrite invocations.</para></param>
+/// <param name="TryWriteSamples"><para>写入路径触发位置采样次数。</para><para>Number of Sample() calls triggered by TryWrite.</para></param>
+/// <param name="TryWriteZeroCalls"><para>写入路径返回零消耗帧的次数。</para><para>Number of TryWrite calls returning zero consumed frames.</para></param>
+internal readonly record struct AudioCoordinatorTimingDiagnostics(
+    long TickCalls,
+    long TickLockWaitTicks,
+    long TickSampleTicks,
+    long TickPumpTicks,
+    long TickVideoTicks,
+    long TryWriteCalls,
+    long TryWriteSamples,
+    long TryWriteZeroCalls);
+
+/// <summary>
 ///     <para>接管已打开的输出和连续 PCM 时间线，由调度端推进双轨会话。</para>
 ///     <para>Owns an open output and a continuous PCM timeline for scheduler-driven dual-track playback.</para>
 /// </summary>
 internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where TFrame : class, IDisposable
 {
+    private const long BackpressureSampleIntervalTicks = TimeSpan.TicksPerMillisecond * 20;
     private readonly object _gate = new();
     private readonly IAudioOutput _output;
     private readonly IPlaybackClock _time;
@@ -18,8 +41,10 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     private readonly CancellationTokenSource _stop = new();
     private readonly AudioMediaClock _clock;
     private long _generation, _written, _confirmed, _deviceBase, _sent, _zeros;
-    private long _insertedSilenceFrames, _skippedOverlapFrames;
-    private bool _paused, _blocked, _lost, _running, _mapped, _eof, _done, _disposed, _videoDisposed;
+    private long _insertedSilenceFrames, _skippedOverlapFrames, _lastSampleClockTicks;
+    private long _tickCalls, _tickLockWaitTicks, _tickSampleTicks, _tickPumpTicks, _tickVideoTicks;
+    private long _tryWriteCalls, _tryWriteSamples, _tryWriteZeroCalls;
+    private bool _paused, _blocked, _lost, _running, _mapped, _eof, _done, _disposed, _videoDisposed, _backpressured;
     private bool _buffering = true;
     private Task? _drain, _cleanup;
     private Task _opening = Task.CompletedTask;
@@ -66,13 +91,27 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     /// </summary>
     internal int TryWrite(AudioBlock block, int offset = 0)
     {
+        Interlocked.Increment(ref _tryWriteCalls);
         lock (_gate)
         {
             _stop.Token.ThrowIfCancellationRequested();
-            if (_lost || block.Generation != _generation || _replay != null) return 0;
+            if (_lost || block.Generation != _generation || _replay != null)
+            {
+                Interlocked.Increment(ref _tryWriteZeroCalls);
+                return 0;
+            }
             if (_eof || block.Format != _format) throw new InvalidOperationException();
-            if (_running) Sample();
-            if (block.GetFrames(offset).IsEmpty) return 0;
+            if (block.GetFrames(offset).IsEmpty)
+            {
+                Interlocked.Increment(ref _tryWriteZeroCalls);
+                return 0;
+            }
+            // 输出环缓冲持续背压期间降低 TryWrite 主动采样频率，减少与 UI 节拍对 _gate 和设备线程的争用。
+            if (_running && (!_backpressured || _time.Now - _lastSampleClockTicks >= BackpressureSampleIntervalTicks))
+            {
+                Interlocked.Increment(ref _tryWriteSamples);
+                Sample();
+            }
             // 绝对时间就近对齐样本，偏移只加一次。返回值只计消耗的输入帧。
             Int128 scaled = ((Int128)block.StartMediaTime.Ticks - _clock.OriginTicks) * _format.SampleRate;
             const long second = TimeSpan.TicksPerSecond;
@@ -85,12 +124,18 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
                                                    new byte[checked(frames * _format.BytesPerFrame)]);
                 int acceptedSilence = Submit(silence, 0);
                 _insertedSilenceFrames += acceptedSilence;
-                if (acceptedSilence < gap) return 0;
+                if (acceptedSilence < gap)
+                {
+                    Interlocked.Increment(ref _tryWriteZeroCalls);
+                    return 0;
+                }
                 gap = 0;
             }
             int skip = (int)Int128.Min(-gap, block.FrameCount - offset);
             if (skip > 0) _skippedOverlapFrames += skip;
-            return offset + skip == block.FrameCount ? skip : skip + Submit(block, offset + skip);
+            int consumed = offset + skip == block.FrameCount ? skip : skip + Submit(block, offset + skip);
+            if (consumed == 0) Interlocked.Increment(ref _tryWriteZeroCalls);
+            return consumed;
         }
     }
 
@@ -102,6 +147,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     {
         ReadOnlySpan<byte> data = block.GetFrames(offset);
         int count = _output.TryWrite(block, offset).AcceptedFrames;
+        _backpressured = count == 0;
         if (count == 0) return 0;
         int bytes = _format.BytesPerFrame;
         int keep = Math.Min(count, _window.Length / bytes);
@@ -223,6 +269,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     /// </summary>
     private long Sample()
     {
+        _lastSampleClockTicks = _time.Now;
         long queryStart = Stopwatch.GetTimestamp();
         var sample = _output.GetPositionSnapshot(_generation);
         long queryElapsed = Stopwatch.GetTimestamp() - queryStart;
@@ -271,28 +318,53 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
     internal PlaybackTickResult Tick(out double audioQueryMs)
     {
         long queryTicks = -1;
+        long lockStart = Stopwatch.GetTimestamp();
         lock (_gate)
         {
+            long afterLock = Stopwatch.GetTimestamp();
+            Interlocked.Increment(ref _tickCalls);
+            Interlocked.Add(ref _tickLockWaitTicks, afterLock - lockStart);
             _stop.Token.ThrowIfCancellationRequested();
             if (!_lost && !_done && !_paused && !_blocked)
             {
                 bool pausedByUnderrun = false;
                 if (_running)
                 {
+                    long sampleStart = Stopwatch.GetTimestamp();
                     queryTicks = Sample();
+                    Interlocked.Add(ref _tickSampleTicks, Stopwatch.GetTimestamp() - sampleStart);
                     pausedByUnderrun = !_running && _buffering;
                 }
                 // 本拍刚因欠载暂停时跳过同拍 Pump()，防止 1 ms 内立即重启形成 Pause/Start 振荡。
                 if (!_done && !pausedByUnderrun)
                 {
+                    long pumpStart = Stopwatch.GetTimestamp();
                     long pumpQuery = Pump();
+                    Interlocked.Add(ref _tickPumpTicks, Stopwatch.GetTimestamp() - pumpStart);
                     if (pumpQuery >= 0) queryTicks = queryTicks >= 0 ? queryTicks + pumpQuery : pumpQuery;
                 }
             }
             audioQueryMs = queryTicks >= 0 ? queryTicks * 1000.0 / Stopwatch.Frequency : double.NaN;
-            return Video.Tick();
+            long videoStart = Stopwatch.GetTimestamp();
+            PlaybackTickResult result = Video.Tick();
+            Interlocked.Add(ref _tickVideoTicks, Stopwatch.GetTimestamp() - videoStart);
+            return result;
         }
     }
+
+    /// <summary>
+    ///     <para>无锁读取节拍锁等待、采样、泵送、视频调度与写入路径的累计分段计时诊断。</para>
+    ///     <para>Reads cumulative lock-wait, sample, pump, video-tick and write-path timing diagnostics without locking.</para>
+    /// </summary>
+    internal AudioCoordinatorTimingDiagnostics GetTimingDiagnostics() => new(
+        Interlocked.Read(ref _tickCalls),
+        Interlocked.Read(ref _tickLockWaitTicks),
+        Interlocked.Read(ref _tickSampleTicks),
+        Interlocked.Read(ref _tickPumpTicks),
+        Interlocked.Read(ref _tickVideoTicks),
+        Interlocked.Read(ref _tryWriteCalls),
+        Interlocked.Read(ref _tryWriteSamples),
+        Interlocked.Read(ref _tryWriteZeroCalls));
 
     /// <summary>
     ///     <para>首帧就绪且已缓存八十毫秒或到达短尾时启动，返回本次触发的设备位置查询耗时（未查询时为 -1）。</para>
@@ -516,6 +588,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
             {
                 _lost = true;
                 _running = false;
+                _backpressured = false;
                 _clock.Invalidate();
             }
             _clock.PauseHandoff(true);
@@ -616,6 +689,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
         _zeros = 0;
         _mapped = false;
         _buffering = true;
+        _backpressured = false;
         if (format != _format)
         {
             _format = format;
