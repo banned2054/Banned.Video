@@ -1,0 +1,840 @@
+using Banned.Video.Core.Services;
+using Banned.Video.FFmpeg;
+using Banned.Video.FFmpeg.Models;
+using Banned.Video.FFmpeg.Services;
+using Banned.Video.Playback.Models;
+
+namespace Banned.Video.Playback.Services;
+
+/// <summary>
+///     <para>单次解复用双轨播放会话：统一持有解复用、格式协商、有界视频桥接、音频背压、在途节拍屏障与三态异步关闭顺序。</para>
+///     <para>Single-demux dual-track playback session owning demuxing, format negotiation, bounded video bridging, audio backpressure, in-flight tick barrier and three-state async shutdown.</para>
+/// </summary>
+internal sealed class AvPlaybackSession : IAsyncDisposable
+{
+    private const long AudioGeneration = 1;
+    private const int DefaultVideoQueueCapacity = 6;
+    private static readonly AudioFormat DefaultRequestedAudioFormat = new(48000, 2, AudioSampleFormat.Float32);
+    private static long s_nextSessionId;
+
+    private readonly long _sessionId = Interlocked.Increment(ref s_nextSessionId);
+    private readonly object _gate = new();
+    private readonly object _audioWriteGate = new();
+    private readonly string _path;
+    private readonly Func<IAudioOutput> _audioOutputFactory;
+    private readonly IFrameSubmitter<DecodedVideoFrame> _submitter;
+    private readonly IPlaybackClock _clock;
+    private readonly PlaybackCoreOptions _options;
+    private readonly AudioFormat _requestedAudioFormat;
+    private readonly MediaAvSource _source;
+    private readonly AvVideoFrameSource _videoSource;
+    private readonly AvStartupBuffer _startup;
+    private readonly Action<AvSessionStage, CancellationToken>? _stageHook;
+    private readonly Func<MediaAvOpenInfo, MediaAvOpenInfo>? _openInfoOverride;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly TaskCompletionSource<MediaTrackSnapshot> _opening = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Task _demuxTask;
+
+    private MediaTrackSnapshot? _tracks;
+    private IAudioOutput? _audioOutput;
+    private AudioFormat? _negotiatedFormat;
+    private AudioPlaybackCoordinator<DecodedVideoFrame>? _coordinator;
+    private PlaybackCore<DecodedVideoFrame>? _videoCore;
+    private PlaybackFault? _fault;
+    private PlaybackFault? _cleanupFault;
+    private Task? _cleanupTask;
+    private TaskCompletionSource? _ticksDrained;
+    private int _activeTicks;
+    private bool _hasAudio;
+    private bool _audioOutputClosed;
+    private bool _started;
+    private bool _paused;
+    private bool _stopping;
+    private bool _workersJoined;
+    private bool _videoCleaned;
+    private bool _disposed;
+
+    /// <summary>
+    ///     <para>初始化会话状态并在专用长运行线程上启动解复用循环。</para>
+    ///     <para>Initializes session state and starts the demux loop on a dedicated long-running thread.</para>
+    /// </summary>
+    private AvPlaybackSession(
+        string path, IVideoRenderEngine engine, Func<IAudioOutput> audioOutputFactory, IPlaybackClock clock,
+        PlaybackCoreOptions options, AudioFormat requestedAudioFormat, Action<DecodedVideoFrame>? beforeSubmit,
+        PacketLimits? packetLimits, int videoBridgeCapacity, Action<AvSessionStage, CancellationToken>? stageHook,
+        Func<MediaAvOpenInfo, MediaAvOpenInfo>? openInfoOverride)
+    {
+        _path = path;
+        _audioOutputFactory = audioOutputFactory;
+        _submitter = new DecodedFrameSubmitter(engine, beforeSubmit);
+        _clock = clock;
+        _options = options;
+        _requestedAudioFormat = requestedAudioFormat;
+        _stageHook = stageHook;
+        _openInfoOverride = openInfoOverride;
+        _source = new MediaAvSource(packetLimits);
+        _videoSource = new AvVideoFrameSource(videoBridgeCapacity);
+        _startup = new AvStartupBuffer(videoBridgeCapacity);
+        _demuxTask = Task.Factory.StartNew(RunDemux, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    /// <summary>
+    ///     <para>创建并立即在专用解复用线程上启动双轨或无音轨播放会话。</para>
+    ///     <para>Creates and immediately starts a dual-track or video-only playback session on a dedicated demux thread.</para>
+    /// </summary>
+    internal static AvPlaybackSession Create(
+        string path, IVideoRenderEngine engine, Func<IAudioOutput> audioOutputFactory, IPlaybackClock clock,
+        PlaybackCoreOptions? options = null, AudioFormat? requestedAudioFormat = null,
+        Action<DecodedVideoFrame>? beforeSubmit = null, PacketLimits? packetLimits = null,
+        int videoBridgeCapacity = AvVideoFrameSource.DefaultCapacity,
+        Action<AvSessionStage, CancellationToken>? stageHook = null,
+        Func<MediaAvOpenInfo, MediaAvOpenInfo>? openInfoOverride = null)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(audioOutputFactory);
+        ArgumentNullException.ThrowIfNull(clock);
+        var resolvedOptions = options ?? new PlaybackCoreOptions { QueueCapacity = DefaultVideoQueueCapacity };
+        return new AvPlaybackSession(
+            path, engine, audioOutputFactory, clock, resolvedOptions,
+            requestedAudioFormat ?? DefaultRequestedAudioFormat, beforeSubmit, packetLimits,
+            videoBridgeCapacity, stageHook, openInfoOverride);
+    }
+
+    /// <summary>
+    ///     <para>跨会话唯一的会话编号。</para>
+    ///     <para>Monotonic session identifier unique across sessions.</para>
+    /// </summary>
+    internal long SessionId => _sessionId;
+
+    /// <summary>
+    ///     <para>打开成功后的轨道快照。</para>
+    ///     <para>Track snapshot after a successful open.</para>
+    /// </summary>
+    internal MediaTrackSnapshot? Tracks { get { lock (_gate) return _tracks; } }
+
+    /// <summary>
+    ///     <para>会话是否包含已启用的音轨。</para>
+    ///     <para>Whether this session has an active audio track.</para>
+    /// </summary>
+    internal bool HasAudio { get { lock (_gate) return _hasAudio; } }
+
+    /// <summary>
+    ///     <para>音频输出协商后的实际格式；无音轨时为空。</para>
+    ///     <para>Actual audio format negotiated with the output, or null when video-only.</para>
+    /// </summary>
+    internal AudioFormat? NegotiatedAudioFormat { get { lock (_gate) return _negotiatedFormat; } }
+
+    /// <summary>
+    ///     <para>双轨模式确立的共同原点（百纳秒刻度）；纯视频或尚未提交启动时为空。</para>
+    ///     <para>Shared origin in 100 ns ticks for dual-track mode, or null when video-only or not yet committed.</para>
+    /// </summary>
+    internal long? OriginTicks { get { lock (_gate) return _started && _hasAudio ? _startup.OriginTicks : null; } }
+
+    /// <summary>
+    ///     <para>共同原点是否采用了估计回退或暂存满载提前提交。</para>
+    ///     <para>Whether the shared origin used an estimated fallback or a forced commit at staging capacity.</para>
+    /// </summary>
+    internal bool IsOriginEstimated { get { lock (_gate) return _startup.IsOriginEstimated; } }
+
+    /// <summary>
+    ///     <para>启动提交后观察到的早于共同原点的有效时间戳次数。</para>
+    ///     <para>Count of valid timestamps observed after startup that precede the committed origin.</para>
+    /// </summary>
+    internal int EarlierPtsAfterStartCount { get { lock (_gate) return _startup.EarlierPtsAfterStartCount; } }
+
+    /// <summary>
+    ///     <para>启动提交后观察到的最早迟到时间戳（百纳秒刻度）。</para>
+    ///     <para>Earliest late timestamp observed after startup in 100 ns ticks.</para>
+    /// </summary>
+    internal long? EarliestLatePtsTicks { get { lock (_gate) return _startup.EarliestLatePtsTicks; } }
+
+    /// <summary>
+    ///     <para>共同原点估计或迟到更早时间戳的诊断说明。</para>
+    ///     <para>Diagnostic text for estimated origin or late timestamps preceding the origin.</para>
+    /// </summary>
+    internal string? OriginDiagnostic { get { lock (_gate) return _startup.OriginDiagnostic; } }
+
+    /// <summary>
+    ///     <para>当前音频协调器；纯视频或尚未启动时为空。</para>
+    ///     <para>Active audio coordinator, or null when video-only or before startup.</para>
+    /// </summary>
+    internal AudioPlaybackCoordinator<DecodedVideoFrame>? AudioCoordinator { get { lock (_gate) return _coordinator; } }
+
+    /// <summary>
+    ///     <para>当前视频调度核心；尚未启动时为空。</para>
+    ///     <para>Active video scheduling core, or null before startup.</para>
+    /// </summary>
+    internal PlaybackCore<DecodedVideoFrame>? VideoCore { get { lock (_gate) return _videoCore; } }
+
+    /// <summary>
+    ///     <para>启动提交时累计成功移交视频桥接源的暂存帧数。</para>
+    ///     <para>Cumulative number of staged video frames transferred to the bridge on startup commit.</para>
+    /// </summary>
+    internal int CommittedStagedVideoFrames { get { lock (_gate) return _startup.CommittedVideoFrames; } }
+
+    /// <summary>
+    ///     <para>当前滞留在视频桥接通道内的帧数。</para>
+    ///     <para>Number of frames currently queued in the video bridge channel.</para>
+    /// </summary>
+    internal int VideoBridgeQueuedCount => _videoSource.QueuedCount;
+
+    /// <summary>
+    ///     <para>当前会话生命周期状态，与故障记录保持一致。</para>
+    ///     <para>Current session lifecycle state, kept consistent with recorded faults.</para>
+    /// </summary>
+    internal PlaybackState State
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_fault is not null) return PlaybackState.Faulted;
+                if (_videoCore is not null) return _videoCore.State;
+                return _stopping ? PlaybackState.Canceled : PlaybackState.Opening;
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <para>当前视频调度统计快照，合并会话级首个故障与清理故障。</para>
+    ///     <para>Current video scheduling statistics snapshot merged with session-level first fault and cleanup fault.</para>
+    /// </summary>
+    internal PlaybackStatistics Statistics
+    {
+        get
+        {
+            PlaybackCore<DecodedVideoFrame>? core;
+            PlaybackFault? fault;
+            PlaybackFault? cleanupFault;
+            lock (_gate) (core, fault, cleanupFault) = (_videoCore, _fault, _cleanupFault);
+            if (core is null) return new PlaybackStatistics { Fault = fault, CleanupFault = cleanupFault };
+            PlaybackStatistics coreStats = core.Statistics;
+            return coreStats with
+            {
+                Fault = fault ?? coreStats.Fault,
+                CleanupFault = coreStats.CleanupFault ?? cleanupFault
+            };
+        }
+    }
+
+    /// <summary>
+    ///     <para>会话进入终态且后台工作退出后完成的任务。</para>
+    ///     <para>Task completing once the session reaches a terminal state and background workers exit.</para>
+    /// </summary>
+    internal Task Completion => _completion.Task;
+
+    /// <summary>
+    ///     <para>等待打开及格式协商完成并返回轨道快照。</para>
+    ///     <para>Awaits open and format negotiation and returns the track snapshot.</para>
+    /// </summary>
+    internal Task<MediaTrackSnapshot> OpeningAsync(CancellationToken cancellationToken = default) =>
+        _opening.Task.IsCompletedSuccessfully ? _opening.Task : _opening.Task.WaitAsync(cancellationToken);
+
+    /// <summary>
+    ///     <para>由呈现线程按节拍推进音频协调与视频调度；受在途计数保护，停止或故障后拒绝新请求。</para>
+    ///     <para>Advances audio coordination and video scheduling on the presenter tick under an in-flight barrier, refusing new work once stopping or faulted.</para>
+    /// </summary>
+    internal PlaybackTickResult Tick()
+    {
+        AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator;
+        PlaybackCore<DecodedVideoFrame>? videoCore;
+        lock (_gate)
+        {
+            if (_stopping || _fault is not null) return StoppedTickResultLocked();
+            _activeTicks++;
+            coordinator = _coordinator;
+            videoCore = _videoCore;
+        }
+        try
+        {
+            if (coordinator is not null)
+            {
+                if (_startup.HasPendingAudioFast)
+                    _startup.TryPumpAudio(coordinator, AudioGeneration, _audioWriteGate, _gate, IsStoppingLocked);
+                return coordinator.Tick();
+            }
+            return videoCore is not null
+                ? videoCore.Tick()
+                : new PlaybackTickResult(PlaybackTickKind.NoDueFrame, -1, -1, null);
+        }
+        catch (OperationCanceledException) when (IsStopping())
+        {
+            lock (_gate) return StoppedTickResultLocked();
+        }
+        catch (Exception error)
+        {
+            FailRuntime(PlaybackFaultStage.Internal, error);
+            lock (_gate) return StoppedTickResultLocked();
+        }
+        finally
+        {
+            TaskCompletionSource? drained = null;
+            lock (_gate)
+            {
+                _activeTicks--;
+                if (_activeTicks == 0 && _stopping) drained = _ticksDrained;
+            }
+            drained?.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    ///     <para>确认指定帧已被呈现；停止或会话号不匹配时返回假。</para>
+    ///     <para>Confirms presentation of a frame, returning false when stopping or when the session id mismatches.</para>
+    /// </summary>
+    internal bool NotifyPresented(long sessionId, long frameIndex) =>
+        sessionId == _sessionId && TryGetActiveCore() is { } core && core.NotifyPresented(core.SessionId, frameIndex);
+
+    /// <summary>
+    ///     <para>确认指定帧已被回读；停止或会话号不匹配时返回假。</para>
+    ///     <para>Confirms readback of a frame, returning false when stopping or when the session id mismatches.</para>
+    /// </summary>
+    internal bool NotifyReadback(long sessionId, long frameIndex) =>
+        sessionId == _sessionId && TryGetActiveCore() is { } core && core.NotifyReadback(core.SessionId, frameIndex);
+
+    /// <summary>
+    ///     <para>报告暂存后被宿主拒绝的帧。</para>
+    ///     <para>Reports a frame rejected by the host after staging.</para>
+    /// </summary>
+    internal bool NotifyRejected(long sessionId, long frameIndex, string reason) =>
+        sessionId == _sessionId && TryGetActiveCore() is { } core && core.NotifyRejected(core.SessionId, frameIndex, reason);
+
+    /// <summary>
+    ///     <para>设置暂停意图，纯视频模式切换挂起状态，双轨模式转发协调器。</para>
+    ///     <para>Sets pause intent, suspending pure-video scheduling or forwarding to the audio coordinator.</para>
+    /// </summary>
+    internal void SetPaused(bool paused)
+    {
+        AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator;
+        PlaybackCore<DecodedVideoFrame>? videoCore;
+        lock (_gate)
+        {
+            if (_stopping) return;
+            _paused = paused;
+            (coordinator, videoCore) = (_coordinator, _videoCore);
+        }
+        if (coordinator is not null) coordinator.SetPaused(paused);
+        else if (videoCore is not null)
+        {
+            if (paused) videoCore.Suspend();
+            else videoCore.Resume();
+        }
+    }
+
+    /// <summary>
+    ///     <para>非阻塞进入停止状态，取消令牌并中止桥接队列与视频调度。</para>
+    ///     <para>Non-blockingly enters stopping state, cancels the shared token and aborts the bridge and video scheduler.</para>
+    /// </summary>
+    internal void Cancel()
+    {
+        PlaybackCore<DecodedVideoFrame>? videoCore;
+        lock (_gate)
+        {
+            _stopping = true;
+            videoCore = _videoCore;
+        }
+        RequestCancelInternal();
+        videoCore?.Cancel();
+    }
+
+    /// <summary>
+    ///     <para>按固定顺序异步等待工作线程与在途节拍退出、清理暂存并关闭协调器或输出；关闭超时保留所有权并在再次调用时重试。</para>
+    ///     <para>Asynchronously awaits worker and in-flight tick exit, cleans staging and closes the coordinator or output in order, retaining ownership on close timeout for retry.</para>
+    /// </summary>
+    public ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return ValueTask.CompletedTask;
+            if (_cleanupTask is { IsCompleted: false } inFlight) return new ValueTask(inFlight);
+            Task task = CloseAsync();
+            if (!task.IsCompleted) _cleanupTask = task;
+            return new ValueTask(task);
+        }
+    }
+
+    /// <summary>
+    ///     <para>在已持有会话锁时返回停止状态，供暂存泵送回调使用。</para>
+    ///     <para>Returns stopping state while the session lock is already held for staged pumping callbacks.</para>
+    /// </summary>
+    private bool IsStoppingLocked() => _stopping;
+
+    /// <summary>
+    ///     <para>查询会话是否已进入停止态。</para>
+    ///     <para>Checks whether the session has entered stopping state.</para>
+    /// </summary>
+    private bool IsStopping() { lock (_gate) return _stopping; }
+
+    /// <summary>
+    ///     <para>获取未处于停止或故障状态的视频调度核心。</para>
+    ///     <para>Returns the active video core when the session is neither stopping nor faulted.</para>
+    /// </summary>
+    private PlaybackCore<DecodedVideoFrame>? TryGetActiveCore()
+    {
+        lock (_gate) return _stopping || _fault is not null ? null : _videoCore;
+    }
+
+    /// <summary>
+    ///     <para>锁内构造停止或故障状态下的节拍结果。</para>
+    ///     <para>Builds the stopped or faulted tick result under lock.</para>
+    /// </summary>
+    private PlaybackTickResult StoppedTickResultLocked() => _fault is not null
+        ? new PlaybackTickResult(PlaybackTickKind.Faulted, -1, -1, _fault)
+        : new PlaybackTickResult(PlaybackTickKind.Canceled, -1, -1, null);
+
+    /// <summary>
+    ///     <para>安全取消内部令牌并中止桥接写入。</para>
+    ///     <para>Safely cancels the internal token and aborts bridge writing.</para>
+    /// </summary>
+    private void RequestCancelInternal()
+    {
+        try { _cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+        _videoSource.Abort();
+    }
+
+    /// <summary>
+    ///     <para>专用解复用线程入口：单次打开、条件协商音频并运行双轨生产。</para>
+    ///     <para>Dedicated demux worker entry running single-open negotiation and dual-track production.</para>
+    /// </summary>
+    private void RunDemux()
+    {
+        try
+        {
+            _source.Run(
+                _path, AudioGeneration, NegotiateAudio, OnPrepared,
+                OnVideoFrame, OnAudioBlock, OnVideoEof, OnAudioEof, _cts.Token);
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+            HandleDemuxStopped(null);
+            return;
+        }
+        catch (Exception error)
+        {
+            HandleDemuxStopped(error);
+            return;
+        }
+
+        bool noCore;
+        lock (_gate) noCore = _videoCore is null;
+        if (noCore) HandleDemuxStopped(null);
+    }
+
+    /// <summary>
+    ///     <para>在专用解复用线程上创建并立即登记音频输出所有权，再异步打开获取协商格式。</para>
+    ///     <para>Creates and immediately registers audio output ownership on the demux thread before opening to negotiate the format.</para>
+    /// </summary>
+    private AudioFormat NegotiateAudio(MediaTrackSnapshot tracks, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        IAudioOutput output = _audioOutputFactory()
+            ?? throw new InvalidOperationException("Audio output factory returned null.");
+        // 设备一经创建即登记所有权，确保 OpenAsync 失败、取消或关闭超时后仍可重试关闭。
+        lock (_gate)
+        {
+            _audioOutput = output;
+            _audioOutputClosed = false;
+            _hasAudio = true;
+        }
+        AudioFormat negotiated = output.OpenAsync(AudioGeneration, _requestedAudioFormat, token)
+            .AsTask().GetAwaiter().GetResult();
+        lock (_gate) _negotiatedFormat = negotiated;
+        return negotiated;
+    }
+
+    /// <summary>
+    ///     <para>解复用与选轨完成后记录元数据候选起点；纯视频直接启动，双轨进入有界启动暂存以核对真实首帧与首块。</para>
+    ///     <para>Records metadata start candidates after demux open; starts video-only immediately and uses bounded startup staging for dual-track to verify actual first timestamps.</para>
+    /// </summary>
+    private void OnPrepared(MediaAvOpenInfo info, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (_openInfoOverride is not null) info = _openInfoOverride(info);
+        lock (_gate)
+        {
+            if (_stopping) throw new OperationCanceledException(token);
+            _tracks = info.Tracks;
+            _startup.SetOpenInfo(info);
+            _videoSource.SetTrackSnapshot(info.Tracks);
+            if (info.SelectedAudioIndex < 0)
+            {
+                _hasAudio = false;
+                _videoCore = new PlaybackCore<DecodedVideoFrame>(_videoSource, _submitter, _clock, _options);
+                if (_paused) _videoCore.Suspend();
+                _started = true;
+                _ = WatchCoreCompletionAsync(_videoCore);
+            }
+        }
+        _opening.TrySetResult(info.Tracks);
+        _stageHook?.Invoke(AvSessionStage.Prepared, token);
+    }
+
+    /// <summary>
+    ///     <para>视频解码回调：未启动时将帧入暂存并移交所有权，移交后发生的启动或音频故障通过会话故障通道传播，绝不向解码循环重抛。</para>
+    ///     <para>Video decode callback: stages frames before startup and routes post-transfer startup or audio faults through the session fault channel without rethrowing to the decode loop.</para>
+    /// </summary>
+    private void OnVideoFrame(DecodedVideoFrame frame, CancellationToken token)
+    {
+        _stageHook?.Invoke(AvSessionStage.BeforeVideoStage, token);
+        bool pushDirectly = false;
+        long? ptsTicks = frame.RawPts != long.MinValue ? AvStartupBuffer.VideoPtsToTicks(frame) : null;
+        lock (_gate)
+        {
+            if (_stopping) throw new OperationCanceledException(token);
+            if (_started)
+            {
+                if (_hasAudio && ptsTicks.HasValue) _startup.RecordLateEarlierPts(ptsTicks.Value, "video");
+                pushDirectly = true;
+            }
+            else
+            {
+                // 帧入暂存后所有权即归本会话，后续任何异常都不得逃逸到 ConsumeVideo 触发二次释放。
+                _startup.StageVideo(frame, ptsTicks);
+            }
+        }
+        if (pushDirectly)
+        {
+            _videoSource.Push(frame, token);
+            return;
+        }
+        TryCommitAndPumpAfterStage(token);
+    }
+
+    /// <summary>
+    ///     <para>音频解码回调：未启动时暂存音频块并移交所有权，已启动后在当前线程背压重试写入。</para>
+    ///     <para>Audio decode callback: stages blocks before startup and writes with backpressure retry on this thread once started.</para>
+    /// </summary>
+    private void OnAudioBlock(AudioBlock block, bool isEstimated, CancellationToken token)
+    {
+        _stageHook?.Invoke(AvSessionStage.BeforeAudioStage, token);
+        bool staged = false;
+        AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator = null;
+        lock (_gate)
+        {
+            if (_stopping) throw new OperationCanceledException(token);
+            if (!_started)
+            {
+                _startup.StageAudio(block, isEstimated);
+                staged = true;
+            }
+            else
+            {
+                if (!isEstimated) _startup.RecordLateEarlierPts(block.StartMediaTime.Ticks, "audio");
+                coordinator = _coordinator;
+            }
+        }
+        if (staged)
+        {
+            TryCommitAndPumpAfterStage(token);
+            return;
+        }
+        using (block)
+        {
+            if (coordinator is null) return;
+            _startup.DrainAudioBlocking(coordinator, AudioGeneration, _audioWriteGate, _gate, IsStoppingLocked, token);
+            for (int offset = 0; offset < block.FrameCount;)
+            {
+                token.ThrowIfCancellationRequested();
+                int accepted;
+                lock (_audioWriteGate) accepted = coordinator.TryWrite(block, offset);
+                if (accepted > 0)
+                {
+                    offset += accepted;
+                    continue;
+                }
+                if (token.WaitHandle.WaitOne(2)) token.ThrowIfCancellationRequested();
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <para>视频解码器正常 EOF：若尚未启动则参与原点提交，否则直接封口视频桥接通道。</para>
+    ///     <para>Normal video EOF: participates in startup commit if needed, otherwise completes the video bridge channel.</para>
+    /// </summary>
+    private void OnVideoEof(CancellationToken token)
+    {
+        bool completeNow = false;
+        lock (_gate)
+        {
+            if (_stopping) return;
+            if (_started) completeNow = true;
+            else _startup.MarkVideoEofBeforeStart();
+        }
+        if (completeNow)
+        {
+            _videoSource.Complete();
+            return;
+        }
+        TryCommitAndPumpAfterStage(token);
+    }
+
+    /// <summary>
+    ///     <para>音频解码器排空后正常 EOF：使用读取器内部链接令牌刷完暂存音频并通知协调器结束。</para>
+    ///     <para>Normal audio EOF after decoder drain: drains staged audio using the reader's internal linked token and notifies the coordinator.</para>
+    /// </summary>
+    private void OnAudioEof(CancellationToken token)
+    {
+        _stageHook?.Invoke(AvSessionStage.BeforeAudioEof, token);
+        AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator;
+        bool alreadyStarted;
+        try
+        {
+            lock (_gate)
+            {
+                if (_stopping) return;
+                alreadyStarted = _started;
+                _startup.MarkAudioEofPending(!alreadyStarted);
+                coordinator = alreadyStarted ? _coordinator : (_startup.CanCommit() ? CommitAudioStartupLocked() : null);
+            }
+            if (coordinator is null) return;
+            if (!alreadyStarted) _stageHook?.Invoke(AvSessionStage.StartupCommitted, token);
+            _startup.DrainAudioBlocking(coordinator, AudioGeneration, _audioWriteGate, _gate, IsStoppingLocked, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error)
+        {
+            FailRuntime(PlaybackFaultStage.Read, error);
+        }
+    }
+
+    /// <summary>
+    ///     <para>在所有权已移交暂存器后尝试提交启动并推送暂存音频，任何异常走会话故障通道而不外泄。</para>
+    ///     <para>Attempts startup commit and staged audio pumping after ownership transfer, routing any failure through the session fault channel.</para>
+    /// </summary>
+    private void TryCommitAndPumpAfterStage(CancellationToken token)
+    {
+        try
+        {
+            AudioPlaybackCoordinator<DecodedVideoFrame>? newlyStarted = null;
+            lock (_gate)
+            {
+                if (!_stopping && !_started && _startup.CanCommit())
+                    newlyStarted = CommitAudioStartupLocked();
+            }
+            if (newlyStarted is not null)
+            {
+                _stageHook?.Invoke(AvSessionStage.StartupCommitted, token);
+                _startup.TryPumpAudio(newlyStarted, AudioGeneration, _audioWriteGate, _gate, IsStoppingLocked);
+            }
+        }
+        catch (Exception error)
+        {
+            FailRuntime(PlaybackFaultStage.Read, error);
+        }
+    }
+
+    /// <summary>
+    ///     <para>锁内提交启动暂存并创建音频播放协调器。</para>
+    ///     <para>Commits startup staging and creates the audio playback coordinator under lock.</para>
+    /// </summary>
+    private AudioPlaybackCoordinator<DecodedVideoFrame> CommitAudioStartupLocked()
+    {
+        long originTicks = _startup.Commit(_videoSource, _stopping || _cts.IsCancellationRequested);
+        var coordinator = new AudioPlaybackCoordinator<DecodedVideoFrame>(
+            _audioOutput!, AudioGeneration, _negotiatedFormat!.Value,
+            _videoSource, _submitter, _clock, originTicks, _options);
+        if (_paused) coordinator.SetPaused(true);
+        _coordinator = coordinator;
+        _videoCore = coordinator.Video;
+        _started = true;
+        _ = WatchCoreCompletionAsync(coordinator.Video);
+        return coordinator;
+    }
+
+    /// <summary>
+    ///     <para>处理解复用线程停止、取消或异常，合并已有故障并在未建协调器时关闭已登记的输出。</para>
+    ///     <para>Handles demux stop, cancellation or fault, preserving existing faults and closing an unowned registered output.</para>
+    /// </summary>
+    private void HandleDemuxStopped(Exception? error)
+    {
+        PlaybackCore<DecodedVideoFrame>? core;
+        bool openPending = !_opening.Task.IsCompleted;
+        PlaybackFault? fault;
+        lock (_gate)
+        {
+            if (error is not null)
+            {
+                _stopping = true;
+                _fault ??= new PlaybackFault(
+                    openPending ? PlaybackFaultStage.Open : PlaybackFaultStage.Read,
+                    error.Message, error, 0);
+            }
+            fault = _fault;
+            core = _videoCore;
+        }
+        if (fault is not null)
+        {
+            RequestCancelInternal();
+            _videoSource.Fail(fault);
+            core?.Cancel();
+        }
+        if (core is null)
+        {
+            try { CloseUnownedOutputAsync().GetAwaiter().GetResult(); }
+            catch (Exception closeError)
+            {
+                lock (_gate) _cleanupFault ??= new PlaybackFault(PlaybackFaultStage.Cleanup, closeError.Message, closeError, 0);
+            }
+            lock (_gate) _startup.DisposeAll();
+            _videoSource.Dispose();
+            if (fault is not null) _completion.TrySetException(new PlaybackFaultException(fault));
+            else _completion.TrySetCanceled();
+        }
+        if (openPending)
+        {
+            _opening.TrySetException(fault is not null
+                ? BuildOpenException(error, fault)
+                : new MediaPlaybackOpenException(new MediaError(MediaErrorKind.Canceled, "打开在完成之前被取消。")));
+        }
+    }
+
+    /// <summary>
+    ///     <para>记录首个运行时故障并唤醒解复用线程、视频桥接与视频调度核心。</para>
+    ///     <para>Records the first runtime fault and wakes demux, the video bridge and the video core.</para>
+    /// </summary>
+    private void FailRuntime(PlaybackFaultStage stage, Exception error)
+    {
+        var fault = new PlaybackFault(stage, error.Message, error, 0);
+        PlaybackCore<DecodedVideoFrame>? core;
+        lock (_gate)
+        {
+            _stopping = true;
+            _fault ??= fault;
+            core = _videoCore;
+        }
+        RequestCancelInternal();
+        _videoSource.Fail(fault);
+        core?.Cancel();
+    }
+
+    /// <summary>
+    ///     <para>从异常或故障构造结构化打开异常，容忍空异常引用。</para>
+    ///     <para>Builds a structured open exception from an exception or fault, tolerating a null exception.</para>
+    /// </summary>
+    private MediaPlaybackOpenException BuildOpenException(Exception? error, PlaybackFault? fault)
+    {
+        if (error is MediaPlaybackOpenException openError) return openError;
+        string message = error?.Message ?? fault?.Message ?? "打开媒体失败。";
+        if (_source.OpenError.Kind != MediaErrorKind.None) return new MediaPlaybackOpenException(_source.OpenError);
+        if (_source.AudioFailure != MediaErrorKind.None) return new MediaPlaybackOpenException(new MediaError(_source.AudioFailure, message));
+        return new MediaPlaybackOpenException(new MediaError(MediaErrorKind.Unknown, message));
+    }
+
+    /// <summary>
+    ///     <para>监听视频调度核心完成，等待解复用与解码线程退出后发布统一终态。</para>
+    ///     <para>Observes video core completion and publishes the unified terminal outcome after workers exit.</para>
+    /// </summary>
+    private async Task WatchCoreCompletionAsync(PlaybackCore<DecodedVideoFrame> core)
+    {
+        try { await core.Completion.ConfigureAwait(false); }
+        catch { }
+        if (!core.Completion.IsCompletedSuccessfully) RequestCancelInternal();
+        await _demuxTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        PlaybackFault? sessionFault;
+        lock (_gate) sessionFault = _fault;
+        if (sessionFault is not null) _completion.TrySetException(new PlaybackFaultException(sessionFault));
+        else if (core.Completion.IsCompletedSuccessfully) _completion.TrySetResult();
+        else if (core.Completion.IsCanceled) _completion.TrySetCanceled();
+        else _completion.TrySetException(core.Completion.Exception!.InnerExceptions);
+    }
+
+    /// <summary>
+    ///     <para>关闭尚未移交给协调器的已登记音频输出；超时或失败时保留所有权以允许重试。</para>
+    ///     <para>Closes a registered audio output not yet owned by a coordinator, retaining ownership on timeout or failure for retry.</para>
+    /// </summary>
+    private async Task CloseUnownedOutputAsync()
+    {
+        IAudioOutput? output;
+        lock (_gate)
+        {
+            if (_coordinator is not null || _audioOutputClosed || _audioOutput is null) return;
+            output = _audioOutput;
+        }
+        await output.CloseAsync(AudioGeneration).ConfigureAwait(false);
+        lock (_gate) _audioOutputClosed = true;
+    }
+
+    /// <summary>
+    ///     <para>异步等待全部在途 Tick 退出，确保清理暂存与销毁协调器时不与节拍线程并发。</para>
+    ///     <para>Asynchronously awaits all in-flight Tick calls to exit before cleaning staging or disposing the coordinator.</para>
+    /// </summary>
+    private Task WaitForInFlightTicksAsync()
+    {
+        lock (_gate)
+        {
+            if (_activeTicks == 0) return Task.CompletedTask;
+            _ticksDrained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return _ticksDrained.Task;
+        }
+    }
+
+    /// <summary>
+    ///     <para>执行三态异步关闭流程：先停止新节拍并等待解复用线程与在途节拍全部退出，再清理暂存并关闭协调器或输出。</para>
+    ///     <para>Runs three-state async shutdown: stops new ticks, awaits demux workers and in-flight ticks, then cleans staging and closes the coordinator or output.</para>
+    /// </summary>
+    private async Task CloseAsync()
+    {
+        bool closed = false;
+        try
+        {
+            Cancel();
+            if (!_workersJoined)
+            {
+                await _demuxTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                _source.Dispose();
+                _workersJoined = true;
+            }
+            _stageHook?.Invoke(AvSessionStage.WaitingInFlightTicks, CancellationToken.None);
+            await WaitForInFlightTicksAsync().ConfigureAwait(false);
+            lock (_gate) _startup.DisposeAll();
+            _stageHook?.Invoke(AvSessionStage.StagedDisposed, CancellationToken.None);
+
+            AudioPlaybackCoordinator<DecodedVideoFrame>? coordinator;
+            PlaybackCore<DecodedVideoFrame>? videoCore;
+            lock (_gate) (coordinator, videoCore) = (_coordinator, _videoCore);
+            if (coordinator is not null)
+            {
+                await coordinator.DisposeAsync().ConfigureAwait(false);
+                lock (_gate) _audioOutputClosed = true;
+            }
+            else
+            {
+                if (!_videoCleaned)
+                {
+                    if (videoCore is not null) await videoCore.DisposeAsync().ConfigureAwait(false);
+                    else _videoSource.Dispose();
+                    _videoCleaned = true;
+                }
+                await CloseUnownedOutputAsync().ConfigureAwait(false);
+            }
+            closed = true;
+        }
+        catch (Exception error)
+        {
+            lock (_gate) _cleanupFault ??= new PlaybackFault(PlaybackFaultStage.Cleanup, error.Message, error, 0);
+            throw;
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (closed)
+                {
+                    _disposed = true;
+                    _cts.Dispose();
+                }
+                else
+                {
+                    // 关闭超时或失败时保留所有权，允许后续 DisposeAsync 重试关闭设备。
+                    _cleanupTask = null;
+                }
+            }
+        }
+    }
+}
