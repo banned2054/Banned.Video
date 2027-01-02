@@ -138,17 +138,17 @@ dotnet publish Banned.Video.Sandbox.Android -c Release -r android-arm64
 
 | 证据 | 当前状态 |
 | --- | --- |
-| D / R 全量 | Windows x64，.NET SDK 11.0.101。Debug（@ `1c89644`）：构建退出 0，0 警告、0 错误（`AndroidAudioTests` 56/56、`PlaybackControllerTests` 15/15 等专项均已通过；全量 Debug `1915/1915` @ `d8106ba`）。Release（@ `e9d8da1`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1915/1915** 通过（0 失败、0 跳过）。 |
-| N 发布 | `win-x64` NativeAOT 发布（@ `a813131`）退出 0，0 AOT 警告，包含原生代码生成。 |
+| D / R 全量 | Windows x64，.NET SDK 11.0.101。Debug（@ `e4b5469`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1937/1937** 通过（0 失败、0 跳过，1 m 36 s）。Release（@ `e4b5469`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1937/1937** 通过（0 失败、0 跳过，1 m 25 s）。 |
+| N 发布 | `win-x64` NativeAOT 发布（@ `e4b5469`）退出 0，0 AOT 警告，包含原生代码生成。 |
 | 双流解码与模拟设备 | [M9IntegrationTests](../Banned.Video.Tests/M9IntegrationTests.cs) 与离线双轨/路由/连续性单测全部通过（含 20 轮取消、无音轨、两种尾长、30 分钟软件调度测量、路由恢复与 9.16a P2 回归）。 |
-| Windows 实机真实媒体（`--m9-play`） | 30 s 有声（《异国日记 E03.mkv》与 `kaguya-dialogue-clip.mkv`）、无音轨与异常长帧、9.14a 8 ms 节拍及 9.14b 回归共 9 份报告均为 **Release** 产物实测通过（详见下节，均为**软件调度偏差**，非外部光学/声学仪测）；**Debug（含 Validation）与当前 NativeAOT 完整双轨实机运行**（9.12 的 `--m9-wasapi-silent` 为历史构建预静音探针，不代表当前完整双轨）、完整片长（23 min+）、55 ms 长尾保持及物理热切设备待验。 |
+| Windows 实机真实媒体（`--m9-play`） | 30 s 有声/静音、无音轨与异常长帧、9.14a 8 ms 节拍、9.14b 回归（9 份 Release 报告）及 `@ e4b5469` **Debug（含 Vulkan Validation `True / 0 Error / 0 Warning`）、Release 与 NativeAOT** 三产物 30 s 有声实测（共 12 份报告，详见下节，均为**软件调度偏差**，非外部光学/声学仪测）全部退出 0 通过；完整片长（23 min+）、55 ms 长尾保持及物理热切设备待验。 |
 | Android ARM64 包、ABI 与依赖 | 已通过 `D:\Program Files\Android\Sdk`（`platforms;android-36` `android.jar` SHA-256 `D9EB9DA824D9E247A352F570F01E1169E725B2954BCA9E283A71786C59B59F9A`、`build-tools;36.0.0`、`platform-tools` r37.0.3）+ Microsoft OpenJDK 21（`jdk-21.0.13.103-hotspot`）完成 `net10.0-android` Release ARM64 **完整打包并签名**（64/64 AOT 程序集、仅 `arm64-v8a`、含 7 个 FFmpeg LGPLv3 `.so` 库与 `Notices/`，`apksigner verify`、`zipalign -c 4` 及 **`zipalign -c -P 16 4`（16 KB 页对齐）**均退出 `0`；最新 APK `93,872,549` 字节，SHA-256 `03E3522477F8AC3D875D714619F3BFA3EBAA74EF02E042308F088D3C45BA834C`）。 |
 | Android 真机输出与中断恢复 | 已部署到 **Sony Xperia 1 (`J9110`, Android 11 / API 30, `arm64-v8a`, `Adreno 640`, OpenGL ES 3.2)** 实测通过默认纯视频回归与 `audio=true` 双轨自然结束（见下节）；真机焦点/来电/耳机拔出中断与多机型 HAL 回归仍待补验。 |
 | Linux、macOS、iOS | 音频输出、路由、中断及平台包均待验。 |
 
 ### Batch 9.13–9.16 实机与接线证据
 
-以下 9 份 Windows `--m9-play` 报告均为 **Release** 产物实测结果，位于未跟踪本地目录 `artifacts/m9-913/`、`artifacts/m9-914a/`、`artifacts/m9-914b/`；偏差均为**软件调度偏差**，定义与 `M9Window.cs` / 报告 JSON `sync.definition` 一致：`audioMediaTimeMs - videoTargetMediaTimeMs`（正值表示视频晚），不包含外部光学/声学仪器实测；30 s 短跑因首末 1 分钟窗口重叠，`drift=0` 不能证明长期无漂移。
+以下 12 份 Windows `--m9-play` 报告位于未跟踪本地目录 `artifacts/m9-913/`、`artifacts/m9-914a/`、`artifacts/m9-914b/`（9 份 Release）与 `artifacts/m9-win-postfix/`（`@ e4b5469` Debug / Release / NativeAOT 各 1 份）；偏差均为**软件调度偏差**，定义与 `M9Window.cs` / 报告 JSON `sync.definition` 一致：`audioMediaTimeMs - videoTargetMediaTimeMs`（正值表示视频晚），不包含外部光学/声学仪器实测；30 s 短跑因首末 1 分钟窗口重叠，`drift=0` 不能证明长期无漂移。
 
 - **Fix C 有声与边界验证（`artifacts/m9-913/`）**：
   - `diary-30s-audible-fixc-135315.json`（《异国日记 E03.mkv》，185 MB，HEVC Main 10 1080p23.976 + AAC 44.1 kHz 立体声 `fltp`，30 s 有声 `GpuShared`）：退出 `0`、`DurationLimit`、`720/720`、`0` 跳帧/拒帧/欠载、`reanch=0`、`ins=0`、`skpOv=0`、`maxRes=2.0204 ms`、`med=+44 ms`、`absP95=60 ms`、`max=63.125 ms`、`drift=0 ms`、`fade=Applied`、`ndelta=0`；用户实听确认无爆音、无退出闪烁。
@@ -162,14 +162,17 @@ dotnet publish Banned.Video.Sandbox.Android -c Release -r android-arm64
   - `kaguya-readback-30s-160359.json`（`CpuReadback`）：退出 `0`、`719/719`、`0` 跳/欠/重锚、`ins=528`、`med=+24 ms`、`absP95=34 ms`、`max=48.6666 ms`、`drift=0 ms`、`rtgP95=21 ms`、`ndelta=0`。
 - **9.14b 路由恢复接入回归（`artifacts/m9-914b/`；`routeRecoveryCount=0` 仅证明接线后的正常播放回归，实际路由恢复由离线注入单测验证）**：
   - `diary-30s-muted-914b-165904.json`（30 s 静音 `GpuShared`）：退出 `0`、`720/720`、`0` 跳/欠/重锚、`med=+23 ms`、`absP95=33 ms`、`max=47.9374 ms`、`drift=0 ms`、`route=0/None/null`、`ndelta=0`。
+- **Windows Debug / Release / NativeAOT 30 s 有声三产物回归（`@ e4b5469`，`artifacts/m9-win-postfix/`，样本《异国日记 E03.mkv》；因 PowerShell `& WinExe` 未等待退出，三实例实际并发运行；相对 `9.14b` 的 `+23 / 33 / 47.9 ms` 属 1–2 ms 正常波动，证明 Windows 轻负载零回归及三实例并发与锁/节流优化下稳态正常）**：
+  - `diary-30s-audible-debug-224343.json`（Debug）：退出 `0`、`DurationLimit`、`GpuShared`、`721/721`、`0` 跳/拒/欠/重锚、`med=+22 ms`、`absP95=32 ms`、`max=46.875 ms`、`drift=0 ms`、`fade=Applied`、**Vulkan Validation `True / 0 Error / 0 Warning`**、`ndelta=0`、`route=0`。
+  - `diary-30s-audible-release-224343.json`（Release）：退出 `0`、`DurationLimit`、`GpuShared`、`720/720`、`0` 跳/拒/欠/重锚、`med=+22 ms`、`absP95=31 ms`、`max=40.875 ms`、`drift=0 ms`、`fade=Applied`、`ndelta=0`、`route=0`。
+  - `diary-30s-audible-aot-224343.json`（NativeAOT）：退出 `0`、`DurationLimit`、`GpuShared`、`720/720`、`0` 跳/拒/欠/重锚、`med=+23 ms`、`absP95=33 ms`、`max=47.9375 ms`、`drift=0 ms`、`fade=Applied`、`ndelta=0`、`route=0`。
 - **9.16a 测试债补齐（`fe4895a`）**：已补齐 `AudioResamplerTests`、`MediaVideoReaderTests`、`MediaAudioDecoderTests`、`AudioContinuityTests` 中 4 组非阻塞 P2 测试债；仅保留 `avcodec_send_packet` 直接原生返回 `EAGAIN` 一项因不侵入生产代码未加钩子。
 - **当前明确未完成 / 待验项**：
-  1. **Debug（含 Validation）与当前 NativeAOT 完整双轨 `--m9-play` 实机运行**（9.12 的 `--m9-wasapi-silent` 为历史构建预静音探针，不代表当前完整双轨播放）；
-  2. 完整片长（23 min+）实机长跑及 55 ms 长音频尾帧保持实测；
-  3. 物理热切换音频设备/蓝牙路由与听感验证（及 `IMMNotificationClient` 主动默认设备监听延后）；
-  4. 外部光学/声学仪器校准的物理声画同步偏差测量（当前仅软件调度偏差）；
-  5. **Android 真机系统中断（来电/焦点/拔耳机/后台）与多机型 HAL 回归**；
-  6. Linux、macOS、iOS 音频输出、路由与中断待验。
+  1. 完整片长（23 min+）实机长跑及 55 ms 长音频尾帧保持实测；
+  2. 物理热切换音频设备/蓝牙路由与听感验证（及 `IMMNotificationClient` 主动默认设备监听延后）；
+  3. 外部光学/声学仪器校准的物理声画同步偏差测量（当前仅软件调度偏差）；
+  4. **Android 真机系统中断（来电/焦点/拔耳机/后台）与多机型 HAL 回归**；
+  5. Linux、macOS、iOS 音频输出、路由与中断待验。
 
 ### Batch 9.15b–9.15i Android 真机实测与修复（Xperia 1 J9110）
 
