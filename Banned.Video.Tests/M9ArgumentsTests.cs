@@ -384,6 +384,28 @@ public sealed class M9ArgumentsTests
 
         Assert.That(root.GetProperty("input").GetProperty("fileBytes").GetInt64(), Is.EqualTo(6_650_000_000L));
         Assert.That(root.GetProperty("output").GetProperty("acceptedFrames").GetInt64(), Is.EqualTo(409_000_000L));
+        Assert.That(root.GetProperty("output").GetProperty("routeRecoveryCount").GetInt64(), Is.EqualTo(0));
+        Assert.That(root.GetProperty("output").GetProperty("lastRouteReason").GetString(), Is.EqualTo("None"));
+        Assert.That(root.GetProperty("output").GetProperty("lastRouteHResult").ValueKind, Is.EqualTo(JsonValueKind.Null));
+        Assert.That(root.GetProperty("output").GetProperty("routeFailureDetail").ValueKind, Is.EqualTo(JsonValueKind.Null));
+
+        // 另写一份带路由故障诊断的报告，验证非空字段准确序列化
+        string faultReportPath = Path.Combine(_tempDir, "route-fault-report.json");
+        var faultData = new M9ReportData
+        {
+            Arguments = new M9PlayArguments(@"C:\Media\Movie.mkv", faultReportPath),
+            RouteRecoveryCount = 2,
+            LastRouteReason = AudioRouteReason.FormatUnavailable.ToString(),
+            LastRouteHResult = WasapiErrors.UnsupportedFormat,
+            RouteFailureDetail = "Unrecoverable: sample rate mismatch."
+        };
+        Assert.That(M9ReportWriter.TryWrite(faultReportPath, faultData, out string? faultErr), Is.True, faultErr);
+        using JsonDocument faultDoc = JsonDocument.Parse(File.ReadAllText(faultReportPath));
+        JsonElement faultOut = faultDoc.RootElement.GetProperty("output");
+        Assert.That(faultOut.GetProperty("routeRecoveryCount").GetInt64(), Is.EqualTo(2));
+        Assert.That(faultOut.GetProperty("lastRouteReason").GetString(), Is.EqualTo("FormatUnavailable"));
+        Assert.That(faultOut.GetProperty("lastRouteHResult").GetInt32(), Is.EqualTo(WasapiErrors.UnsupportedFormat));
+        Assert.That(faultOut.GetProperty("routeFailureDetail").GetString(), Is.EqualTo("Unrecoverable: sample rate mismatch."));
         Assert.That(root.GetProperty("audio").GetProperty("selectedStreamIndex").GetInt32(), Is.EqualTo(2));
         Assert.That(root.GetProperty("audio").GetProperty("sourceSampleRate").GetInt32(), Is.EqualTo(48000));
         Assert.That(root.GetProperty("audio").GetProperty("sourceChannels").GetInt32(), Is.EqualTo(6));
@@ -730,12 +752,42 @@ public sealed class M9ArgumentsTests
             disposeSessionAsync: () => { events.Add("DisposeSession"); return Task.CompletedTask; },
             drainAndDetachPresentationAsync: () => { events.Add("DrainDetach"); return Task.FromResult(true); },
             clearFrameTick: () => events.Add("ClearFrameTick"),
-            disposeEngineAsync: () => { events.Add("DisposeEngine"); return Task.CompletedTask; });
+            disposeEngineAsync: () => { events.Add("DisposeEngine"); return Task.CompletedTask; },
+            stopRouteRecoveryAsync: () => { events.Add("StopRouteRecovery"); return Task.FromResult(true); });
 
         string[] expected = expectFade
-            ? ["FadeOut", "DisposeSession", "DrainDetach", "ClearFrameTick", "DisposeEngine"]
-            : ["DisposeSession", "DrainDetach", "ClearFrameTick", "DisposeEngine"];
+            ? ["StopRouteRecovery", "FadeOut", "DisposeSession", "DrainDetach", "ClearFrameTick", "DisposeEngine"]
+            : ["StopRouteRecovery", "DisposeSession", "DrainDetach", "ClearFrameTick", "DisposeEngine"];
         Assert.That(events, Is.EqualTo(expected));
+    }
+
+    /// <summary>
+    ///     <para>验证停止路由恢复返回失败或抛异常时跳过音频淡出与会话回收，同时仍完成呈现分离、清空 FrameTick 与释放渲染引擎。</para>
+    ///     <para>Verifies route-stop failure or exception skips fade-out and session disposal while still detaching presentation, clearing FrameTick and disposing the engine.</para>
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ShutdownSequence_RouteStopFailure_SkipsFadeOutAndDisposeSession_StillDetachesAndDisposesEngine(
+        bool throwOnRouteStop)
+    {
+        var events = new List<string>();
+        await M9PlaybackRun.RunShutdownSequenceAsync(
+            M9TerminalKind.DurationLimit,
+            muted: false,
+            failure: null,
+            gracefulFadeOutAsync: () => { events.Add("FadeOut"); return Task.CompletedTask; },
+            disposeSessionAsync: () => { events.Add("DisposeSession"); return Task.CompletedTask; },
+            drainAndDetachPresentationAsync: () => { events.Add("DrainDetach"); return Task.FromResult(true); },
+            clearFrameTick: () => events.Add("ClearFrameTick"),
+            disposeEngineAsync: () => { events.Add("DisposeEngine"); return Task.CompletedTask; },
+            stopRouteRecoveryAsync: () =>
+            {
+                events.Add("StopRouteRecovery");
+                if (throwOnRouteStop) throw new TimeoutException("Simulated route stop timeout.");
+                return Task.FromResult(false);
+            });
+
+        Assert.That(events, Is.EqualTo(new[] { "StopRouteRecovery", "DrainDetach", "ClearFrameTick", "DisposeEngine" }));
     }
 
     /// <summary>

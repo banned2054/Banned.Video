@@ -384,6 +384,12 @@ internal sealed class M9PlaybackRun
     internal M9DiagnosticRing Diagnostics { get; } = new();
 
     /// <summary>
+    ///     <para>本次运行的 Windows 音频路由自动恢复宿主。</para>
+    ///     <para>Windows audio route automatic recovery host for this run.</para>
+    /// </summary>
+    internal WasapiRouteSessionHost RouteHost { get; } = new();
+
+    /// <summary>
     ///     <para>最近一次由工厂创建的 WASAPI 输出实例（无音轨时为空）。</para>
     ///     <para>Most recently created WASAPI output instance, or null when video-only.</para>
     /// </summary>
@@ -431,8 +437,8 @@ internal sealed class M9PlaybackRun
         outcome is AudioGracefulStopOutcome.Failed or AudioGracefulStopOutcome.SkippedFailed or AudioGracefulStopOutcome.TimedOut;
 
     /// <summary>
-    ///     <para>按防爆音与防闪固定顺序执行关闭：条件音频淡出 → 会话取消与回收 → 呈现目标排空分离；仅在确认分离后才清空 FrameTick 并释放渲染引擎。</para>
-    ///     <para>Executes shutdown in anti-pop and anti-flash order: conditional audio fade-out, session cancel/dispose, presentation drain/detach; clears FrameTick and disposes engine only if detach succeeds.</para>
+    ///     <para>按防爆音与防闪固定顺序执行关闭：停止路由恢复 → 条件音频淡出 → 会话取消与回收 → 呈现目标排空分离；仅在确认分离后才清空 FrameTick 并释放渲染引擎。</para>
+    ///     <para>Executes shutdown in anti-pop and anti-flash order: stop route recovery, conditional audio fade-out, session cancel/dispose, presentation drain/detach; clears FrameTick and disposes engine only if detach succeeds.</para>
     /// </summary>
     internal static async Task RunShutdownSequenceAsync(
         M9TerminalKind terminal,
@@ -442,12 +448,30 @@ internal sealed class M9PlaybackRun
         Func<Task> disposeSessionAsync,
         Func<Task<bool>> drainAndDetachPresentationAsync,
         Action clearFrameTick,
-        Func<Task> disposeEngineAsync)
+        Func<Task> disposeEngineAsync,
+        Func<Task<bool>>? stopRouteRecoveryAsync = null)
     {
-        if (ShouldGracefullyFadeOut(terminal, muted, failure))
-            await gracefulFadeOutAsync();
+        bool routeStopped = true;
+        if (stopRouteRecoveryAsync is not null)
+        {
+            try
+            {
+                routeStopped = await stopRouteRecoveryAsync();
+            }
+            catch
+            {
+                routeStopped = false;
+            }
+        }
 
-        await disposeSessionAsync();
+        // 仅在路由恢复确认停止后才执行音频淡出与会话回收，避免在途恢复超时后再次挂起或抢占已失控设备。
+        if (routeStopped)
+        {
+            if (ShouldGracefullyFadeOut(terminal, muted, failure))
+                await gracefulFadeOutAsync();
+
+            await disposeSessionAsync();
+        }
 
         bool detached;
         try

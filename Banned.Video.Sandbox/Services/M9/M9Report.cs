@@ -320,6 +320,30 @@ internal sealed class M9ReportData
     internal WasapiOutputDiagnostics? Output { get; init; }
 
     /// <summary>
+    ///     <para>路由自动恢复成功次数。</para>
+    ///     <para>Count of successful automatic audio route recoveries.</para>
+    /// </summary>
+    internal long RouteRecoveryCount { get; init; }
+
+    /// <summary>
+    ///     <para>最近一次路由事件原因名称。</para>
+    ///     <para>Name of the most recent audio route event reason.</para>
+    /// </summary>
+    internal string LastRouteReason { get; init; } = "None";
+
+    /// <summary>
+    ///     <para>最近一次路由事件的底层 HRESULT，无事件时为空。</para>
+    ///     <para>Underlying HRESULT of the most recent route event, or null if none.</para>
+    /// </summary>
+    internal int? LastRouteHResult { get; init; }
+
+    /// <summary>
+    ///     <para>不可恢复路由故障的详细说明，健康或已恢复时为空。</para>
+    ///     <para>Failure detail of an unrecoverable route interruption, or null when healthy or recovered.</para>
+    /// </summary>
+    internal string? RouteFailureDetail { get; init; }
+
+    /// <summary>
     ///     <para>协调器确认内容帧数。</para>
     ///     <para>Coordinator confirmed content frames.</para>
     /// </summary>
@@ -709,6 +733,10 @@ internal static class M9ReportWriter
         json.WriteString("gracefulStopOutcome", o.GracefulStopOutcome.ToString());
         json.WriteString("failureKind", o.FailureKind.ToString());
         json.WriteString("lastError", o.LastError);
+        json.WriteNumber("routeRecoveryCount", d.RouteRecoveryCount);
+        json.WriteString("lastRouteReason", d.LastRouteReason);
+        WriteNullableLong(json, "lastRouteHResult", d.LastRouteHResult);
+        json.WriteString("routeFailureDetail", d.RouteFailureDetail);
         json.WriteEndObject();
 
         json.WriteStartObject("clock");

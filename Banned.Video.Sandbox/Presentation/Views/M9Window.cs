@@ -180,7 +180,8 @@ internal sealed class M9Window : Window, IVideoFrameTick
                 clock,
                 _options,
                 M9PlaybackRun.RequestedAudioFormat,
-                OnBeforeSubmitFrame);
+                OnBeforeSubmitFrame,
+                routeHandler: _run.RouteHost);
             if (_suspended) _session.SetPaused(true);
             _progressWatch.Start();
             _monitor.Start();
@@ -733,6 +734,23 @@ internal sealed class M9Window : Window, IVideoFrameTick
                     _failureStage ??= "EngineCleanup";
                     _failure = CombineFailure(_failure, $"Engine cleanup: {error.Message}");
                 }
+            },
+            stopRouteRecoveryAsync: async () =>
+            {
+                if (_session is null) return true;
+                try
+                {
+                    await _session.StopRouteRecoveryAsync().AsTask().WaitAsync(limit);
+                    return true;
+                }
+                catch (Exception error)
+                {
+                    workersExited = false;
+                    _session.Cancel();
+                    _failureStage ??= "RouteStop";
+                    _failure = CombineFailure(_failure, $"Route stop: {error.Message}");
+                    return false;
+                }
             });
 
         VerifyInvariants(workersExited);
@@ -834,6 +852,7 @@ internal sealed class M9Window : Window, IVideoFrameTick
         PlaybackStatistics stats = _session?.Statistics ?? default;
         AudioPlaybackCoordinator<DecodedVideoFrame>? coord = _session?.AudioCoordinator;
         WasapiOutputDiagnostics? outputDiag = _run.AudioOutput?.GetDiagnostics();
+        WasapiRouteDiagnostics routeDiag = _run.RouteHost.GetDiagnostics();
         AudioFormat? negotiated = _session?.NegotiatedAudioFormat ?? outputDiag?.NegotiatedFormat;
         FFmpeg.Services.AudioSourceInfo? audioSource = _session?.AudioSource;
         bool? sampleRateConverted = audioSource is { SampleRate: int srcRate } && negotiated is { } negRate
@@ -901,6 +920,10 @@ internal sealed class M9Window : Window, IVideoFrameTick
             LastConfirmedFrameIndex = _lastConfirmed,
             Suspensions = _suspensions,
             Output = outputDiag,
+            RouteRecoveryCount = routeDiag.RecoveryCount,
+            LastRouteReason = routeDiag.LastReason.ToString(),
+            LastRouteHResult = routeDiag.LastReason != AudioRouteReason.None ? routeDiag.LastHResult : null,
+            RouteFailureDetail = routeDiag.FailureDetail,
             ConfirmedContentFrames = coord?.ConfirmedFrames ?? 0,
             ClockState = coord?.ClockState.ToString() ?? (_session?.HasAudio == true ? "NotStarted" : "MonotonicVideoOnly"),
             Sync = _run.Sync.Summarize(),
