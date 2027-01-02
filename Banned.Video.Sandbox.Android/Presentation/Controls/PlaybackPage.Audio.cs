@@ -14,8 +14,10 @@ namespace Banned.Video.Sandbox.Android.Presentation.Controls;
 
 internal sealed partial class PlaybackPage
 {
+    private static readonly long AndroidAudioClockTimeoutTicks = TimeSpan.FromMilliseconds(1000).Ticks;
     private AvPlaybackSession? _avSession;
     private volatile AAudioOutput? _audioOutput;
+    private SystemPlaybackClock? _audioClock;
     private AndroidAudioSessionPolicy? _audioPolicy;
     private WeakReference<PlaybackActivity>? _boundActivity;
     private bool _audioBound;
@@ -65,18 +67,26 @@ internal sealed partial class PlaybackPage
             Log.Warn(LogTag, "SoakSeconds ignored when audio=true.");
 #endif
         var clock = new SystemPlaybackClock();
+        _audioClock = clock;
         _audioPolicy = new AndroidAudioSessionPolicy();
         _audioPolicy.SetPlayIntent(true);
         _audioOutput = null;
         _boundActivity = null;
         _audioBound = false;
         _audioBindFailed = false;
+        // 移动 GPU/Skia 冷启动首帧初始化可能阻塞 UI 线程 350–620 ms，适度放宽采样间隔并保留真实设备卡死超时。
+        var audioOptions = new PlaybackCoreOptions
+        {
+            DeliveryConfirmation = _options.DeliveryConfirmation,
+            DeliveryTimeoutTicks = _options.DeliveryTimeoutTicks,
+            AudioClockTimeoutTicks = AndroidAudioClockTimeoutTicks
+        };
         _avSession = AvPlaybackSession.Create(
             path,
             engine,
             () => _audioOutput = new AAudioOutput(clock),
             clock,
-            _options,
+            audioOptions,
             beforeSubmit: frame => engine.SetSampleAspectRatio(
                 frame.SarNumerator, frame.SarDenominator, frame.Color.ChromaLocation));
 
@@ -293,6 +303,7 @@ internal sealed partial class PlaybackPage
     private async Task<bool> DisposeAudioSessionAsync()
     {
         AvPlaybackSession session = _avSession!;
+        if (session.State == PlaybackState.Faulted) LogAudioClockDiagnostic(session);
         await session.DisposeAsync();
         Report("Terminal");
         if (!session.Completion.IsCompleted)
@@ -312,6 +323,22 @@ internal sealed partial class PlaybackPage
     }
 
     /// <summary>
+    ///     <para>仅在会话故障退出时输出一次 AAudio 时钟与快照诊断，绝不逐帧刷屏。</para>
+    ///     <para>Logs a single AAudio clock and snapshot diagnostic line only on faulted session exit.</para>
+    /// </summary>
+    private void LogAudioClockDiagnostic(AvPlaybackSession session)
+    {
+        AAudioOutput? output = _audioOutput;
+        AudioPositionSnapshot snap = output is not null ? output.LastPositionSnapshot : default;
+        long nowTicks = _audioClock?.Now ?? 0;
+        double ageMs = (nowTicks - snap.SampledAtClockTicks) / (double)TimeSpan.TicksPerMillisecond;
+        Log.Warn(LogTag,
+            $"AudioClockDiag session={session.SessionId} clockState={session.AudioCoordinator?.ClockState} " +
+            $"lastReliability={snap.Reliability} lastSource={snap.Source} pos={snap.Position} " +
+            $"sampledAtTicks={snap.SampledAtClockTicks} nowTicks={nowTicks} ageMs={ageMs:F1} failureKind={output?.FailureKind}");
+    }
+
+    /// <summary>
     ///     <para>在引擎释放完成后清空双轨会话与音频宿主对象引用。</para>
     ///     <para>Clears dual-track session and audio host references after engine disposal completes.</para>
     /// </summary>
@@ -319,6 +346,7 @@ internal sealed partial class PlaybackPage
     {
         _avSession = null;
         _audioOutput = null;
+        _audioClock = null;
         _audioPolicy = null;
         _boundActivity = null;
         _audioBound = false;

@@ -259,8 +259,14 @@ internal static class AAudioPositionMath
     internal const string FramesEstimateSource = "AAudioStream_getFramesRead+StreamCapacityEstimate";
 
     /// <summary>
-    ///     <para>仅在原生查询之后采单调时间；时间戳有效时用设备时刻，否则按流容量给出有界校准估计或不可用。</para>
-    ///     <para>Samples monotonic time only after native queries; uses device timestamps or a capacity-bounded estimate, otherwise unavailable.</para>
+    ///     <para>设备时间戳可采信的最大陈旧度（80 毫秒）；超过时回退到帧计数校准估计，避免触发 100 毫秒时钟超时。</para>
+    ///     <para>Maximum trusted age of a device timestamp (80 ms); older timestamps fall back to frame-count estimates instead of tripping the 100 ms clock timeout.</para>
+    /// </summary>
+    internal const long MaxTimestampAgeNanos = 80_000_000L;
+
+    /// <summary>
+    ///     <para>仅在原生查询之后采单调时间；时间戳有效且未过旧时用设备时刻，否则按流容量给出有界校准估计或不可用。</para>
+    ///     <para>Samples monotonic time only after native queries; uses fresh device timestamps or a capacity-bounded estimate, otherwise unavailable.</para>
     /// </summary>
     internal static AudioPositionSnapshot Sample(
         long generation, long timestampFrames, long timestampNanos, long framesRead,
@@ -274,7 +280,8 @@ internal static class AAudioPositionMath
 
         Int128 age = (Int128)nowMonotonicNanos - timestampNanos;
         bool hasTimestamp = timestampNanos > 0 && timestampFrames >= 0 &&
-                            timestampNanos <= nowMonotonicNanos && age >= 0 && age <= (Int128)nowClockTicks * 100;
+                            timestampNanos <= nowMonotonicNanos && age >= 0 &&
+                            age <= MaxTimestampAgeNanos && age <= (Int128)nowClockTicks * 100;
         if (hasTimestamp)
             return new AudioPositionSnapshot(generation, timestampFrames, sampleRate,
                                              nowClockTicks - (long)(age / 100), true,

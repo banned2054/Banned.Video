@@ -1,3 +1,4 @@
+using Banned.Video.Playback;
 using Banned.Video.Playback.Models;
 using Banned.Video.Playback.Services;
 using Banned.Video.Sandbox.Android.Services.M9;
@@ -563,6 +564,103 @@ internal sealed class AndroidAudioTests
         Assert.That(async () => await output.OpenAsync(1, format),
                     Throws.TypeOf<PlatformNotSupportedException>());
         await output.CloseAsync(1);
+    }
+
+    /// <summary>
+    ///     <para>验证 Android 11 AAudio 返回陈旧设备时间戳（超过 80 ms）时自动回退到帧计数校准估计，不触发 100 ms 时钟超时。</para>
+    ///     <para>Verifies stale AAudio device timestamps (&gt; 80 ms old) fall back to frame-count estimates instead of tripping the 100 ms audio clock timeout.</para>
+    /// </summary>
+    [Test]
+    public void StaleDeviceTimestampBeyondAgeLimit_FallsBackToFramesEstimateWithoutClockTimeout()
+    {
+        var time = new ManualPlaybackClock();
+        var clock = new AudioMediaClock(time, 0);
+        clock.Reanchor(new(1, 48000, 0, 48000, 0, TimeSpan.TicksPerSecond));
+
+        // 模拟 t=200 ms 时 AAudioStream_getTimestamp 返回 150 ms 前的旧时间戳（age=150 ms > 80 ms）
+        time.Set(200 * TimeSpan.TicksPerMillisecond);
+        long nowNanos = 2_000_000_000L;
+        long staleTimestampNanos = nowNanos - 150_000_000L;
+        AudioPositionSnapshot sample = AAudioPositionMath.Sample(
+            generation: 1,
+            timestampFrames: 2400,
+            timestampNanos: staleTimestampNanos,
+            framesRead: 9600,
+            nowMonotonicNanos: nowNanos,
+            nowClockTicks: time.Now,
+            sampleRate: 48000,
+            underruns: 0,
+            capacityFrames: 4800);
+
+        Assert.That(sample.Reliability, Is.EqualTo(AudioClockReliability.CalibratedEstimate));
+        Assert.That(sample.Source, Is.EqualTo(AAudioPositionMath.FramesEstimateSource));
+        Assert.That(sample.SampledAtClockTicks, Is.EqualTo(time.Now));
+
+        // 新鲜设备时间戳（age=15 ms <= 80 ms）仍正常采用 DeviceTimestamp
+        AudioPositionSnapshot fresh = AAudioPositionMath.Sample(
+            generation: 1,
+            timestampFrames: 8880,
+            timestampNanos: nowNanos - 15_000_000L,
+            framesRead: 9600,
+            nowMonotonicNanos: nowNanos,
+            nowClockTicks: time.Now,
+            sampleRate: 48000,
+            underruns: 0,
+            capacityFrames: 4800);
+
+        Assert.That(fresh.Reliability, Is.EqualTo(AudioClockReliability.DeviceTimestamp));
+        Assert.That(fresh.Source, Is.EqualTo(AAudioPositionMath.TimestampSource));
+        Assert.That(fresh.SampledAtClockTicks, Is.EqualTo(time.Now - 15 * TimeSpan.TicksPerMillisecond));
+
+        // 验证陈旧时间戳回退样本可被默认 100 ms 时钟正常采纳（先以 t=200 ms 建锚再推进 20 ms）
+        clock.Reanchor(new(1, 48000, 0, 48000, 0, TimeSpan.TicksPerSecond));
+        time.Advance(20 * TimeSpan.TicksPerMillisecond);
+        AudioPositionSnapshot fallbackAt220 = AAudioPositionMath.Sample(
+            1, 2400, nowNanos - 150_000_000L, 10560, nowNanos, time.Now, 48000, 0, 4800);
+        Assert.That(clock.Update(fallbackAt220, running: true), Is.True);
+        Assert.That(clock.State, Is.EqualTo(AudioClockState.Running));
+    }
+
+    /// <summary>
+    ///     <para>验证配置 AudioClockTimeoutTicks=1000 ms 时可安全越过 400 ms 渲染冷启动停顿，同时超过 1000 ms 的真实卡死仍准确触发 TimedOut。</para>
+    ///     <para>Verifies AudioClockTimeoutTicks=1000 ms survives a 400 ms render cold-start stall while still catching a true &gt; 1000 ms hang with TimedOut.</para>
+    /// </summary>
+    [Test]
+    public async Task ConfiguredAudioClockTimeout_SurvivesColdStartStall_AndStillCatchesTrueHang()
+    {
+        var native = new FakeAAudioNative { CapacityFrames = 4800, WriteCeiling = 0 };
+        var time = new ManualPlaybackClock();
+        var output = new AAudioOutput(time, native: native);
+        await output.OpenAsync(1, native.Format);
+        var source = new PlaybackFakeSource(
+            new PlaybackFrameTracker(),
+            PlaybackSourceStep.Frame(PlaybackTimingSamples.Ms(0, 40)),
+            PlaybackSourceStep.Frame(PlaybackTimingSamples.Ms(40, 40)),
+            PlaybackSourceStep.End);
+        var options = new PlaybackCoreOptions { AudioClockTimeoutTicks = TimeSpan.FromMilliseconds(1000).Ticks };
+        await using var coordinator = new AudioPlaybackCoordinator<PlaybackTestFrame>(
+            output, 1, native.Format, source, new PlaybackSubmitterScript(), time, 0, options);
+        PlaybackTestWait.WaitForProducer(coordinator.Video, 2);
+
+        using var block = CreateBlock(1, native.Format, 48000);
+        Assert.That(coordinator.TryWrite(block), Is.EqualTo(9600));
+        time.Set(10 * TimeSpan.TicksPerMillisecond);
+        native.SetPosition(10, 480, -1);
+        coordinator.Tick();
+        Assert.That(coordinator.ClockState, Is.EqualTo(AudioClockState.Running));
+
+        // 模拟 Adreno 640 / Skia 首帧冷启动阻塞 UI 线程 400 ms：采样间隔 < 1000 ms，恢复正常推进
+        time.Set(410 * TimeSpan.TicksPerMillisecond);
+        native.SetPosition(410, 4800, -1);
+        coordinator.Tick();
+        Assert.That(coordinator.ClockState, Is.EqualTo(AudioClockState.Running));
+        Assert.That(output.LastPositionSnapshot.IsValid, Is.True);
+
+        // 超过 1000 ms 的真实卡死仍准确触发 TimedOut
+        time.Set(1510 * TimeSpan.TicksPerMillisecond);
+        native.SetPosition(1510, 9600, -1);
+        InvalidOperationException? fault = Assert.Throws<InvalidOperationException>(() => coordinator.Tick());
+        Assert.That(fault!.Message, Does.Contain("TimedOut"));
     }
 
     /// <summary>

@@ -76,6 +76,15 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     };
 
     /// <summary>
+    ///     <para>最近一次采样到的只读位置快照，供故障退出诊断使用。</para>
+    ///     <para>Most recently sampled read-only position snapshot for fault-exit diagnostics.</para>
+    /// </summary>
+    internal AudioPositionSnapshot LastPositionSnapshot
+    {
+        get { lock (_gate) return _snapshot; }
+    }
+
+    /// <summary>
     ///     <para>以严格递增代次打开共享输出流并返回协商格式。</para>
     ///     <para>Opens a shared output stream with a strictly increasing generation.</para>
     /// </summary>

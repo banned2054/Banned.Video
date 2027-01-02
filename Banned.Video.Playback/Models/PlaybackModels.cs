@@ -168,6 +168,12 @@ internal sealed class PlaybackCoreOptions
     ///     <para>Positive last-frame delivery deadline in monotonic ticks excluding suspension.</para>
     /// </summary>
     public long DeliveryTimeoutTicks { get; init; } = TimeSpan.FromSeconds(10).Ticks;
+
+    /// <summary>
+    ///     <para>音频设备位置采样的最大允许间隔（100 ns 刻度），默认 100 ms；移动宿主存在渲染冷启动停顿时可按实测上限适度放宽。</para>
+    ///     <para>Maximum allowed interval between audio device position samples in 100 ns ticks (default 100 ms); may be boundedly raised for mobile cold-start render stalls.</para>
+    /// </summary>
+    public long AudioClockTimeoutTicks { get; init; } = TimeSpan.TicksPerSecond / 10;
 }
 
 /// <summary>

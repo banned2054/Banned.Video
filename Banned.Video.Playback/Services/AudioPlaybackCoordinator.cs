@@ -43,7 +43,7 @@ internal sealed class AudioPlaybackCoordinator<TFrame> : IAsyncDisposable where 
         _generation = generation;
         _format = format;
         _window = new byte[checked(2 * format.SampleRate * format.BytesPerFrame)];
-        _clock = new AudioMediaClock(time, originTicks);
+        _clock = new AudioMediaClock(time, originTicks, options.AudioClockTimeoutTicks);
         Video = new PlaybackCore<TFrame>(source, submitter, time, options, _clock, originTicks, false);
     }
 
