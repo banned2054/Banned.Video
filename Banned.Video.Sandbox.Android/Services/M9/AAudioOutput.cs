@@ -16,7 +16,7 @@ namespace Banned.Video.Sandbox.Android.Services.M9;
 internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
 {
     private const int DefaultTimeoutMs = 2000;
-    private const long WriteTimeoutNanos = 5_000_000;
+    private const long WriteTimeoutNanos = 1_000_000;
     private const long StateWaitNanos = 50_000_000;
     private readonly Lock _gate = new();
     private readonly IPlaybackClock _clock;
@@ -496,7 +496,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
         var sample = AAudioPositionMath.Sample(generation, relativeTimestamp,
                                          hasTimestamp ? timestampNanos : 0, relativeFrames,
                                          nowNanos, nowTicks, _ring.Format.SampleRate, relativeUnderruns,
-                                         _native.Capacity(_stream));
+                                         _capacity);
         if (!sample.IsValid) return sample;
         _previousPosition = AAudioPositionMath.Transition(_previousPosition, sample);
         return _previousPosition;
@@ -563,7 +563,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             }
             else if (!draining)
             {
-                // 仅在环缓冲暂时为空的冷分支查询原生播放头：若 AAudio 内部缓冲仍有超过 1 块有效音频待播，等待解码补充而非补零制造假欠载。
+                // 仅在环缓冲暂时为空的冷分支查询原生播放头：只要 AAudio 内部缓冲仍有未播完的有效音频，等待解码补充而非补零制造假欠载。
                 long framesRead = _native.FramesRead(_stream);
                 long bufferedInDevice = framesRead >= 0
                     ? Math.Max(0, _submitted - Math.Max(0, framesRead - _framesReadBase))
@@ -572,7 +572,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
                     Volatile.Write(ref _maxBufferedInDevice, bufferedInDevice);
                 if (bufferedInDevice > 0)
                 {
-                    Thread.Sleep(1);
+                    if (_command == null) Thread.Sleep(1);
                     return;
                 }
 
@@ -587,10 +587,10 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
 
         int written = _native.Write(_stream, _pinned.AddrOfPinnedObject() + _pendingOffset,
                                     _pendingFrames, WriteTimeoutNanos);
-        // 零写或背压不消费待写块，保留未写后缀等待下一轮。
+        // 零写或背压不消费待写块，保留未写后缀等待下一轮；若有挂起控制命令则立即返回处理，不额外休眠。
         if (written == AAudioErrors.WouldBlock || written == AAudioErrors.Timeout || written == 0)
         {
-            Thread.Sleep(1);
+            if (_command == null) Thread.Sleep(1);
             return;
         }
         AAudioInterop.Check(written, "AAudioStream_write");

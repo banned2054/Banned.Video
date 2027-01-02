@@ -374,7 +374,7 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
         {
             if (!TryBindAudioSession() || IsAudioPlaybackBlocked) return false;
             sessionId = _avSession!.SessionId;
-            tick = _avSession.Tick();
+            tick = TickAudioSession();
         }
         if (tick.Kind == PlaybackTickKind.FrameSubmitted)
         {

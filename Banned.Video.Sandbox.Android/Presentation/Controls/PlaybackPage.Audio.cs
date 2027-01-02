@@ -8,6 +8,7 @@ using Banned.Video.Sandbox.Android.Services.M9;
 using Banned.Video.Vulkan.Services;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading.Tasks;
 
 namespace Banned.Video.Sandbox.Android.Presentation.Controls;
@@ -22,6 +23,8 @@ internal sealed partial class PlaybackPage
     private WeakReference<PlaybackActivity>? _boundActivity;
     private bool _audioBound;
     private bool _audioBindFailed;
+    private long _audioTickCount, _audioTickTotalTicks, _audioTickMaxTicks, _audioQueryCount;
+    private double _audioQueryTotalMs, _audioQueryMaxMs;
 
     /// <summary>
     ///     <para>当前活跃会话的唯一编号；无活跃会话时为空。</para>
@@ -74,6 +77,8 @@ internal sealed partial class PlaybackPage
         _boundActivity = null;
         _audioBound = false;
         _audioBindFailed = false;
+        _audioTickCount = _audioTickTotalTicks = _audioTickMaxTicks = _audioQueryCount = 0;
+        _audioQueryTotalMs = _audioQueryMaxMs = 0;
         // 移动 GPU/Skia 冷启动首帧初始化可能阻塞 UI 线程 350–620 ms，适度放宽采样间隔并保留真实设备卡死超时。
         var audioOptions = new PlaybackCoreOptions
         {
@@ -341,17 +346,43 @@ internal sealed partial class PlaybackPage
     }
 
     /// <summary>
-    ///     <para>在会话退出时输出一次 AAudio 欠载、暂停与消费帧数摘要。</para>
-    ///     <para>Logs a single summary of AAudio underruns, pauses and consumed/submitted frames at session exit.</para>
+    ///     <para>推进双轨会话节拍并以零分配标量累计单拍耗时与设备位置查询耗时。</para>
+    ///     <para>Advances the dual-track session tick and accumulates tick and device query timings with zero allocations.</para>
+    /// </summary>
+    private PlaybackTickResult TickAudioSession()
+    {
+        long start = Stopwatch.GetTimestamp();
+        PlaybackTickResult result = _avSession!.Tick(out double queryMs);
+        long elapsed = Stopwatch.GetTimestamp() - start;
+        _audioTickCount++;
+        _audioTickTotalTicks += elapsed;
+        if (elapsed > _audioTickMaxTicks) _audioTickMaxTicks = elapsed;
+        if (!double.IsNaN(queryMs))
+        {
+            _audioQueryCount++;
+            _audioQueryTotalMs += queryMs;
+            if (queryMs > _audioQueryMaxMs) _audioQueryMaxMs = queryMs;
+        }
+        return result;
+    }
+
+    /// <summary>
+    ///     <para>在会话退出时输出一次 AAudio 欠载、暂停、消费帧数与节拍/查询耗时摘要。</para>
+    ///     <para>Logs a single summary of AAudio underruns, pauses, frame counts and tick/query timings at session exit.</para>
     /// </summary>
     private void LogAudioOutputSummary(AvPlaybackSession session)
     {
         if (_audioOutput is not { } output) return;
+        double ticksToMs = 1000.0 / Stopwatch.Frequency;
+        double avgTickMs = _audioTickCount > 0 ? _audioTickTotalTicks * ticksToMs / _audioTickCount : 0;
+        double maxTickMs = _audioTickMaxTicks * ticksToMs;
+        double avgQueryMs = _audioQueryCount > 0 ? _audioQueryTotalMs / _audioQueryCount : 0;
         Log.Info(LogTag,
             $"AudioSummary session={session.SessionId} audioUnder={output.UnderrunFrames} " +
             $"audioPauses={output.PauseCount} audioConsumed={output.ConsumedFrames} audioSubmitted={output.SubmittedFrames} " +
             $"audioCap={output.StreamCapacityFrames} audioBurst={output.BurstFrames} audioChunk={output.PumpChunkFrames} " +
-            $"audioMaxBuffered={output.MaxBufferedInDeviceFrames}");
+            $"audioMaxBuffered={output.MaxBufferedInDeviceFrames} " +
+            $"avgTickMs={avgTickMs:F2} maxTickMs={maxTickMs:F2} avgQueryMs={avgQueryMs:F2} maxQueryMs={_audioQueryMaxMs:F2} queries={_audioQueryCount}");
     }
 
     /// <summary>
@@ -367,6 +398,8 @@ internal sealed partial class PlaybackPage
         _boundActivity = null;
         _audioBound = false;
         _audioBindFailed = false;
+        _audioTickCount = _audioTickTotalTicks = _audioTickMaxTicks = _audioQueryCount = 0;
+        _audioQueryTotalMs = _audioQueryMaxMs = 0;
     }
 
     /// <summary>
