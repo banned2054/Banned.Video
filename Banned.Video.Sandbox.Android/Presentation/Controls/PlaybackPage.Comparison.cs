@@ -61,7 +61,7 @@ internal sealed partial class PlaybackPage
         };
         bar.PointerPressed += (_, e) =>
         {
-            if (_session is null || _stop is not { Task.IsCompleted: false }) return;
+            if (!HasActiveSession || _stop is not { Task.IsCompleted: false }) return;
             e.Handled = true;
             if (_holding)
             {
@@ -69,18 +69,7 @@ internal sealed partial class PlaybackPage
                 return;
             }
 
-            _paused = !_paused;
-            if (_paused)
-            {
-                _session.Core.Suspend();
-                _clock.Stop();
-            }
-            else
-            {
-                _session.Core.Resume();
-                _clock.Start();
-            }
-            _caption.Text = _paused ? "Resume" : "Pause";
+            ApplyTouchPause(!_paused);
             Log.Info(LogTag, $"Touch type={e.Pointer.Type} paused={_paused} frame={_last} updates={_updates}");
         };
         var layer = new Grid
@@ -171,7 +160,7 @@ internal sealed partial class PlaybackPage
         var d = _view.PresentationDiagnostics;
         long delivered = _sharedDelivered + _bitmapDelivered;
         double fps = _clock.ElapsedTicks > 0 ? delivered / _clock.Elapsed.TotalSeconds : 0;
-        Log.Info(LogTag, $"Comparison group={_run.Group} session={_session?.SessionId} pixels={d.PixelWidth}x{d.PixelHeight} " +
+        Log.Info(LogTag, $"Comparison group={_run.Group} session={ActiveSessionId} pixels={d.PixelWidth}x{d.PixelHeight} " +
                          $"generation={d.Generation} handle={d.HandleKind} sync={d.SyncKind} vkShared={_view.AndroidVulkanSubmissions - _initialVk} " +
                          $"gl={_view.AndroidGlSubmissions - _initialGl} shared={_sharedDelivered} bitmap={_bitmapDelivered} " +
                          $"bytes={d.ReadbackBytes - _initialBytes} fallbacks={_view.AndroidFallbacks - _initialFallbacks} " +
@@ -181,7 +170,7 @@ internal sealed partial class PlaybackPage
                          $"fallback={d.FallbackReason} error={d.Error}");
         if (stage == "Progress") return;
         var stats = _series.Summarize();
-        Log.Info(LogTag, $"IntervalsMs session={_session?.SessionId} p50={stats.P50:F2} p95={stats.P95:F2} " +
+        Log.Info(LogTag, $"IntervalsMs session={ActiveSessionId} p50={stats.P50:F2} p95={stats.P95:F2} " +
                          $"p99={stats.P99:F2} maxGap={stats.Gap}");
     }
 

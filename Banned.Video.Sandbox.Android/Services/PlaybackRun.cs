@@ -31,7 +31,8 @@ internal static class PlaybackDrain
 ///     <para>限定对照组与物理输出尺寸，未知参数保留回读。</para>
 ///     <para>Constrains comparison groups and pixel sizes, retaining readback for unknown groups.</para>
 /// </summary>
-internal readonly record struct PlaybackRun(char Group, int Width, int Height, long FailAfter, bool Hold, bool Skia = false)
+internal readonly record struct PlaybackRun(
+    char Group, int Width, int Height, long FailAfter, bool Hold, bool Skia = false, bool Audio = false)
 {
     /// <summary>
     ///     <para>只有 EGL 进程的共享组可发起协商。</para>
@@ -43,12 +44,13 @@ internal readonly record struct PlaybackRun(char Group, int Width, int Height, l
     ///     <para>按活动和启动参数确定本次会话的配置。</para>
     ///     <para>Derives the session configuration from the activity and launch extras.</para>
     /// </summary>
-    internal static PlaybackRun Select(bool egl, string? group, string? size, long failAfter, bool hold, bool skia = false)
+    internal static PlaybackRun Select(
+        bool egl, string? group, string? size, long failAfter, bool hold, bool skia = false, bool audio = false)
     {
         char mode = !egl ? 'A' : group switch { "C" => 'C', "D" => 'D', _ => 'B' };
         var (width, height) = size switch { "hd" => (1920, 1080), "ref" => (3008, 1743), _ => (0, 0) };
         bool share = mode is 'C' or 'D';
-        return new PlaybackRun(mode, width, height, share && failAfter >= 0 ? failAfter : -1, hold, share && skia);
+        return new PlaybackRun(mode, width, height, share && failAfter >= 0 ? failAfter : -1, hold, share && skia, audio);
     }
 }
 

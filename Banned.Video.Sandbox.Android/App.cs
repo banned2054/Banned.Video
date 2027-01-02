@@ -83,9 +83,63 @@ public abstract class PlaybackActivity : AvaloniaMainActivity
     private WindowSamples? _samples;
 #endif
     internal static PlaybackRun Run;
+    private static System.WeakReference<PlaybackActivity>? s_currentActivity;
     private PlaybackPage? _audioPage;
     private AndroidAudioHostBridge? _audioBridge;
     private bool _resumed;
+
+    /// <summary>
+    ///     <para>通过当前活动弱引用为指定页面绑定已打开的音频会话，仅当页面仍为活动内容时生效，并返回实际绑定的活动实例。</para>
+    ///     <para>Binds an open audio session for the specified page through a weak activity reference only while it is active content, returning the bound activity.</para>
+    /// </summary>
+    internal static bool TryBindM9AudioSession<TFrame>(
+        PlaybackPage page, MediaTrackInfo? selectedTrack, AndroidAudioSessionPolicy policy,
+        AudioPlaybackCoordinator<TFrame> coordinator, AAudioOutput output, System.Action? apply,
+        out PlaybackActivity? boundActivity) where TFrame : class, System.IDisposable
+    {
+        boundActivity = null;
+        if (s_currentActivity is { } current &&
+            current.TryGetTarget(out PlaybackActivity? activity) &&
+            ReferenceEquals(activity.Content, page) &&
+            activity.BindM9AudioSession(selectedTrack, policy, coordinator, output, apply))
+        {
+            boundActivity = activity;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    ///     <para>若当前活动弱引用仍关联指定页面，则解除其音频宿主监听并归还焦点。</para>
+    ///     <para>Unbinds audio host listeners and releases focus if the weak activity reference still associates with the specified page.</para>
+    /// </summary>
+    internal static void UnbindM9AudioSessionIfCurrent(PlaybackPage page)
+    {
+        if (s_currentActivity is { } current &&
+            current.TryGetTarget(out PlaybackActivity? activity) &&
+            (ReferenceEquals(activity.Content, page) || ReferenceEquals(activity._audioPage, page)))
+            activity.UnbindM9AudioSession();
+    }
+
+    /// <summary>
+    ///     <para>若本活动当前音频宿主仍绑定在指定页面上，则解除监听并归还焦点。</para>
+    ///     <para>Unbinds listeners and releases focus if this activity's audio host is still bound to the specified page.</para>
+    /// </summary>
+    internal void UnbindM9AudioSessionIfBound(PlaybackPage page)
+    {
+        if (ReferenceEquals(_audioPage, page)) UnbindM9AudioSession();
+    }
+
+    /// <summary>
+    ///     <para>若本活动当前音频宿主仍绑定在指定页面上，则重新向系统申请音频焦点。</para>
+    ///     <para>Reacquires system audio focus if this activity's audio host is still bound to the specified page.</para>
+    /// </summary>
+    internal bool ReacquireAudioFocusIfBound(PlaybackPage page)
+    {
+        if (!ReferenceEquals(_audioPage, page) || _audioBridge is not { } bridge) return false;
+        bridge.RequestFocus();
+        return true;
+    }
 
     /// <summary>
     ///     <para>仅在前台为明确选中的音轨绑定已打开的音频会话。调用方在关闭输出前解除绑定。</para>
@@ -93,7 +147,17 @@ public abstract class PlaybackActivity : AvaloniaMainActivity
     /// </summary>
     internal bool BindM9AudioSession<TFrame>(
         MediaTrackInfo? selectedTrack, AndroidAudioSessionPolicy policy,
-        AudioPlaybackCoordinator<TFrame> coordinator, AAudioOutput output) where TFrame : class, System.IDisposable
+        AudioPlaybackCoordinator<TFrame> coordinator, AAudioOutput output) where TFrame : class, System.IDisposable =>
+        BindM9AudioSession(selectedTrack, policy, coordinator, output, null);
+
+    /// <summary>
+    ///     <para>仅在前台为明确选中的音轨绑定已打开的音频会话，并允许传入统一策略应用回调。调用方在关闭输出前解除绑定。</para>
+    ///     <para>Binds an open audio session to an explicitly selected track in the foreground with an optional policy-apply callback. Unbind before closing the output.</para>
+    /// </summary>
+    internal bool BindM9AudioSession<TFrame>(
+        MediaTrackInfo? selectedTrack, AndroidAudioSessionPolicy policy,
+        AudioPlaybackCoordinator<TFrame> coordinator, AAudioOutput output,
+        System.Action? apply) where TFrame : class, System.IDisposable
     {
         UnbindM9AudioSession();
         if (!_resumed ||
@@ -103,7 +167,8 @@ public abstract class PlaybackActivity : AvaloniaMainActivity
             !output.IsOpen) return false;
 
         policy.OnVisibilityChange(AndroidHostVisibility.Foreground);
-        _audioBridge = new AndroidAudioHostBridge(this, policy, () => policy.ApplyTo(coordinator, output));
+        System.Action effectiveApply = apply ?? (() => policy.ApplyTo(coordinator, output));
+        _audioBridge = new AndroidAudioHostBridge(this, policy, effectiveApply);
         _audioPage = page;
         page.DetachedFromVisualTree += OnAudioPageDetached;
         return true;
@@ -131,10 +196,12 @@ public abstract class PlaybackActivity : AvaloniaMainActivity
     /// <inheritdoc />
     protected override void OnCreate(Bundle? savedInstanceState)
     {
+        s_currentActivity = new System.WeakReference<PlaybackActivity>(this);
         Run = PlaybackRun.Select(this is EglActivity, Intent?.GetStringExtra("group"),
                                  Intent?.GetStringExtra("size"), Intent?.GetLongExtra("fail", -1) ?? -1,
                                  Intent?.GetBooleanExtra("hold", false) == true,
-                                 Intent?.GetBooleanExtra("skia", false) == true);
+                                 Intent?.GetBooleanExtra("skia", false) == true,
+                                 Intent?.GetBooleanExtra("audio", false) == true);
 #if M85_ACCEPTANCE
         GridSample = Intent?.GetBooleanExtra("grid", false) == true;
         SynthMode = Intent?.GetBooleanExtra("synth", false) == true;
@@ -185,8 +252,18 @@ public abstract class PlaybackActivity : AvaloniaMainActivity
     /// </summary>
     protected override void OnDestroy()
     {
-        try { UnbindM9AudioSession(); }
-        finally { base.OnDestroy(); }
+        try
+        {
+            UnbindM9AudioSession();
+            if (s_currentActivity is { } current &&
+                current.TryGetTarget(out PlaybackActivity? target) &&
+                ReferenceEquals(target, this))
+                s_currentActivity = null;
+        }
+        finally
+        {
+            base.OnDestroy();
+        }
     }
 }
 

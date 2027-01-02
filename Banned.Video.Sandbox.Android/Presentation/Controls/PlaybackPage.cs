@@ -5,6 +5,7 @@ using Banned.Video.Avalonia.Models;
 using Banned.Video.Avalonia.Presentation.Controls;
 using Banned.Video.Core.Utils;
 using Banned.Video.Playback;
+using Banned.Video.Playback.Models;
 using Banned.Video.Playback.Services;
 using Banned.Video.Sandbox.Android.Services;
 using Banned.Video.Vulkan.Services;
@@ -71,11 +72,11 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
         _monitor.Tick += (_, _) =>
         {
             Report("Progress");
-            if (_pending.HasValue && (_clock.Elapsed - _pendingSince).Ticks >= _options.DeliveryTimeoutTicks)
+            if (_pending.HasValue && !IsAudioPlaybackBlocked && (_clock.Elapsed - _pendingSince).Ticks >= _options.DeliveryTimeoutTicks)
                 _stop?.TrySetResult($"DeliveryTimeout frame={_pending.Value.FrameIndex}");
-            else if (!_paused && !_holding && _clock.Elapsed >= TimeSpan.FromSeconds(120))
+            else if (!_paused && !_holding && !IsAudioPlaybackBlocked && _clock.Elapsed >= TimeSpan.FromSeconds(120))
                 _stop?.TrySetResult($"Timeout error={_view.LastPresentationError}");
-            else if (_session?.Core.State == PlaybackState.Faulted)
+            else if (ActiveSessionState == PlaybackState.Faulted)
                 _stop?.TrySetResult("Faulted");
         };
     }
@@ -94,7 +95,7 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
     {
         _attached = attached ?? _attached;
         _resumed = resumed ?? _resumed;
-        Log.Info(LogTag, $"{reason} session={_session?.SessionId} attached={_attached} resumed={_resumed}");
+        Log.Info(LogTag, $"{reason} session={ActiveSessionId} attached={_attached} resumed={_resumed}");
         if (!_attached || !_resumed)
         {
             // 解除 FrameTick 可能同步触发 OnFailed，先保留生命周期停止原因。
@@ -175,6 +176,20 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
             _pending = null;
             _path = VideoPresentationPath.None;
             engine.Initialize();
+            if (_run.Audio)
+            {
+                if (!await StartAudioSessionAsync(path, engine, stop)) return;
+                _view.FrameTick = this;
+                _view.Engine = engine;
+                _view.SetRenderPaused(false);
+                _clock.Restart();
+                if (_run.Group == 'D') _animation.Start();
+                _monitor.Start();
+                string audioStopReason = await stop.Task;
+                _clock.Stop();
+                Report($"Stop reason={audioStopReason}");
+                return;
+            }
             _session = VideoPlaybackSession.Create(path, engine, new SystemPlaybackClock(), _options, frame =>
                 engine.SetSampleAspectRatio(frame.SarNumerator, frame.SarDenominator, frame.Color.ChromaLocation));
             _view.FrameTick = this;
@@ -251,8 +266,8 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
             _view.FrameTick = null;
             _cleanupFailed = !await PlaybackDrain.ConfirmAsync(CleanupAsync(engine), TimeSpan.FromSeconds(15), () =>
             {
-                string stage = _session is { Completion.IsCompleted: false } ? "Session" : "Engine";
-                Log.Warn(LogTag, $"{stage} cleanup pending session={_session?.SessionId} resumed={_resumed}");
+                string stage = IsActiveSessionRunning ? "Session" : "Engine";
+                Log.Warn(LogTag, $"{stage} cleanup pending session={ActiveSessionId} resumed={_resumed}");
             });
             _stop = null;
         }
@@ -266,6 +281,8 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
     {
         string stage = "Session";
         bool clean = true;
+        // 必须在 UI 线程、关闭会话与 AAudio 输出之前同步注销广播接收器并归还音频焦点。
+        UnbindAudioSession();
         try
         {
             if (_session is not null)
@@ -285,6 +302,10 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
                     Log.Error(LogTag, $"Session cleanup failed session={_session.SessionId} Session cleanup incomplete.");
                 }
             }
+            else if (_avSession is not null)
+            {
+                clean = await DisposeAudioSessionAsync();
+            }
 
             stage = "Engine";
             await _view.DetachEngineAsync();
@@ -293,13 +314,14 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
             await Task.Run(engine.Dispose);
             if (engine.IsInitialized) throw new InvalidOperationException("Engine disposal incomplete.");
             string result = clean ? "Drained" : "CleanupFailed";
-            Log.Info(LogTag, $"{result} session={_session?.SessionId} attached={_view.IsCompositionAttached} disposed={!engine.IsInitialized} fd={CountDescriptors()}");
+            Log.Info(LogTag, $"{result} session={ActiveSessionId} attached={_view.IsCompositionAttached} disposed={!engine.IsInitialized} fd={CountDescriptors()}");
             _session = null;
+            ClearAudioSessionReferences();
             return clean;
         }
         catch (Exception error)
         {
-            Log.Error(LogTag, $"{stage} cleanup failed session={_session?.SessionId} {error}");
+            Log.Error(LogTag, $"{stage} cleanup failed session={ActiveSessionId} {error}");
             return false;
         }
     }
@@ -310,11 +332,25 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
     /// </summary>
     private void Report(string stage)
     {
-        if (_session is null) return;
-        var core = _session.Core;
-        var s = core.Statistics;
+        long sessionId;
+        PlaybackState state;
+        PlaybackStatistics s;
+        if (_session is not null)
+        {
+            sessionId = _session.SessionId;
+            state = _session.Core.State;
+            s = _session.Core.Statistics;
+        }
+        else if (_avSession is not null)
+        {
+            sessionId = _avSession.SessionId;
+            state = _avSession.State;
+            s = _avSession.Statistics;
+        }
+        else return;
+
         ReportPresentation(stage);
-        Log.Info(LogTag, $"{stage} session={_session.SessionId} ms={_clock.ElapsedMilliseconds} state={core.State} path={_path} " +
+        Log.Info(LogTag, $"{stage} session={sessionId} ms={_clock.ElapsedMilliseconds} state={state} path={_path} " +
                       $"read={s.FramesRead} enqueued={s.FramesEnqueued} skipped={s.LateSkippedFrames} rejected={s.RejectedFrames} " +
                       $"submitted={s.SubmittedFrames} accepted={_accepted} delivered={s.PresentedFrames} readback={s.ReadbackFrames} " +
                       $"first={_first} last={_last} sourceLast={s.LastFrameIndex} confirmed={s.LastFrameConfirmed} " +
@@ -326,11 +362,23 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
     bool IVideoFrameTick.BeforeRender(out VideoFrameStamp stamp)
     {
         stamp = default;
-        if (_holding || _paused || _stop is null || _stop.Task.IsCompleted || _pending.HasValue || _session is null) return false;
-        var tick = _session.Core.Tick();
+        if (_holding || _paused || _stop is null || _stop.Task.IsCompleted || _pending.HasValue || !HasActiveSession) return false;
+        long sessionId;
+        PlaybackTickResult tick;
+        if (_session is not null)
+        {
+            sessionId = _session.SessionId;
+            tick = _session.Core.Tick();
+        }
+        else
+        {
+            if (!TryBindAudioSession() || IsAudioPlaybackBlocked) return false;
+            sessionId = _avSession!.SessionId;
+            tick = _avSession.Tick();
+        }
         if (tick.Kind == PlaybackTickKind.FrameSubmitted)
         {
-            stamp = new VideoFrameStamp(_session.SessionId, tick.FrameIndex);
+            stamp = new VideoFrameStamp(sessionId, tick.FrameIndex);
             _pending = stamp;
             _pendingSince = _clock.Elapsed;
             _submittedPath = VideoPresentationPath.None;
@@ -362,12 +410,12 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
     /// <inheritdoc />
     void IVideoFrameTick.OnDelivered(VideoFrameStamp stamp, VideoPresentationPath path)
     {
-        if (_pending != stamp || _session is null || _stop is null || _stop.Task.IsCompleted) return;
+        if (_pending != stamp || !HasActiveSession || _stop is null || _stop.Task.IsCompleted) return;
         if (stamp.FrameIndex <= _last ||
             path != _submittedPath ||
             path is not (VideoPresentationPath.CpuReadback or VideoPresentationPath.GpuShared) ||
-            (path == VideoPresentationPath.CpuReadback && !_session.Core.NotifyReadback(stamp.SessionId, stamp.FrameIndex)) ||
-            !_session.Core.NotifyPresented(stamp.SessionId, stamp.FrameIndex))
+            (path == VideoPresentationPath.CpuReadback && !NotifyActiveReadback(stamp.SessionId, stamp.FrameIndex)) ||
+            !NotifyActivePresented(stamp.SessionId, stamp.FrameIndex))
         {
             _stop.TrySetResult($"InvalidDelivery frame={stamp.FrameIndex} path={path}");
             return;
@@ -385,9 +433,9 @@ internal sealed partial class PlaybackPage : Border, IVideoFrameTick
     /// <inheritdoc />
     void IVideoFrameTick.OnRejected(VideoFrameStamp stamp, string reason)
     {
-        if (_pending != stamp || _session is null || _stop is null || _stop.Task.IsCompleted) return;
+        if (_pending != stamp || !HasActiveSession || _stop is null || _stop.Task.IsCompleted) return;
         if (_submittedPath != VideoPresentationPath.None ||
-            !_session.Core.NotifyRejected(stamp.SessionId, stamp.FrameIndex, reason))
+            !NotifyActiveRejected(stamp.SessionId, stamp.FrameIndex, reason))
         {
             _stop.TrySetResult($"InvalidRejection frame={stamp.FrameIndex} error={reason}");
             return;
