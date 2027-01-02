@@ -2,6 +2,7 @@ using Banned.Video.Playback.Models;
 using Banned.Video.Playback.Services;
 using Banned.Video.Playback.Utils;
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -16,7 +17,7 @@ namespace Banned.Video.Sandbox.Android.Services.M9;
 internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
 {
     private const int DefaultTimeoutMs = 2000;
-    private const long WriteTimeoutNanos = 1_000_000;
+    private const long WriteTimeoutNanos = 0L;
     private const long StateWaitNanos = 50_000_000;
     private readonly Lock _gate = new();
     private readonly IPlaybackClock _clock;
@@ -37,7 +38,10 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     private TaskCompletionSource? _drain;
     private bool _running;
     private long _accepted, _consumed, _submitted, _tail, _pauseCount, _maxBufferedInDevice;
-    private int _capacity, _burstFrames, _pumpChunkFrames, _pendingOffset, _pendingFrames, _pendingContent;
+    private long _writeCount, _writeTotalTicks, _writeMaxTicks;
+    private long _nativeSampleCount, _nativeSampleTotalTicks, _nativeSampleMaxTicks;
+    private long _invokeWaitCount, _invokeWaitTotalTicks, _invokeWaitMaxTicks;
+    private int _capacity, _reportedCapacity, _burstFrames, _pumpChunkFrames, _pendingOffset, _pendingFrames, _pendingContent;
 
     /// <summary>
     ///     <para>仅显式打开时建立资源；可注入托管原生替身与有界超时用于离线测试。</para>
@@ -133,6 +137,21 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     internal long MaxBufferedInDeviceFrames => Volatile.Read(ref _maxBufferedInDevice);
 
     /// <summary>
+    ///     <para>无锁读取原生写、原生位置采样与控制命令自旋等待的均值与峰值毫秒耗时。</para>
+    ///     <para>Reads lock-free average and peak millisecond timings for native write, native position sampling and invoke spin-wait.</para>
+    /// </summary>
+    internal (double WriteAvgMs, double WriteMaxMs, double NativeSampleAvgMs, double NativeSampleMaxMs, double InvokeWaitAvgMs, double InvokeWaitMaxMs) GetTimingSummary()
+    {
+        double toMs = 1000.0 / Stopwatch.Frequency;
+        long wc = Volatile.Read(ref _writeCount);
+        long sc = Volatile.Read(ref _nativeSampleCount);
+        long ic = Volatile.Read(ref _invokeWaitCount);
+        return (wc > 0 ? Volatile.Read(ref _writeTotalTicks) * toMs / wc : 0, Volatile.Read(ref _writeMaxTicks) * toMs,
+                sc > 0 ? Volatile.Read(ref _nativeSampleTotalTicks) * toMs / sc : 0, Volatile.Read(ref _nativeSampleMaxTicks) * toMs,
+                ic > 0 ? Volatile.Read(ref _invokeWaitTotalTicks) * toMs / ic : 0, Volatile.Read(ref _invokeWaitMaxTicks) * toMs);
+    }
+
+    /// <summary>
     ///     <para>以严格递增代次打开共享输出流并返回协商格式。</para>
     ///     <para>Opens a shared output stream with a strictly increasing generation.</para>
     /// </summary>
@@ -153,6 +172,9 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             Volatile.Write(ref _submitted, 0);
             Volatile.Write(ref _maxBufferedInDevice, 0);
             Volatile.Write(ref _burstFrames, 0);
+            Volatile.Write(ref _writeCount, 0); Volatile.Write(ref _writeTotalTicks, 0); Volatile.Write(ref _writeMaxTicks, 0);
+            Volatile.Write(ref _nativeSampleCount, 0); Volatile.Write(ref _nativeSampleTotalTicks, 0); Volatile.Write(ref _nativeSampleMaxTicks, 0);
+            Volatile.Write(ref _invokeWaitCount, 0); Volatile.Write(ref _invokeWaitTotalTicks, 0); Volatile.Write(ref _invokeWaitMaxTicks, 0);
             _framesReadBase = _underrunBase = 0;
             _snapshot = _previousPosition = default;
             _pendingOffset = _pendingFrames = _pendingContent = 0;
@@ -198,6 +220,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     private void Invoke(Action action)
     {
         _command = action;
+        long waitStart = Stopwatch.GetTimestamp();
         long start = Environment.TickCount64;
         SpinWait wait = default;
         while (_command != null && _failure == null)
@@ -212,6 +235,10 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             }
             wait.SpinOnce();
         }
+        long waitElapsed = Stopwatch.GetTimestamp() - waitStart;
+        Volatile.Write(ref _invokeWaitCount, _invokeWaitCount + 1);
+        Volatile.Write(ref _invokeWaitTotalTicks, _invokeWaitTotalTicks + waitElapsed);
+        if (waitElapsed > _invokeWaitMaxTicks) Volatile.Write(ref _invokeWaitMaxTicks, waitElapsed);
         Require(_generation);
     }
 
@@ -431,6 +458,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             stream = _native.OpenStream(requested);
             _stream = stream;
             int capacity = _native.Capacity(stream);
+            _reportedCapacity = capacity > 0 ? capacity : 0;
             int resolvedCapacity = capacity > 0 ? capacity : Math.Max(1, requested.SampleRate / 20);
             int burst = Math.Max(0, _native.FramesPerBurst(stream));
             Volatile.Write(ref _capacity, resolvedCapacity);
@@ -485,8 +513,13 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     private AudioPositionSnapshot SamplePosition(long generation)
     {
         // 必须先完成原生查询，再读取单调时间，避免把查询耗时算进设备时间戳年龄。
+        long sampleStart = Stopwatch.GetTimestamp();
         long framesRead = _native.FramesRead(_stream);
         bool hasTimestamp = _native.TryGetTimestamp(_stream, out long timestampFrames, out long timestampNanos);
+        long sampleElapsed = Stopwatch.GetTimestamp() - sampleStart;
+        Volatile.Write(ref _nativeSampleCount, _nativeSampleCount + 1);
+        Volatile.Write(ref _nativeSampleTotalTicks, _nativeSampleTotalTicks + sampleElapsed);
+        if (sampleElapsed > _nativeSampleMaxTicks) Volatile.Write(ref _nativeSampleMaxTicks, sampleElapsed);
         long nowNanos = _native.MonotonicNanos();
         long nowTicks = Math.Max(0, (nowNanos - _monotonicBaseNanos) / 100);
         long relativeFrames = framesRead >= 0 ? Math.Max(0, framesRead - _framesReadBase) : -1;
@@ -496,7 +529,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
         var sample = AAudioPositionMath.Sample(generation, relativeTimestamp,
                                          hasTimestamp ? timestampNanos : 0, relativeFrames,
                                          nowNanos, nowTicks, _ring.Format.SampleRate, relativeUnderruns,
-                                         _capacity);
+                                         _reportedCapacity);
         if (!sample.IsValid) return sample;
         _previousPosition = AAudioPositionMath.Transition(_previousPosition, sample);
         return _previousPosition;
@@ -585,8 +618,13 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             else return;
         }
 
+        long writeStart = Stopwatch.GetTimestamp();
         int written = _native.Write(_stream, _pinned.AddrOfPinnedObject() + _pendingOffset,
                                     _pendingFrames, WriteTimeoutNanos);
+        long writeElapsed = Stopwatch.GetTimestamp() - writeStart;
+        Volatile.Write(ref _writeCount, _writeCount + 1);
+        Volatile.Write(ref _writeTotalTicks, _writeTotalTicks + writeElapsed);
+        if (writeElapsed > _writeMaxTicks) Volatile.Write(ref _writeMaxTicks, writeElapsed);
         // 零写或背压不消费待写块，保留未写后缀等待下一轮；若有挂起控制命令则立即返回处理，不额外休眠。
         if (written == AAudioErrors.WouldBlock || written == AAudioErrors.Timeout || written == 0)
         {
