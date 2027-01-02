@@ -64,6 +64,22 @@
 4. 先发布完整快照，再发相应事件。状态和错误按序送往 UI，进度可合并。处理程序内允许发起新命令，不持有内部锁调用外部代码。每个任务恰好完成一次，每个自然结束只通知一次。
 5. 失败携带阶段、可恢复性、会话号和必要原生错误码。清理故障保留原始失败。旧请求故障进入诊断，不覆盖新源状态。排空失败时不得继续复用不安全的资源。
 
+### 2.1 Batch 10.1a 锁定契约（纯托管内部命令与状态机）
+
+- **范围**：仅限 `Banned.Video.Playback`（纯托管、零 FFmpeg / UI / GPU / WASAPI / AAudio 新依赖、零 `unsafe`、零反射、双语 `<para>` XML 注释）与 `Banned.Video.Tests`；**暂不纳入**实际 Seek/FFmpeg 重建、变速、循环、WASAPI/AAudio/Android 接线、公开 Avalonia API 与打包。
+- **核心内部类型草案**（全部 `internal`，公开门面留待 M10.4 冻结）：
+  - `PlayerState` 枚举：`Empty` / `Opening` / `Ready` / `Playing` / `Buffering` / `Paused` / `Seeking` / `Stopped` / `Ended` / `Failed`；配套 `BufferingReason`：`None` / `StartupPrebuffer` / `Underrun` / `SystemInterrupted` / `DeviceRecovery`。
+  - `PlayerSnapshot` 不可变 `readonly record struct`：包含 `State`、`BufferingReason`、`CommandId`、`SessionGeneration`、`SegmentGeneration`、`SourcePath`、`Position`、`Duration`、`CanSeek`、`IsPausedByUser`、`IsBlockedBySystem`、`IsDetached`、`EndedCount`、`Fault`、`HasActiveSession`。
+  - `IPlayerSessionBackend` / `IPlayerSessionInstance` 最小内部后端契约：解耦状态机与 `AvPlaybackSession` 或模拟后端，提供可取消异步打开 `OpenAsync`、用户暂停/系统阻塞独立转发、停止，以及不可取消且保留所有权语义的 `CloseAsync`。
+  - `PlaybackController`：串行状态转换（锁内原子发布完整不可变快照，**锁外**按序派发 `SnapshotChanged` 事件并支持重入），提供 `OpenAsync` / `PlayAsync` / `PauseAsync` / `StopAsync` / `CloseAsync` / `DisposeAsync` 以及 `SetSystemBlocked` / `SetDetached` 与后端回调 `NotifyEnded` / `NotifyFailed` / `NotifyBuffering`。
+- **退出断言（6 项必测）**：
+  1. `Open A -> B -> C` 且 A 最晚完成：仅 C 生效，旧任务以取消结束，旧完成/错误/释放故障不覆盖 C；
+  2. `Stop` / `Close` 可打断等待中的 `Open`，取消不产生 `Failed` 或 `Ended`；
+  3. 用户主动暂停后，焦点恢复（`SetSystemBlocked(false)`）或重新附着（`SetDetached(false)`）绝不自动播放；
+  4. 自然结束只通知一次 `Ended`，`Stop` / `Close` 不触发 `Ended`；
+  5. 严格先发布完整不可变快照再派发事件，允许事件处理期间同步/异步重入发新命令而不死锁；
+  6. 不可取消清理失败/超时时保留旧会话所有权并阻止新旧活动会话重叠（`HasActiveSession` 反映未清理完成状态，再次 `CloseAsync` / `DisposeAsync` 可重试清理）。
+
 ## 3. M10.2　精准定位与换源隔离
 
 沿用 [视频读取器](../Banned.Video.FFmpeg/Services/MediaVideoReader.cs) 的读包所有权与中断机制。先检查现有 FFmpeg 绑定能否定位、刷新两个解码器并重新读包。定位不得与读包线程并发操作同一解复用上下文。

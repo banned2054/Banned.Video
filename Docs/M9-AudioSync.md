@@ -6,7 +6,7 @@
 
 ## 1. 执行顺序
 
-按表中依赖顺序推进 12 个 Batch，每批新增与删除合计 ≤ 1,000 行，含文档和测试。每批独立回归，后台离线、真实设备、前台专项分开取证，未运行项不得推定通过。
+按表中依赖顺序推进核心 12 个 Batch（9.01–9.12）及后续生产接线/优化批次（9.13–9.16），每批新增与删除合计 ≤ 1,000 行，含文档和测试。每批独立回归，后台离线、真实设备、前台专项分开取证，未运行项不得推定通过。
 
 | Batch | 成果与进入下一批的条件 |
 | --- | --- |
@@ -141,33 +141,34 @@ dotnet publish Banned.Video.Sandbox.Android -c Release -r android-arm64
 | D / R 全量 | Windows x64，.NET SDK 11.0.101。Debug（@ `d8106ba`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1915/1915** 通过（0 失败、0 跳过）。Release（@ `a813131`，之后仅新增测试 `fe4895a` 与 Android 接线 `d8106ba`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1910/1910** 通过（0 失败、0 跳过）。 |
 | N 发布 | `win-x64` NativeAOT 发布（@ `a813131`）退出 0，0 AOT 警告，包含原生代码生成。 |
 | 双流解码与模拟设备 | [M9IntegrationTests](../Banned.Video.Tests/M9IntegrationTests.cs) 与离线双轨/路由/连续性单测全部通过（含 20 轮取消、无音轨、两种尾长、30 分钟软件调度测量、路由恢复与 9.16a P2 回归）。 |
-| Windows 实机真实媒体（`--m9-play`） | 30 s 有声（《异国日记 E03.mkv》与 `kaguya-dialogue-clip.mkv`）、无音轨与异常长帧、9.14a 8 ms 节拍 A/B 及 9.14b 回归均已实测通过（详见下节，均为**软件调度偏差**，非外部光学/声学仪测）；完整片长（23 min+）、55 ms 长尾保持及物理热切设备待验。 |
+| Windows 实机真实媒体（`--m9-play`） | 30 s 有声（《异国日记 E03.mkv》与 `kaguya-dialogue-clip.mkv`）、无音轨与异常长帧、9.14a 8 ms 节拍及 9.14b 回归共 9 份报告均为 **Release** 产物实测通过（详见下节，均为**软件调度偏差**，非外部光学/声学仪测）；**Debug（含 Validation）与当前 NativeAOT 完整双轨实机运行**（9.12 的 `--m9-wasapi-silent` 为历史构建预静音探针，不代表当前完整双轨）、完整片长（23 min+）、55 ms 长尾保持及物理热切设备待验。 |
 | Android ARM64 包、ABI 与依赖 | 本机当前无 `Microsoft.Android.Ref.36` 与 Android SDK 目录（原 `artifacts\m7-android\sdk` 已不存在，`ANDROID_HOME` 未设），仅安装 `jdk-26`、`adb devices` 无连接设备。已完成 `Microsoft.Android.Ref.37 37.2.31 (net11.0)` + `csc.dll 11.0.101` 三种宏配置（`Default` / `M85_ACCEPTANCE` / `ANDROID_EGL_PROBE`）全部 13 份 Android 源码编译验证：0 Error、0 代码警告（仅既有 `CS1701`）。**完整 ARM64 APK 打包与真机验证仍受阻待验。** |
 | Linux、macOS、iOS | 音频输出、路由、中断及平台包均待验。 |
 
 ### Batch 9.13–9.16 实机与接线证据
 
-以下 Windows `--m9-play` 报告位于未跟踪本地目录 `artifacts/m9-913/`、`artifacts/m9-914a/`、`artifacts/m9-914b/`；偏差均为**软件调度偏差**（呈现确认时刻减音频媒体时钟），不包含外部光学/声学仪器实测。
+以下 9 份 Windows `--m9-play` 报告均为 **Release** 产物实测结果，位于未跟踪本地目录 `artifacts/m9-913/`、`artifacts/m9-914a/`、`artifacts/m9-914b/`；偏差均为**软件调度偏差**，定义与 `M9Window.cs` / 报告 JSON `sync.definition` 一致：`audioMediaTimeMs - videoTargetMediaTimeMs`（正值表示视频晚），不包含外部光学/声学仪器实测；30 s 短跑因首末 1 分钟窗口重叠，`drift=0` 不能证明长期无漂移。
 
 - **Fix C 有声与边界验证（`artifacts/m9-913/`）**：
   - `diary-30s-audible-fixc-135315.json`（《异国日记 E03.mkv》，185 MB，HEVC Main 10 1080p23.976 + AAC 44.1 kHz 立体声 `fltp`，30 s 有声 `GpuShared`）：退出 `0`、`DurationLimit`、`720/720`、`0` 跳帧/拒帧/欠载、`reanch=0`、`ins=0`、`skpOv=0`、`maxRes=2.0204 ms`、`med=+44 ms`、`absP95=60 ms`、`max=63.125 ms`、`drift=0 ms`、`fade=Applied`、`ndelta=0`；用户实听确认无爆音、无退出闪烁。
   - `kaguya-dialogue-30s-audible-postfix-132636.json`（`kaguya-dialogue-clip.mkv`，H.264 8-bit 1080p23.976 + E-AC-3 48 kHz `5.1(side)`，30 s 有声 `GpuShared`）：退出 `0`、`DurationLimit`、`715/715`、`skip=4`、`0` 拒帧/欠载、`med=+43 ms`、`absP95=60 ms`、`max=186.0208 ms`、`drift=0 ms`、`fade=Applied`、`ndelta=0`；用户确认画面与人声正常。
   - `video-only-sample-123238.json`（无音轨 `sample.mkv`）：退出 `0`、`NaturalEnd`、`open=0`、`529/529`、`skip=11`、`ndelta=0`。
   - `video-only-hold-123231.json`（异常长帧 `hold.mkv`）：预期退出 `1`、`Faulted`、`open=0`、`ndelta=0`。
-- **9.14a 8 ms 节拍 A/B（30 s 静音，`artifacts/m9-914a/`）**：
+- **9.14a 8 ms 节拍实测（30 s 静音，`artifacts/m9-914a/`；4 份报告仅直接支持 8 ms 配置下两种呈现路径对照，未在同批单独跑 16 ms 基线做严格因果隔离）**：
   - `diary-shared-30s-160359.json`（`GpuShared`）：退出 `0`、`720/720`、`0` 跳/欠/重锚、`med=+23 ms`、`absP95=32 ms`、`max=37.5833 ms`、`drift=0 ms`、`rtgP95=21 ms`、`ndelta=0`。
   - `diary-readback-30s-160359.json`（`CpuReadback`）：退出 `0`、`720/720`、`0` 跳/欠/重锚、`med=+23 ms`、`absP95=33 ms`、`max=40.2708 ms`、`drift=0 ms`、`rtgP95=21 ms`、`ndelta=0`。
   - `kaguya-shared-30s-160359.json`（`GpuShared`）：退出 `0`、`719/719`、`0` 跳/欠/重锚、`ins=528`、`med=+22 ms`、`absP95=32 ms`、`max=36.625 ms`、`drift=0 ms`、`rtgP95=21 ms`、`ndelta=0`。
   - `kaguya-readback-30s-160359.json`（`CpuReadback`）：退出 `0`、`719/719`、`0` 跳/欠/重锚、`ins=528`、`med=+24 ms`、`absP95=34 ms`、`max=48.6666 ms`、`drift=0 ms`、`rtgP95=21 ms`、`ndelta=0`。
-- **9.14b 路由恢复接入回归（`artifacts/m9-914b/`）**：
+- **9.14b 路由恢复接入回归（`artifacts/m9-914b/`；`routeRecoveryCount=0` 仅证明接线后的正常播放回归，实际路由恢复由离线注入单测验证）**：
   - `diary-30s-muted-914b-165904.json`（30 s 静音 `GpuShared`）：退出 `0`、`720/720`、`0` 跳/欠/重锚、`med=+23 ms`、`absP95=33 ms`、`max=47.9374 ms`、`drift=0 ms`、`route=0/None/null`、`ndelta=0`。
 - **9.16a 测试债补齐（`fe4895a`）**：已补齐 `AudioResamplerTests`、`MediaVideoReaderTests`、`MediaAudioDecoderTests`、`AudioContinuityTests` 中 4 组非阻塞 P2 测试债；仅保留 `avcodec_send_packet` 直接原生返回 `EAGAIN` 一项因不侵入生产代码未加钩子。
 - **当前明确未完成 / 待验项**：
-  1. 完整片长（23 min+）实机长跑及 55 ms 长音频尾帧保持实测；
-  2. 物理热切换音频设备/蓝牙路由与听感验证（及 `IMMNotificationClient` 主动默认设备监听延后）；
-  3. 外部光学/声学仪器校准的物理声画同步偏差测量（当前仅软件调度偏差）；
-  4. Android ARM64 完整 APK 打包与真机双轨验证（缺 Android SDK / `Microsoft.Android.Ref.36` / JDK 17–21 / 连接设备）；
-  5. Linux、macOS、iOS 音频输出、路由与中断待验。
+  1. **Debug（含 Validation）与当前 NativeAOT 完整双轨 `--m9-play` 实机运行**（9.12 的 `--m9-wasapi-silent` 为历史构建预静音探针，不代表当前完整双轨播放）；
+  2. 完整片长（23 min+）实机长跑及 55 ms 长音频尾帧保持实测；
+  3. 物理热切换音频设备/蓝牙路由与听感验证（及 `IMMNotificationClient` 主动默认设备监听延后）；
+  4. 外部光学/声学仪器校准的物理声画同步偏差测量（当前仅软件调度偏差）；
+  5. Android ARM64 完整 APK 打包与真机双轨验证（缺 Android SDK / `Microsoft.Android.Ref.36` / JDK 17–21 / 连接设备）；
+  6. Linux、macOS、iOS 音频输出、路由与中断待验。
 
 ### Batch 9.12 离线测量
 

@@ -299,6 +299,7 @@ Windows 首版 M6 专项通过。NUnit 861/861，Debug 真窗口 M6 10/10，Vulk
 - Android 经 Avalonia Vulkan 后端直接导入 AHardwareBuffer 的方案待上游接口可用后评估。M8.5 的 GLES 呈现适配与 M14 的硬解帧输入分别验收。
 - 共享合成中，在呈现目标仍附着时切换内部 `FrameTick` 可能短暂显示旧帧。现有 Windows 与 Android 播放宿主均在会话交替前排空。支持同一附件内切换时补齐帧隔离。
 - 可恢复拒帧已有计数，部分路径未保留逐帧原因和索引。逐帧诊断留待后续完善。
+- Windows 系统默认音频设备热切换的主动 COM `IMMNotificationClient` 监听（受 Sandbox 零 `unsafe` 与 NativeAOT 回调生命周期风险限制延后；当前由流失效 HRESULT 与可注入 `NotifyRouteChanged` 覆盖路由恢复）。
 
 **M7 起跨阶段的平台补验**　[平台边界与复测条件](Docs/Archive/M7-CrossPlatformComposition.md#51-平台代码边界与复测顺序) · [逐平台结果与证据](Docs/Archive/M7-CrossPlatformComposition.md#m7-results)
 
