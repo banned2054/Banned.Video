@@ -138,11 +138,12 @@ dotnet publish Banned.Video.Sandbox.Android -c Release -r android-arm64
 
 | 证据 | 当前状态 |
 | --- | --- |
-| D / R 全量 | Windows x64，.NET SDK 11.0.101。Debug（@ `d8106ba`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1915/1915** 通过（0 失败、0 跳过）。Release（@ `a813131`，之后仅新增测试 `fe4895a` 与 Android 接线 `d8106ba`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1910/1910** 通过（0 失败、0 跳过）。 |
+| D / R 全量 | Windows x64，.NET SDK 11.0.101。Debug（@ `1c89644`）：构建退出 0，0 警告、0 错误（`AndroidAudioTests` 56/56、`PlaybackControllerTests` 15/15 等专项均已通过；全量 Debug `1915/1915` @ `d8106ba`）。Release（@ `e9d8da1`）：构建退出 0，0 警告、0 错误；NUnit 退出 0，**1915/1915** 通过（0 失败、0 跳过）。 |
 | N 发布 | `win-x64` NativeAOT 发布（@ `a813131`）退出 0，0 AOT 警告，包含原生代码生成。 |
 | 双流解码与模拟设备 | [M9IntegrationTests](../Banned.Video.Tests/M9IntegrationTests.cs) 与离线双轨/路由/连续性单测全部通过（含 20 轮取消、无音轨、两种尾长、30 分钟软件调度测量、路由恢复与 9.16a P2 回归）。 |
 | Windows 实机真实媒体（`--m9-play`） | 30 s 有声（《异国日记 E03.mkv》与 `kaguya-dialogue-clip.mkv`）、无音轨与异常长帧、9.14a 8 ms 节拍及 9.14b 回归共 9 份报告均为 **Release** 产物实测通过（详见下节，均为**软件调度偏差**，非外部光学/声学仪测）；**Debug（含 Validation）与当前 NativeAOT 完整双轨实机运行**（9.12 的 `--m9-wasapi-silent` 为历史构建预静音探针，不代表当前完整双轨）、完整片长（23 min+）、55 ms 长尾保持及物理热切设备待验。 |
-| Android ARM64 包、ABI 与依赖 | 本机当前无 `Microsoft.Android.Ref.36` 与 Android SDK 目录（原 `artifacts\m7-android\sdk` 已不存在，`ANDROID_HOME` 未设），仅安装 `jdk-26`、`adb devices` 无连接设备。已完成 `Microsoft.Android.Ref.37 37.2.31 (net11.0)` + `csc.dll 11.0.101` 三种宏配置（`Default` / `M85_ACCEPTANCE` / `ANDROID_EGL_PROBE`）全部 13 份 Android 源码编译验证：0 Error、0 代码警告（仅既有 `CS1701`）。**完整 ARM64 APK 打包与真机验证仍受阻待验。** |
+| Android ARM64 包、ABI 与依赖 | 已通过 `D:\Program Files\Android\Sdk`（`platforms;android-36` `android.jar` SHA-256 `D9EB9DA824D9E247A352F570F01E1169E725B2954BCA9E283A71786C59B59F9A`、`build-tools;36.0.0`、`platform-tools` r37.0.3）+ Microsoft OpenJDK 21（`jdk-21.0.13.103-hotspot`）完成 `net10.0-android` Release ARM64 **完整打包并签名**（64/64 AOT 程序集、仅 `arm64-v8a`、含 7 个 FFmpeg LGPLv3 `.so` 库与 `Notices/`，`apksigner verify`、`zipalign -c 4` 及 **`zipalign -c -P 16 4`（16 KB 页对齐）**均退出 `0`；最新 APK `93,872,549` 字节，SHA-256 `03E3522477F8AC3D875D714619F3BFA3EBAA74EF02E042308F088D3C45BA834C`）。 |
+| Android 真机输出与中断恢复 | 已部署到 **Sony Xperia 1 (`J9110`, Android 11 / API 30, `arm64-v8a`, `Adreno 640`, OpenGL ES 3.2)** 实测通过默认纯视频回归与 `audio=true` 双轨自然结束（见下节）；真机焦点/来电/耳机拔出中断与多机型 HAL 回归仍待补验。 |
 | Linux、macOS、iOS | 音频输出、路由、中断及平台包均待验。 |
 
 ### Batch 9.13–9.16 实机与接线证据
@@ -167,8 +168,25 @@ dotnet publish Banned.Video.Sandbox.Android -c Release -r android-arm64
   2. 完整片长（23 min+）实机长跑及 55 ms 长音频尾帧保持实测；
   3. 物理热切换音频设备/蓝牙路由与听感验证（及 `IMMNotificationClient` 主动默认设备监听延后）；
   4. 外部光学/声学仪器校准的物理声画同步偏差测量（当前仅软件调度偏差）；
-  5. Android ARM64 完整 APK 打包与真机双轨验证（缺 Android SDK / `Microsoft.Android.Ref.36` / JDK 17–21 / 连接设备）；
+  5. **Android 真机系统中断（来电/焦点/拔耳机/后台）与多机型 HAL 回归**；
   6. Linux、macOS、iOS 音频输出、路由与中断待验。
+
+### Batch 9.15b–9.15i Android 真机实测与修复（Xperia 1 J9110）
+
+以下真机日志位于未跟踪本地目录 `artifacts/m9-android/`，运行设备为 **Sony Xperia 1 (`J9110`, Android 11 / API 30, Snapdragon 855, `Adreno 640`, OpenGL ES 3.2)**，测试样本为 `kaguya-dialogue-clip.mkv`（H.264 1080p23.976 + E-AC-3 48 kHz `5.1(side)` → AAudio 48 kHz 立体声 `Float32`）。
+
+- **默认纯视频对照回归（`xperia1-d-skia-videoonly.log`，`audio=false`，8.11 s）**：`AHardwareBuffer` + `PosixFdSemaphore`、`fallbacks=0`、`maxEngineBytes=0`、`fd=112`、`uiTicks=40.4/s`、`fps=19.356`、`delivered=157`。
+- **双轨 `audio=true` 演进与最终实证**：
+
+| 批次 / 提交 | 修复内容 | 真机表现 |
+| --- | --- | --- |
+| `d8106ba` | 初始双轨接线 | `requestStart` 后 +349–375 ms 触发 `Audio clock: TimedOut` |
+| `1a736e9` | 80 ms 陈旧时间戳上限 + Android 1000 ms 冷启动采样窗口 | 脱离超时崩溃，但 `Pump()` 整容量索取触发高频假欠载 |
+| `6c56365` / `138e4b4` | 按需分块泵送 + 空环查设备已缓冲帧 | 仍因默认 `audioCap=1924`、`audioChunk=960` 与同拍闪停闪启出现 172 次暂停 |
+| `dcd054b` | 申请 200 ms 流容量（`audioCap=9600`）、`burst=4800`/`chunk=480`、`bufferedInDevice > 0` 不补零、同拍欠载跳过 `Pump()` | `audioUnder=0`、`audioPauses=0`、`Terminal=Ended`，用户实听确认音频正常；但 `fps=8.2` |
+| `2003ce1` / `3018caf` / `166e112` / `1c89644` | `Video.Tick()` 解耦出 `coordinator._gate`（`TickMediaClockSnapshot` 维持 `L5 < L6` 严格无环）、`TryWrite` 50 ms 采样节流、**非阻塞 `WriteTimeoutNanos=0L`** 与 `_reportedCapacity` | 见下方 `xperia1-d-skia-audio-fix915i.log` 终态实证 |
+
+- **最终通过日志（`xperia1-d-skia-audio-fix915i.log`，@ `1c89644`）**：**`fps=20.228`**、**`delivered=961`**、**`skipped=160`**、`uiTicks=40.5/s`、`avgTickMs=11.37`、`lockWaitMs=0.08`、`sampleMs=1.24`（`maxQueryMs=3.66`）、`wrAvgMs=0.01`、`nsAvgMs=0.04`、`videoMs=10.00`、`IntervalsMs p50=49.70 / p95=67.77 / p99=71.00 / maxGap=1`、`audioUnder=0`、`audioPauses=0`、`requestPause=0`、`2,244,624==2,244,624`（46.763 s）、`Terminal=Ended`（47.508 s，`confirmed=True`）、`queue=0/4`、`refs=0`、`fallbacks=0`、`maxEngineBytes=0`、`disposed=True`、`fd=94`。
 
 ### Batch 9.12 离线测量
 
