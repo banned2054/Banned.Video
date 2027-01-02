@@ -575,7 +575,6 @@ internal sealed class AndroidAudioTests
     {
         var time = new ManualPlaybackClock();
         var clock = new AudioMediaClock(time, 0);
-        clock.Reanchor(new(1, 48000, 0, 48000, 0, TimeSpan.TicksPerSecond));
 
         // 模拟 t=200 ms 时 AAudioStream_getTimestamp 返回 150 ms 前的旧时间戳（age=150 ms > 80 ms）
         time.Set(200 * TimeSpan.TicksPerMillisecond);
@@ -661,6 +660,68 @@ internal sealed class AndroidAudioTests
         native.SetPosition(1510, 9600, -1);
         InvalidOperationException? fault = Assert.Throws<InvalidOperationException>(() => coordinator.Tick());
         Assert.That(fault!.Message, Does.Contain("TimedOut"));
+    }
+
+    /// <summary>
+    ///     <para>验证大容量共享流（200 ms / 9600 帧）仅预缓冲 80 ms + 零散尾块时按小节拍消费，零假欠载且全部内容帧准确提交。</para>
+    ///     <para>Verifies a large-capacity stream (200 ms / 9600 frames) with 80 ms prebuffer plus a partial tail pumps in bounded chunks with zero false underruns.</para>
+    /// </summary>
+    [Test]
+    public async Task LargeCapacityStream_With80MsPrebuffer_PumpsChunkedWithZeroFalseUnderruns()
+    {
+        var native = new FakeAAudioNative { CapacityFrames = 9600, WriteCeiling = 4000 };
+        var time = new ManualPlaybackClock();
+        var output = new AAudioOutput(time, native: native);
+        await output.OpenAsync(1, native.Format);
+        try
+        {
+            using var prebuffer = CreateBlock(1, native.Format, 3840);
+            using var partialTail = CreateBlock(1, native.Format, 320);
+            Assert.That(output.TryWrite(prebuffer).AcceptedFrames, Is.EqualTo(3840));
+            Assert.That(output.TryWrite(partialTail).AcceptedFrames, Is.EqualTo(320));
+
+            // 先在非排空期启动消费 4000 帧（4×960 + 部分 320 帧，留 160 帧在 _pendingFrames），验证零假欠载
+            output.Start(1);
+            Assert.That(SpinWait.SpinUntil(() => output.ConsumedFrames == 4000, 2000), Is.True);
+            Assert.That(output.UnderrunFrames, Is.Zero);
+            Assert.That(output.SubmittedFrames, Is.EqualTo(4000));
+
+            Task drain = output.DrainAsync(1);
+            native.WriteCeiling = int.MaxValue;
+            await drain.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.That(output.UnderrunFrames, Is.Zero);
+            Assert.That(output.ConsumedFrames, Is.EqualTo(4160));
+            Assert.That(output.SubmittedFrames, Is.EqualTo(4160));
+            Assert.That(output.PauseCount, Is.Zero);
+        }
+        finally { await output.CloseAsync(1); }
+    }
+
+    /// <summary>
+    ///     <para>验证非排空期环缓冲真正为空时产生不超过 20 ms 的有界补零欠载，而非整条流容量补零。</para>
+    ///     <para>Verifies an actually empty ring buffer during non-draining playback zero-fills a bounded &lt;= 20 ms burst rather than full stream capacity.</para>
+    /// </summary>
+    [Test]
+    public async Task EmptyRingDuringPlayback_GeneratesBoundedUnderrunBurst()
+    {
+        var native = new FakeAAudioNative { CapacityFrames = 9600, WriteCeiling = 960 };
+        var time = new ManualPlaybackClock();
+        var output = new AAudioOutput(time, native: native);
+        await output.OpenAsync(1, native.Format);
+        try
+        {
+            output.Start(1);
+            Assert.That(SpinWait.SpinUntil(() => output.SubmittedFrames >= 960, 2000), Is.True);
+            output.Pause(1);
+
+            Assert.That(output.SubmittedFrames, Is.EqualTo(960));
+            Assert.That(output.ConsumedFrames, Is.Zero);
+            Assert.That(output.UnderrunFrames, Is.GreaterThanOrEqualTo(960));
+            Assert.That(output.UnderrunFrames, Is.LessThan(9600));
+            Assert.That(output.PauseCount, Is.EqualTo(1));
+        }
+        finally { await output.CloseAsync(1); }
     }
 
     /// <summary>

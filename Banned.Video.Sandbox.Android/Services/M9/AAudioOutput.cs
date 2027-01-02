@@ -36,8 +36,8 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     private volatile bool _closing;
     private TaskCompletionSource? _drain;
     private bool _running;
-    private long _accepted, _consumed, _submitted, _tail;
-    private int _capacity, _pendingOffset, _pendingFrames, _pendingContent;
+    private long _accepted, _consumed, _submitted, _tail, _pauseCount;
+    private int _capacity, _pumpChunkFrames, _pendingOffset, _pendingFrames, _pendingContent;
 
     /// <summary>
     ///     <para>仅显式打开时建立资源；可注入托管原生替身与有界超时用于离线测试。</para>
@@ -85,6 +85,30 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
     }
 
     /// <summary>
+    ///     <para>当前代次累计欠载补零帧数。</para>
+    ///     <para>Cumulative zero-filled underrun frames for the current generation.</para>
+    /// </summary>
+    internal long UnderrunFrames => _ring?.UnderrunFrames ?? 0;
+
+    /// <summary>
+    ///     <para>当前代次已从环缓冲消费的内容帧数。</para>
+    ///     <para>Content frames consumed from the ring buffer for the current generation.</para>
+    /// </summary>
+    internal long ConsumedFrames => Volatile.Read(ref _consumed);
+
+    /// <summary>
+    ///     <para>当前代次已提交给 AAudio 的总帧数。</para>
+    ///     <para>Total frames submitted to AAudio for the current generation.</para>
+    /// </summary>
+    internal long SubmittedFrames => Volatile.Read(ref _submitted);
+
+    /// <summary>
+    ///     <para>当前代次实际执行原生流暂停的次数。</para>
+    ///     <para>Number of native AAudio stream pauses executed for the current generation.</para>
+    /// </summary>
+    internal long PauseCount => Volatile.Read(ref _pauseCount);
+
+    /// <summary>
     ///     <para>以严格递增代次打开共享输出流并返回协商格式。</para>
     ///     <para>Opens a shared output stream with a strictly increasing generation.</para>
     /// </summary>
@@ -100,9 +124,11 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             _failure = null;
             _closing = _running = false;
             _command = null; _drain = null;
-            _accepted = _consumed = _submitted = _tail = 0;
+            _accepted = _tail = _pauseCount = 0;
+            Volatile.Write(ref _consumed, 0);
+            Volatile.Write(ref _submitted, 0);
             _framesReadBase = _underrunBase = 0;
-            _previousPosition = default;
+            _snapshot = _previousPosition = default;
             _pendingOffset = _pendingFrames = _pendingContent = 0;
             var ready = new TaskCompletionSource<AudioFormat>(TaskCreationOptions.RunContinuationsAsynchronously);
             var thread = new Thread(() => Run(requested, ready)) { IsBackground = true, Name = "AAudio Output" };
@@ -254,7 +280,9 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
                 _previousPosition = default;
                 _underrunBase = _ring!.UnderrunFrames;
                 _ring.Discard();
-                _accepted = _consumed = _submitted = _tail = 0;
+                _accepted = _tail = 0;
+                Volatile.Write(ref _consumed, 0);
+                Volatile.Write(ref _submitted, 0);
                 _pendingOffset = _pendingFrames = _pendingContent = 0;
                 _drain?.TrySetCanceled();
                 _drain = null;
@@ -294,8 +322,10 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
         lock (_gate)
         {
             Require(generation);
-            Invoke(() => _snapshot = SamplePosition(generation));
-            return _snapshot;
+            AudioPositionSnapshot sampled = default;
+            Invoke(() => sampled = SamplePosition(generation));
+            _snapshot = sampled;
+            return sampled;
         }
     }
 
@@ -334,6 +364,7 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
         if (_running || state is not (AAudioErrors.StateOpen or AAudioErrors.StatePaused or
                                       AAudioErrors.StateFlushed or AAudioErrors.StateStopped))
         {
+            Interlocked.Increment(ref _pauseCount);
             AAudioInterop.Check(_native.Pause(_stream), "AAudioStream_requestPause");
             WaitUntilState(AAudioErrors.StatePaused, "AAudioStream_requestPause");
         }
@@ -375,6 +406,9 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
             _stream = stream;
             int capacity = _native.Capacity(stream);
             _capacity = capacity > 0 ? capacity : Math.Max(1, requested.SampleRate / 20);
+            // 每次仅按不超过 20 ms 的小节拍读取环缓冲，避免大容量共享流一把抽干 80 ms 预缓冲制造假欠载。
+            int maxBurst = Math.Max(64, requested.SampleRate / 50);
+            _pumpChunkFrames = Math.Max(1, Math.Min(_capacity, maxBurst));
             byte[] scratch = new byte[checked(_capacity * requested.BytesPerFrame)];
             pinned = GCHandle.Alloc(scratch, GCHandleType.Pinned);
             _pinned = pinned;
@@ -479,18 +513,33 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
         }
         if (_pendingFrames == 0)
         {
-            int frames = _capacity;
-            if (_drain is { Task.IsCompleted: false })
+            bool draining = _drain is { Task.IsCompleted: false };
+            int maxFrames = _pumpChunkFrames;
+            if (draining)
             {
-                frames = (int)Math.Min(frames, _accepted - _consumed);
+                maxFrames = (int)Math.Min(maxFrames, _accepted - _consumed);
+                if (maxFrames <= 0) return;
             }
-            if (frames <= 0) return;
-            var chunk = scratch.AsSpan(0, frames * stride);
-            var result = ring.Read(chunk);
-            _gain!.Apply(chunk);
-            _pendingFrames = frames;
-            _pendingContent = result.ContentFrames;
-            _pendingOffset = 0;
+            var chunk = scratch.AsSpan(0, maxFrames * stride);
+            // 有可用内容时按实际可用量直接提交，绝不为凑满流容量或整块而补零递增欠载计数。
+            int available = ring.ReadAvailable(chunk);
+            if (available > 0)
+            {
+                var filled = chunk[..(available * stride)];
+                _gain!.Apply(filled);
+                _pendingFrames = available;
+                _pendingContent = available;
+                _pendingOffset = 0;
+            }
+            else if (!draining)
+            {
+                var result = ring.Read(chunk);
+                _gain!.Apply(chunk);
+                _pendingFrames = maxFrames;
+                _pendingContent = result.ContentFrames;
+                _pendingOffset = 0;
+            }
+            else return;
         }
 
         int written = _native.Write(_stream, _pinned.AddrOfPinnedObject() + _pendingOffset,
@@ -505,9 +554,9 @@ internal sealed class AAudioOutput : IAudioOutput, IAudioGainControl
         if (written > _pendingFrames) throw new InvalidDataException("AAudio write exceeded requested frames.");
         int content = Math.Min(written, _pendingContent);
         if (content > 0) _tail = _submitted + content;
-        _consumed += content;
+        Volatile.Write(ref _consumed, _consumed + content);
         _pendingContent -= content;
-        _submitted += written;
+        Volatile.Write(ref _submitted, _submitted + written);
         _pendingOffset += written * stride;
         _pendingFrames -= written;
     }

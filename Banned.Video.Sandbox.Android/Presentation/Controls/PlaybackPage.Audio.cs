@@ -77,6 +77,7 @@ internal sealed partial class PlaybackPage
         // 移动 GPU/Skia 冷启动首帧初始化可能阻塞 UI 线程 350–620 ms，适度放宽采样间隔并保留真实设备卡死超时。
         var audioOptions = new PlaybackCoreOptions
         {
+            QueueCapacity = _options.QueueCapacity,
             DeliveryConfirmation = _options.DeliveryConfirmation,
             DeliveryTimeoutTicks = _options.DeliveryTimeoutTicks,
             AudioClockTimeoutTicks = AndroidAudioClockTimeoutTicks
@@ -304,6 +305,7 @@ internal sealed partial class PlaybackPage
     {
         AvPlaybackSession session = _avSession!;
         if (session.State == PlaybackState.Faulted) LogAudioClockDiagnostic(session);
+        LogAudioOutputSummary(session);
         await session.DisposeAsync();
         Report("Terminal");
         if (!session.Completion.IsCompleted)
@@ -336,6 +338,18 @@ internal sealed partial class PlaybackPage
             $"AudioClockDiag session={session.SessionId} clockState={session.AudioCoordinator?.ClockState} " +
             $"lastReliability={snap.Reliability} lastSource={snap.Source} pos={snap.Position} " +
             $"sampledAtTicks={snap.SampledAtClockTicks} nowTicks={nowTicks} ageMs={ageMs:F1} failureKind={output?.FailureKind}");
+    }
+
+    /// <summary>
+    ///     <para>在会话退出时输出一次 AAudio 欠载、暂停与消费帧数摘要。</para>
+    ///     <para>Logs a single summary of AAudio underruns, pauses and consumed/submitted frames at session exit.</para>
+    /// </summary>
+    private void LogAudioOutputSummary(AvPlaybackSession session)
+    {
+        if (_audioOutput is not { } output) return;
+        Log.Info(LogTag,
+            $"AudioSummary session={session.SessionId} audioUnder={output.UnderrunFrames} " +
+            $"audioPauses={output.PauseCount} audioConsumed={output.ConsumedFrames} audioSubmitted={output.SubmittedFrames}");
     }
 
     /// <summary>
